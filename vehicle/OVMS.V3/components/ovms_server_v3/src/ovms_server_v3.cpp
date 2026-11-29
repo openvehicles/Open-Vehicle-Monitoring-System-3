@@ -1449,23 +1449,23 @@ void OvmsServerV3::ConfigChanged(OvmsConfigParam* param)
 
   if (param->GetName() == "server.v3")
     {
-    m_updatetime_connected = param->GetValueInt("updatetime.connected", m_updatetime_connected);
-    m_updatetime_idle = param->GetValueInt("updatetime.idle", m_updatetime_idle);
-    m_updatetime_on = param->GetValueInt("updatetime.on", m_updatetime_on);
-    m_updatetime_awake = param->GetValueInt("updatetime.awake", m_updatetime_awake);
-    m_updatetime_charging = param->GetValueInt("updatetime.charging", m_updatetime_charging);
-    m_updatetime_sendall = param->GetValueInt("updatetime.sendall", m_updatetime_sendall);
-    m_updatetime_keepalive = param->GetValueInt("updatetime.keepalive", m_updatetime_keepalive);
-    m_updatetime_probe = param->GetValueInt("updatetime.probe", m_updatetime_probe);
+    m_updatetime_connected = param->GetValueInt("updatetime.connected", 10);
+    m_updatetime_idle = param->GetValueInt("updatetime.idle", 600);
+    m_updatetime_on = param->GetValueInt("updatetime.on", 5);
+    m_updatetime_awake = param->GetValueInt("updatetime.awake", 60);
+    m_updatetime_charging = param->GetValueInt("updatetime.charging", 10);
+    m_updatetime_sendall = param->GetValueInt("updatetime.sendall", 1200);
+    m_updatetime_keepalive = param->GetValueInt("updatetime.keepalive", 29*60);
+    m_updatetime_probe = param->GetValueInt("updatetime.probe", 60);
     if (m_updatetime_probe < 10) m_updatetime_probe = 10;
-    m_liveness_enabled = param->GetValueBool("liveness.enabled", m_liveness_enabled);
+    m_liveness_enabled = param->GetValueBool("liveness.enabled", false);
     m_legacy_event_topic = param->GetValueBool("events.legacy_topic", true);
-    m_retain_depth_limit = param->GetValueBool("retain.depth.limit", m_retain_depth_limit);
+    m_retain_depth_limit = param->GetValueBool("retain.depth.limit", false);
     m_updatetime_priority = param->GetValueBool("updatetime.priority", false);
     m_updatetime_immediately = param->GetValueBool("updatetime.immediately", false);
-    m_max_per_call_sendall = param->GetValueInt("queue.sendall", m_max_per_call_sendall);
+    m_max_per_call_sendall = param->GetValueInt("queue.sendall", 100);
     if (m_max_per_call_sendall < 1) m_max_per_call_sendall = 1;
-    m_max_per_call_modified = param->GetValueInt("queue.modified", m_max_per_call_modified);
+    m_max_per_call_modified = param->GetValueInt("queue.modified", 150);
     if (m_max_per_call_modified < 1) m_max_per_call_modified = 1;
 
     m_metrics_filter.LoadFilters(param->GetValue("metrics.include"),
@@ -1475,9 +1475,9 @@ void OvmsServerV3::ConfigChanged(OvmsConfigParam* param)
     m_metrics_immediately.LoadFilters(param->GetValue("metrics.include.immediately"),
                                       param->GetValue("metrics.exclude.immediately"));
     // New configurable timings:
-    m_conn_stable_wait = param->GetValueInt("conn.stable_wait", m_conn_stable_wait);
+    m_conn_stable_wait = param->GetValueInt("conn.stable_wait", 10);
     if (m_conn_stable_wait < 3) m_conn_stable_wait = 3;
-    m_conn_jitter_max  = param->GetValueInt("conn.jitter.max", m_conn_jitter_max);
+    m_conn_jitter_max  = param->GetValueInt("conn.jitter.max", 5);
     if (m_conn_jitter_max < 0) m_conn_jitter_max = 0;
 
     // Check for changes that need a reconnect:
@@ -1680,8 +1680,7 @@ void OvmsServerV3::Ticker1(std::string event, void* data)
     {
     if (m_ota_paused)
       return;
-    if (m_liveness_enabled)
-      LivenessCheck();
+    LivenessCheck();
     bool carawake = StandardMetrics.ms_v_env_awake->AsBool();
     bool caron = StandardMetrics.ms_v_env_on->AsBool();
     bool carcharging = StandardMetrics.ms_v_charge_inprogress->AsBool();
@@ -1848,6 +1847,7 @@ void ovmsv3_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
         writer->puts("State: undetermined");
         break;
       }
+    writer->printf("       %s\n",MyOvmsServerV3->m_status.c_str());
     if (MyOvmsServerV3->m_connected_since > 0)
       {
       writer->printf("       Connected since: %llds ago\n",
@@ -1858,7 +1858,6 @@ void ovmsv3_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
       writer->printf("       Last RX: %llds ago\n",
                      (long long)(monotonictime - MyOvmsServerV3->m_last_rx));
       }
-    writer->printf("       %s\n",MyOvmsServerV3->m_status.c_str());
     }
   }
 

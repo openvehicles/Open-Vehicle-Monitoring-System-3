@@ -228,10 +228,6 @@ void OvmsWebServer::HandleCfgServerV3(PageEntry_t& p, PageContext_t& c)
     load_file("/store/tls/serverv3_client.key", client_key);
     if (map.find("events.legacy_topic") == map.end())
       map["events.legacy_topic"] = "yes";
-    if (map["updatetime.keepalive"].empty())
-      map["updatetime.keepalive"] = "1740";
-    if (map["updatetime.probe"].empty())
-      map["updatetime.probe"] = "60";
 
     // generate form:
     c.head(200);
