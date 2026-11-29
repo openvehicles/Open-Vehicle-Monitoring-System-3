@@ -41,7 +41,7 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
   auto lock = MyConfig.Lock();
   bool cfg_bad_reconnect, cfg_reboot_no_ip, cfg_v2v3_check, cfg_modem_prefer_on, cfg_ap2client_enabled, cfg_ap2client_notify;
   float cfg_sq_good, cfg_sq_bad;
-  int cfg_ap2client_timeout;
+  int cfg_ap2client_timeout, cfg_flap_timeout;
   bool v2v3_default =
 #if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V2)
     MyConfig.GetParamValueBool("auto", "server.v2", false) || (MyOvmsServerV2 != NULL) ||
@@ -67,6 +67,8 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
     cfg_ap2client_timeout = atof((c.getvar("cfg_ap2client_timeout")).c_str());
     cfg_ap2client_enabled = (c.getvar("cfg_ap2client_enabled") == "yes");
     cfg_ap2client_notify  = (c.getvar("cfg_ap2client_notify") == "yes");
+    cfg_flap_timeout      = atoi(c.getvar("cfg_flap_timeout").c_str());
+    if (cfg_flap_timeout < 0) cfg_flap_timeout = 0;
 
     if (cfg_sq_bad >= cfg_sq_good) {
       error += "<li data-input=\"cfg_sq_bad\">'Bad' signal level must be lower than 'good' level.</li>";
@@ -104,6 +106,10 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
         MyConfig.DeleteInstance("network", "wifi.ap2client.notify");
       else
         MyConfig.SetParamValueBool("network", "wifi.ap2client.notify", cfg_ap2client_notify);
+      if (cfg_flap_timeout == 5)          // default is 5 minutes
+        MyConfig.DeleteInstance("network", "wifi.flap.timeout");
+      else
+        MyConfig.SetParamValueInt("network", "wifi.flap.timeout", cfg_flap_timeout);
     }
 
     if (error == "") {
@@ -133,6 +139,7 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
     cfg_ap2client_timeout   = MyConfig.GetParamValueInt("network", "wifi.ap2client.timeout", 30);
     cfg_ap2client_enabled   = MyConfig.GetParamValueBool("network", "wifi.ap2client.enable", false);
     cfg_ap2client_notify    = MyConfig.GetParamValueBool("network", "wifi.ap2client.notify", false);
+    cfg_flap_timeout        = MyConfig.GetParamValueInt("network", "wifi.flap.timeout", 5);
     c.head(200);
   }
 
@@ -178,6 +185,9 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
   c.input_checkbox("Immediate disconnect/reconnect", "cfg_bad_reconnect", cfg_bad_reconnect,
     "<p>Check to immediately look for better access points when signal level gets bad."
     " Default is to stay with the current AP as long as possible.</p>");
+  c.input_slider("Flapping timeout", "cfg_flap_timeout", 3, "min", -1, cfg_flap_timeout, 5, 0, 60, 1,
+    "<p>Pause reconnecting to the same Wifi station for the given time after a bad-signal disconnect"
+    " while cellular modem is active (0 = disabled, default 5 min).</p>");
   c.input_checkbox("Reboot when no IP is aquired after 5 minutes with a good connection", "cfg_reboot_no_ip", cfg_reboot_no_ip,
     "<p>Reboot device when there is good signal but the connection fails to obtain an IP address after 5 minutes."
     " Takes into consideration both wifi and cellular connections.</p>");

@@ -635,9 +635,10 @@ void OvmsNetManager::WifiStaBad(std::string event, void* data)
       }
     // Stop using the Wifi network:
     WifiDisconnect();
-    // If enabled, start reconnecting immediately (for fast transition to next best
-    //  AP instead of trying to reassociate to current AP):
-    if (MyPeripherals && MyPeripherals->m_esp32wifi && m_cfg_wifi_bad_reconnect)
+    // If enabled (or flapping timeout active with modem up), disconnect STA immediately
+    // (for fast transition to next best AP or to pause reconnecting to flapping station):
+    if (MyPeripherals && MyPeripherals->m_esp32wifi &&
+        (m_cfg_wifi_bad_reconnect || (m_connected_modem && MyPeripherals->m_esp32wifi->GetFlapTimeout() > 0)))
       {
       MyPeripherals->m_esp32wifi->Reconnect(NULL);
       }
@@ -960,7 +961,8 @@ bool OvmsNetManager::IsServerOnline()
 
   // This test must only return false on known states of missing connectivity,
   // i.e. if both server connections are started, both need to be offline to trigger false:
-  if (check_v2v3 && (v2_started || v3_started) && (!v2_started || !v2_connected) && (!v3_started || !v3_connected))
+  // if (check_v2v3 && ((v2_started && !v2_connected) || (v3_started && !v3_connected)))
+  if (check_v2v3 && (v2_started || v3_started) && (!v2_started || !v2_connected) && (!v3_started || !v3_connected))  
     return false;
 
   // Treat 'unknown' as online (default)

@@ -1,6 +1,12 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Server V2 (MP): added an optional liveness check in the web UI. When enabled, the client sends
+    an MP ping after the configured period without inbound traffic and reconnects if no response is
+    received within another 30 seconds. When disabled, the existing `timeout.rx` workaround remains
+    in effect.
+    [server.v2] liveness.enabled (bool, default false)
+    [server.v2] updatetime.probe (int, default: 60, minimum: 10 seconds)
 - Network Manager / WiFi / Cellular / Power Management:
     - Added centralized V2/V3 server connection check in `OvmsNetManager` (`[network] wifi.conncheck.v2v3`,
       configurable in both WiFi and Cellular web UIs, enabled by default when V2 or V3 server is active).
@@ -13,6 +19,11 @@ Open Vehicle Monitor System v3 - Change log
     - Improved `[network] wifi.bad.reconnect` handling: skip access points with RSSI at or below the
       configured `wifi.sq.bad` threshold during WiFi scans and ensure immediate disconnect/reconnect
       even if signal quality never reached the `wifi.sq.good` threshold after association.
+    - Added WiFi flapping timeout (`[network] wifi.flap.timeout`, configurable in the WiFi web UI,
+      default 5 minutes): when a WiFi connection drops due to bad signal while a cellular modem
+      connection is active, reconnecting to the same WiFi station (BSSID/SSID) is paused for the
+      configured duration while allowing connections to other known access points. The pause is
+      cleared automatically if the cellular connection is lost or upon manual WiFi restart/reconnect.
     - Power Management: use V2/V3-aware WiFi online state for `modemoff_wifi_delay`, `wifioff_if_disconnected`,
       and `modem_wifi_fallback` (with a 5-minute fallback delay on server link loss and immediate event-based
       fallback on `network.wifi.sta.bad` / `network.wifi.down`), and defer restoring `notcharging_timer`
@@ -20,6 +31,7 @@ Open Vehicle Monitor System v3 - Change log
   New configs:
     [network] wifi.conncheck.v2v3 (bool, default auto) -- require active V2/V3 server connection for online state
     [network] modem.prefer.on (bool, default false)    -- prefer cellular modem over WiFi when vehicle is on
+    [network] wifi.flap.timeout (int, default 5)       -- pause reconnect to same WiFi AP after bad-signal drop when modem is active (minutes, 0 = disabled)
 - Time / Cellular: added automatic timezone detection via cellular network (NITZ) and GPS lookup,
     and optional system time synchronization from cellular network (NITZ).
     When enabled (`[modem] enable.autotz`), cellular NITZ updates the timezone dynamically in memory
@@ -33,11 +45,12 @@ Open Vehicle Monitor System v3 - Change log
   New config:
     [modem] enable.autotz (bool, default false)       -- automatically set timezone dynamically from cellular network (NITZ)
     [modem] enable.gsmtime (bool, default false)      -- set system time from cellular network (NITZ)
-- smart EQ: added scheduled park-time 12V trickle charging
+- smart EQ: added scheduled park-time 12V trickle charging and HV contactor alert CAN write lock
   New configs:
     [xsq] 12v.trickle.park.days       -- Trickle after park days (0 = disabled, 1–60 days, default: 0)
     [xsq] 12v.trickle.park.time       -- Scheduled time (local time ``HH:MM``, default: ``12:00``)
     [xsq] 12v.trickle.park.duration   -- Park trickle duration (5 / 10 / 15 / 20 / 25 / 30 min, default: 10 min)
+    [xsq] canwrite.alert              -- Lock CAN write options when an unexpected HV contactor cycle jump (>100) is detected (bool, default: no)
   New commands:
     xsq settrickle [args]             -- Show/configure park-time 12V trickle charging (<days>/<HH:MM>[/<duration>] | 0)
 - Maxus eDeliver 3: added support for MJ2022+ (CATL LFP) vans
@@ -168,15 +181,6 @@ Open Vehicle Monitor System v3 - Change log
   New notifications (+ implied events):
     - [alert] server.v2.auth.failure         -- Incorrect server V2 login credentials
     - [alert] server.v3.auth.failure         -- Incorrect server V3 login credentials
-- VW e-Golf: add door, window and light status from the comfort bus: lock state per door, window
-    positions and side lights. Left / right follow the steering side reported by the car, as in
-    the OEM telematics unit (verified on a left-hand-drive car only); on right-hand-drive cars this
-    also swaps the door-open metrics v.d.fl / v.d.fr and v.d.rl / v.d.rr.
-  New metrics:
-    xvg.v.d.lock.fl / .fr / .rl / .rr      -- bool: door locked
-    xvg.v.d.window.fl / .fr / .rl / .rr    -- window position in % open (0 = closed, -1 = not seen yet)
-    xvg.v.e.sidelights                     -- bool: light switch in the side-light position
-    xvg.v.rhd                              -- bool: right-hand-drive car (steering module, KCAN 0x32A)
 - VW e-Golf: set v.e.charging12v (12V battery charging) while the HV system is active (KCAN
     0x187 HV_Bordnetz_aktiv), HV charging is in progress or remote climate is running. The DC-DC
     converter is the only 12V charge source; Power Management relies on this metric.
