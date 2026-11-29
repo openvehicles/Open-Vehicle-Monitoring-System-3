@@ -182,12 +182,12 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
     "<p>Threshold for usable wifi signal strength</p>");
   c.input_slider("Bad signal level", "cfg_sq_bad", 3, "dBm", -1, cfg_sq_bad, -89.0, -128.0, 0.0, 0.1,
     "<p>Threshold for unusable wifi signal strength</p>");
-  c.input_checkbox("Immediate disconnect/reconnect", "cfg_bad_reconnect", cfg_bad_reconnect,
-    "<p>Check to immediately look for better access points when signal level gets bad."
-    " Default is to stay with the current AP as long as possible.</p>");
   c.input_slider("Flapping timeout", "cfg_flap_timeout", 3, "min", -1, cfg_flap_timeout, 5, 0, 60, 1,
     "<p>Pause reconnecting to the same Wifi station for the given time after a bad-signal disconnect"
     " while cellular modem is active (0 = disabled, default 5 min).</p>");
+  c.input_checkbox("Immediate disconnect/reconnect", "cfg_bad_reconnect", cfg_bad_reconnect,
+    "<p>Check to immediately look for better access points when signal level gets bad."
+    " Default is to stay with the current AP as long as possible.</p>");
   c.input_checkbox("Reboot when no IP is aquired after 5 minutes with a good connection", "cfg_reboot_no_ip", cfg_reboot_no_ip,
     "<p>Reboot device when there is good signal but the connection fails to obtain an IP address after 5 minutes."
     " Takes into consideration both wifi and cellular connections.</p>");
