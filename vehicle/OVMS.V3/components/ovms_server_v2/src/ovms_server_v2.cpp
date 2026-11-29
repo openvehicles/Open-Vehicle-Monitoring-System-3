@@ -231,8 +231,6 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
         {
         size_t read = MyOvmsServerV2->IncomingData((uint8_t*)nc->recv_mbuf.buf, nc->recv_mbuf.len);
         mbuf_remove(&nc->recv_mbuf, read);
-        if (MyOvmsServerV2 && MyOvmsServerV2->m_mgconn == nc)
-          MyOvmsServerV2->NoteReceive();
         }
       break;
     default:
@@ -242,6 +240,7 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
 
 void OvmsServerV2::ProcessServerMsg()
   {
+  NoteReceive();
   std::string line = m_buffer->ReadLine();
 
   if (line.compare(0,7,"MP-S 0 ") == 0)
@@ -421,9 +420,6 @@ void OvmsServerV2::ProcessServerMsg()
     default:
       break;
     }
-
-  if (m_mgconn)
-    NoteReceive();
   }
 
 void OvmsServerV2::ProcessCommand(const char* payload)
@@ -2332,13 +2328,14 @@ void OvmsServerV2::NetmanStop(std::string event, void* data)
 
 void OvmsServerV2::LivenessCheck()
   {
-  if (!m_liveness_enabled || m_ota_paused || !MyNetManager.m_connected_any || m_connretry < 0)
+  if (m_ota_paused || !MyNetManager.m_connected_any || m_connretry < 0)
     return;
 
+  const bool connected = (m_mgconn != NULL && StandardMetrics.ms_s_v2_connected->AsBool());
   const int64_t now = monotonictime;
   if (m_last_rx == 0)
     {
-    if (StandardMetrics.ms_s_v2_connected->AsBool())
+    if (connected)
       m_last_rx = now;
     return;
     }
@@ -2350,7 +2347,14 @@ void OvmsServerV2::LivenessCheck()
   if (rxtimeout != 0)
     {
     if (rxtimeout < 120) rxtimeout = 120;
-    if (silence >= rxtimeout)
+    if (!m_liveness_enabled && connected && ++m_ping_ticker >= rxtimeout - 60)
+      {
+      // send ping; don't block the events task if the Mongoose task is busy
+      // (e.g. executing a long server command), retry on the next tick:
+      if (Transmit("MP-0 A", pdMS_TO_TICKS(1000)))
+        m_ping_ticker = 0;
+      }
+    else if ((m_liveness_enabled || connected) && silence >= rxtimeout)
       {
       ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
       SetStatus("Restarting network", false, WaitNetwork);
@@ -2360,7 +2364,7 @@ void OvmsServerV2::LivenessCheck()
       }
     }
 
-  if (!m_mgconn || !StandardMetrics.ms_s_v2_connected->AsBool())
+  if (!m_liveness_enabled || !connected)
     return;
 
   if (silence < m_updatetime_probe)
@@ -2407,8 +2411,7 @@ void OvmsServerV2::Ticker1(std::string event, void* data)
     SetStatus("Server is ready to start", false, WaitNetwork);
     }
 
-  if (m_liveness_enabled)
-    LivenessCheck();
+  LivenessCheck();
 
   if (StandardMetrics.ms_s_v2_connected->AsBool())
     {
@@ -2416,31 +2419,6 @@ void OvmsServerV2::Ticker1(std::string event, void* data)
       return;
 
     uint32_t now = monotonictime;
-
-    if (!m_liveness_enabled)
-      {
-      // check for issue #241 condition:
-      int rxtimeout = MyConfig.GetParamValueInt("server.v2", "timeout.rx", 960);
-      if (rxtimeout != 0)
-        {
-        if (rxtimeout < 120) rxtimeout = 120;
-        if (++m_ping_ticker >= rxtimeout - 60)
-          {
-          // send ping; don't block the events task if the Mongoose task is busy
-          // (e.g. executing a long server command), retry on the next tick:
-          if (Transmit("MP-0 A", pdMS_TO_TICKS(1000)))
-            m_ping_ticker = 0;
-          }
-        else if (now >= m_last_rx + rxtimeout)
-          {
-          ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
-          SetStatus("Restarting network", false, WaitNetwork);
-          Disconnect();
-          MyNetManager.RestartNetwork();
-          return;
-          }
-        }
-      }
 
     // Periodic transmission of metrics
     bool caron = StandardMetrics.ms_v_env_on->AsBool();
@@ -2706,6 +2684,7 @@ void ovmsv2_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
         writer->puts("State: undetermined");
         break;
       }
+    writer->printf("       %s\n",MyOvmsServerV2->m_status.c_str());
     if (MyOvmsServerV2->m_connected_since > 0)
       {
       writer->printf("       Connected since: %llds ago\n",
@@ -2716,7 +2695,6 @@ void ovmsv2_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
       writer->printf("       Last RX: %llds ago\n",
                      (long long)(monotonictime - MyOvmsServerV2->m_last_rx));
       }
-    writer->printf("       %s\n",MyOvmsServerV2->m_status.c_str());
     }
   }
 
