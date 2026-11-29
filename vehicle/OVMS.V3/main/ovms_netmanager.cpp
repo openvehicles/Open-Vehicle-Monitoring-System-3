@@ -961,7 +961,7 @@ bool OvmsNetManager::IsServerOnline()
 
   // This test must only return false on known states of missing connectivity,
   // i.e. if both server connections are started, both need to be offline to trigger false:
-  if (check_v2v3 && (v2_started || v3_started) && (!v2_started || !v2_connected) && (!v3_started || !v3_connected))  
+  if (check_v2v3 && (v2_started || v3_started) && (!v2_started || !v2_connected) && (!v3_started || !v3_connected))
     return false;
 
   // Treat 'unknown' as online (default)
