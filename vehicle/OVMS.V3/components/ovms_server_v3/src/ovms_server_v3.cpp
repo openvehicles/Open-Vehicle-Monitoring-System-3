@@ -1810,6 +1810,7 @@ void ovmsv3_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
         writer->puts("State: undetermined");
         break;
       }
+    writer->printf("       %s\n",MyOvmsServerV3->m_status.c_str());
     if (MyOvmsServerV3->m_connected_since > 0)
       {
       writer->printf("       Connected since: %llds ago\n",
@@ -1820,7 +1821,6 @@ void ovmsv3_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc
       writer->printf("       Last RX: %llds ago\n",
                      (long long)(monotonictime - MyOvmsServerV3->m_last_rx));
       }
-    writer->printf("       %s\n",MyOvmsServerV3->m_status.c_str());
     }
   }
 
