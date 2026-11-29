@@ -2244,13 +2244,13 @@ void OvmsServerV2::ConfigChanged(OvmsConfigParam* param)
   auto cfglock = MyConfig.Lock();
 
   // Read new configuration:
-  m_streaming = MyConfig.GetParamValueInt("vehicle", "stream", m_streaming);
-  m_updatetime_connected = MyConfig.GetParamValueInt("server.v2", "updatetime.connected", m_updatetime_connected);
-  m_updatetime_idle = MyConfig.GetParamValueInt("server.v2", "updatetime.idle", m_updatetime_idle);
-  m_updatetime_probe = MyConfig.GetParamValueInt("server.v2", "updatetime.probe", m_updatetime_probe);
+  m_streaming = MyConfig.GetParamValueInt("vehicle", "stream", 0);
+  m_updatetime_connected = MyConfig.GetParamValueInt("server.v2", "updatetime.connected", 60);
+  m_updatetime_idle = MyConfig.GetParamValueInt("server.v2", "updatetime.idle", 600);
+  m_updatetime_probe = MyConfig.GetParamValueInt("server.v2", "updatetime.probe", 60);
   if (m_updatetime_probe < 10) m_updatetime_probe = 10;
-  m_liveness_enabled = MyConfig.GetParamValueBool("server.v2", "liveness.enabled", m_liveness_enabled);
-  m_legacy_field_enc = MyConfig.GetParamValueBool("server.v2", "workaround.legacy_field_enc", m_legacy_field_enc);
+  m_liveness_enabled = MyConfig.GetParamValueBool("server.v2", "liveness.enabled", false);
+  m_legacy_field_enc = MyConfig.GetParamValueBool("server.v2", "workaround.legacy_field_enc", false);
 
   if (!param) return;
 
