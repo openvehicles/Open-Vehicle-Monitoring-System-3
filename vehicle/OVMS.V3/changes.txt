@@ -1,16 +1,15 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
-- Nissan Leaf: 2013-2017 models (model year set to 2013 or later, not ZE1):
-    - Detect "ready to drive" from the ready lamp. The car on handling (trip reset, polling) did not
-      run any more since the CAN2 filter dropped the footbrake frame.
-    - Alarm state: v.e.alarm is set when the armed car is opened, until it is unlocked with the fob.
-    - The CAN2 filter now also admits the BCM and VCM status frames 0x358, 0x35d, 0x50a, 0x50d, 0x510,
-      0x625 and the BCM diagnostic responses (0x765).
+- Nissan Leaf, model year set to 2013 or later (not ZE1):
+    - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
+      set when shifting to D or R and the trip counters were not reset.
+    - v.e.alarm follows the theft alarm flag of the BCM (0x358 byte 4 bit 2).
+    - The CAN2 filter also admits 0x358, 0x35d, 0x50a, 0x50d, 0x510, 0x625 and 0x765.
   New metric:
     xnl.v.c.lock.switch                -- position of the charge connector lock switch (lock, auto, unlock)
   New events:
-    vehicle.alarm.armed, vehicle.alarm.unarmed
+    vehicle.alarm.armed, vehicle.alarm.unarmed -- follow the armed flag of the BCM (0x358 byte 1 bit 3)
 - Server V2 (MP): added an optional liveness check in the web UI. When enabled, the client sends
     an MP ping after the configured period without inbound traffic and reconnects if no response is
     received within another 30 seconds. When disabled, the existing `timeout.rx` workaround remains

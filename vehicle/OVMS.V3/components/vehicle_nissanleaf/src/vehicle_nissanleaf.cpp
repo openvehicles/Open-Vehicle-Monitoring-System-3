@@ -2003,15 +2003,14 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       // Alarm state from the BCM. Only used on 2013+ cars.
       if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
         {
-        // byte 1 bit 3 is cleared once the alarm is armed, up to 40s after locking with the fob
+        // byte 1 bit 3 clear = alarm armed
         bool armed = (d[1] & 0x08) == 0;
         if (armed != m_alarm_armed)
           {
           m_alarm_armed = armed;
           MyEvents.SignalEvent(armed ? "vehicle.alarm.armed" : "vehicle.alarm.unarmed", NULL);
           }
-        // byte 4 bit 2 is set from an intrusion until the car is unlocked with the fob,
-        // the panic button does not set it
+        // byte 4 bit 2 = theft alarm triggered
         StandardMetrics.ms_v_env_alarm->SetValue(d[4] & 0x04);
         }
       break;

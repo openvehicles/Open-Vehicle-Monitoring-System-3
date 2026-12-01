@@ -86,9 +86,9 @@ Charge Connector Lock       Switch position only (2013-2017 models) [7]_
 
 .. [5] For ZE1 models, a separate 8-wire CAN tap cable and DB9 connector are required. The standard OBD-II to DB9 cable supplied with OVMS cannot be used, as it only has 6 wires. Additionally, the OBD-II port itself cannot be used because the vehicle’s CAN gateway module powers down when the ignition is off, isolating the port from the rest of the vehicle. Instead, you need to build an adapter cable to tap into the CAN buses going to the CAN gateway module located behind the instrument cluster. See the :ref:`2018+ models (ZE1)` for more details.
 
-.. [6] ``v.e.alarm`` is set when the armed car is opened and stays set until the car is unlocked with the key fob, so the standard alarm notifications work. The events ``vehicle.alarm.armed`` and ``vehicle.alarm.unarmed`` follow the arming, which takes up to 40 seconds after locking with the fob. The panic button is not reported. Needs the model year set to 2013 or later. Verified on a 2015 model.
+.. [6] ``v.e.alarm`` follows the theft alarm flag of the BCM (0x358 byte 4 bit 2), and the events ``vehicle.alarm.armed`` and ``vehicle.alarm.unarmed`` follow its armed flag (byte 1 bit 3). The panic button of the key fob sets neither. Needs the model year set to 2013 or later. Seen on a 2015 model only.
 
-.. [7] ``xnl.v.c.lock.switch`` shows the position of the charge connector lock switch (``lock``, ``auto`` or ``unlock``). The car does not report whether the connector is actually latched. Needs the model year set to 2013 or later. Verified on a 2015 model.
+.. [7] ``xnl.v.c.lock.switch`` is the position of the charge connector lock switch (``lock``, ``auto`` or ``unlock``), from 0x510 byte 4 bits 2-1. The car does not report whether the connector is latched. Needs the model year set to 2013 or later. Seen on a 2015 model only.
 
 ----------------
 CAN Bus Mapping
