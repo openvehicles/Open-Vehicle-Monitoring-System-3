@@ -349,22 +349,23 @@ void OvmsVehicleNissanLeaf::SetCan2Mcp2515Filter(canbus* bus, bool enable)
       // AZE0 / pre-ZE1 Leaf.
       // The throttle (0x180) and footbrake (0x292) frames are intentionally
       // excluded all other CAN2 IDs handled by the AZE0 firmware are kept.
-      // The MCP2515 has only 6 filters / 2 masks, so 0x5a9 / 0x5b3 / 0x5b9
-      // share one filter and 0x5c5 / 0x79a use wider masks than ideal.  This
-      // accepts some additional 0x5xx / 0x7xx traffic but is the only way to
-      // admit every non-optional AZE0 frame with the available hardware.
+      // The MCP2515 has only 6 filters / 2 masks, so 0x421 / 0x5a9 / 0x5b3 /
+      // 0x5b9 share one filter and 0x50d / 0x5c5 / 0x79a use wider masks than
+      // ideal.  This accepts some additional 0x4xx / 0x5xx / 0x6xx / 0x7xx
+      // traffic but is the only way to admit every non-optional AZE0 frame
+      // with the available hardware.
       //
       // Mask 0 / filters 0-1: shared mask with bits 7,6,4 don't-care.
       cfg.mask[0].b.sid = 0x72F;
       cfg.filter[0].b.sid = 0x355;  // covers 0x355 (odometer units) and 0x385 (TPMS)
       cfg.filter[1].b.sid = 0x60d;  // vehicle state (doors, locks, lights, start button)
 
-      // Mask 1 / filters 2-5: shared mask with bits 4,3,2,1 don't-care.
-      cfg.mask[1].b.sid = 0x7E1;
-      cfg.filter[2].b.sid = 0x5a1;  // covers 0x5a9 (range), 0x5b3 (instrument SOH), 0x5b9 (charge bars)
-      cfg.filter[3].b.sid = 0x421;  // gear selector
-      cfg.filter[4].b.sid = 0x5c1;  // covers 0x5c5 (parking brake / odometer)
-      cfg.filter[5].b.sid = 0x780;  // covers 0x79a (charger ISOTP response ID, CHARGER_RXID)
+      // Mask 1 / filters 2-5: shared mask with bits 8,7,4,3,1 don't-care.
+      cfg.mask[1].b.sid = 0x665;
+      cfg.filter[2].b.sid = 0x421;  // covers 0x421 (gear selector), 0x5a9 (range), 0x5b3 (instrument SOH), 0x5b9 (charge bars)
+      cfg.filter[3].b.sid = 0x50d;  // ready lamp
+      cfg.filter[4].b.sid = 0x5c5;  // parking brake / odometer
+      cfg.filter[5].b.sid = 0x79a;  // charger ISOTP response ID, CHARGER_RXID
       }
     }
     else
@@ -2032,6 +2033,18 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
           break;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 Gear: %d", StandardMetrics.ms_v_env_gear->AsInt());
+      break;
+    case 0x50d:
+      // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars.
+      if (m_AZE0_charger)
+        {
+        bool ready = (d[2] >> 6) == 2;
+        if (ready != m_ready)
+          {
+          m_ready = ready;
+          vehicle_nissanleaf_car_on(ready);
+          }
+        }
       break;
     case 0x5a9:  
       {
