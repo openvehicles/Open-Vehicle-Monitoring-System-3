@@ -224,6 +224,7 @@ OvmsVehicleNissanLeaf::OvmsVehicleNissanLeaf()
   m_climate_fan_only = MyMetrics.InitBool("xnl.cc.fan.only", SM_STALE_MIN, false);
   m_climate_remoteheat = MyMetrics.InitBool("xnl.cc.remoteheat", SM_STALE_MIN, false);
   m_climate_remotecool = MyMetrics.InitBool("xnl.cc.remotecool", SM_STALE_MIN, false);
+  m_climate_reardefrost = MyMetrics.InitBool("xnl.cc.reardefrost", SM_STALE_MIN, false);
   m_climate_rqinprogress = MyMetrics.InitBool("xnl.cc.rqinprogress", SM_STALE_MIN, false);
   m_charge_state_previous = MyMetrics.InitString("xnl.v.c.state.previous", SM_STALE_HIGH, 0);
   m_charge_user_notified = MyMetrics.InitString("xnl.v.c.event.notification", SM_STALE_HIGH, 0);
@@ -2012,6 +2013,13 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
           }
         // byte 4 bit 2 = theft alarm triggered
         StandardMetrics.ms_v_env_alarm->SetValue(d[4] & 0x04);
+        }
+      break;
+    case 0x35d:
+      // Rear defogger relay request from the BCM. Only used on 2013+ cars.
+      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+        {
+        m_climate_reardefrost->SetValue(d[0] & 0x06);
         }
       break;
     case 0x385: 
