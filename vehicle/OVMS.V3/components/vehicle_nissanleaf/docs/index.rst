@@ -72,6 +72,8 @@ BMS v+t                     Yes
 TPMS                        Yes (If hardware available)
 Charge Status               Yes
 Charge Interruption Alerts  Yes
+Theft Alarm                 Yes (2013-2017 models) [6]_
+Charge Connector Lock       Switch position only (2013-2017 models) [7]_
 =========================== ==============
 
 .. [1] OVMS currently supports all models of Nissan LEAF and all models of Nissan e-NV200
@@ -83,6 +85,10 @@ Charge Interruption Alerts  Yes
 .. [4] For ZE0 (2011-2013) vehicles, select the "relative to fixed value" option for SOC display, as the "from dashboard display" method is not supported on these models. For ZE1 (2018+) vehicles, use the "from dashboard display" option for SOC. For further details, see the troubleshooting section :ref:`soc-and-soh-values-showing-0`.
 
 .. [5] For ZE1 models, a separate 8-wire CAN tap cable and DB9 connector are required. The standard OBD-II to DB9 cable supplied with OVMS cannot be used, as it only has 6 wires. Additionally, the OBD-II port itself cannot be used because the vehicle’s CAN gateway module powers down when the ignition is off, isolating the port from the rest of the vehicle. Instead, you need to build an adapter cable to tap into the CAN buses going to the CAN gateway module located behind the instrument cluster. See the :ref:`2018+ models (ZE1)` for more details.
+
+.. [6] ``v.e.alarm`` is set when the armed car is opened and stays set until the car is unlocked with the key fob, so the standard alarm notifications work. The events ``vehicle.alarm.armed`` and ``vehicle.alarm.unarmed`` follow the arming, which takes up to 40 seconds after locking with the fob. The panic button is not reported. Needs the model year set to 2013 or later. Verified on a 2015 model.
+
+.. [7] ``xnl.v.c.lock.switch`` shows the position of the charge connector lock switch (``lock``, ``auto`` or ``unlock``). The car does not report whether the connector is actually latched. Needs the model year set to 2013 or later. Verified on a 2015 model.
 
 ----------------
 CAN Bus Mapping
