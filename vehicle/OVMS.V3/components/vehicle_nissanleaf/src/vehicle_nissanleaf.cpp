@@ -1151,6 +1151,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 
       // voltage is 10 bits unsigned big endian starting at bit 16
       int16_t nl_battery_voltage = ((uint16_t) d[2] << 2) | (d[3] & 0xc0) >> 6;
+      // the LBC sends filler (voltage all ones) for about 0.6s after waking up
+      if (nl_battery_voltage == 0x3ff) break;
       float battery_voltage = nl_battery_voltage / 2.0f;
 
       // Power (in kw) resulting from voltage and current
