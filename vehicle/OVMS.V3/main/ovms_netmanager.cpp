@@ -628,7 +628,9 @@ void OvmsNetManager::WifiStaBad(std::string event, void* data)
   {
   if (m_wifi_sta)
     {
-    if (m_connected_wifi || m_cfg_wifi_bad_reconnect)
+    bool flap_reconnect = m_connected_modem && MyPeripherals && MyPeripherals->m_esp32wifi &&
+      MyPeripherals->m_esp32wifi->GetFlapTimeout() > 0;
+    if (m_connected_wifi || m_cfg_wifi_bad_reconnect || flap_reconnect)
       {
       ESP_LOGI(TAG, "WIFI client has bad signal quality (%.1f dBm); disconnect",
                StdMetrics.ms_m_net_wifi_sq->AsFloat());
@@ -637,8 +639,7 @@ void OvmsNetManager::WifiStaBad(std::string event, void* data)
     WifiDisconnect();
     // If enabled (or flapping timeout active with modem up), disconnect STA immediately
     // (for fast transition to next best AP or to pause reconnecting to flapping station):
-    if (MyPeripherals && MyPeripherals->m_esp32wifi &&
-        (m_cfg_wifi_bad_reconnect || (m_connected_modem && MyPeripherals->m_esp32wifi->GetFlapTimeout() > 0)))
+    if (MyPeripherals && MyPeripherals->m_esp32wifi && (m_cfg_wifi_bad_reconnect || flap_reconnect))
       {
       MyPeripherals->m_esp32wifi->Reconnect(NULL);
       }
@@ -652,12 +653,14 @@ void OvmsNetManager::WifiStaCheckSQ(OvmsMetric* metric)
     float sq = StdMetrics.ms_m_net_wifi_sq->AsFloat();
     if (sq <= -127.0f)
       return;
+    bool flap_reconnect = m_connected_modem && MyPeripherals && MyPeripherals->m_esp32wifi &&
+      MyPeripherals->m_esp32wifi->GetFlapTimeout() > 0;
     if ((!metric || !m_wifi_good) && sq >= m_cfg_wifi_sq_good)
       {
       m_wifi_good = true;
       MyEvents.SignalEvent("network.wifi.sta.good", NULL);
       }
-    else if ((!metric || m_wifi_good || m_cfg_wifi_bad_reconnect) && sq <= m_cfg_wifi_sq_bad)
+    else if ((!metric || m_wifi_good || m_cfg_wifi_bad_reconnect || flap_reconnect) && sq <= m_cfg_wifi_sq_bad)
       {
       m_wifi_good = false;
       MyEvents.SignalEvent("network.wifi.sta.bad", NULL);

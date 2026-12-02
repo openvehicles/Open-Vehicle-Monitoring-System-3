@@ -426,10 +426,8 @@ esp32wifi::esp32wifi(const char* name)
   m_sta_bad_signal = false;
   m_manual_disconnect = false;
   m_flap_timeout = 5;
-  m_flap_cooldown_until = 0;
-  m_flap_ssid = "";
   m_ap2client_active = false;
-  memset(m_flap_bssid, 0, sizeof(m_flap_bssid));
+  memset(m_flap_entries, 0, sizeof(m_flap_entries));
   memset(&m_wifi_ap_cfg,0,sizeof(m_wifi_ap_cfg));
   memset(&m_wifi_sta_cfg,0,sizeof(m_wifi_sta_cfg));
   memset(&m_mac_ap,0,sizeof(m_mac_ap));
@@ -1193,25 +1191,39 @@ bool esp32wifi::IsWifiOnline()
 
 void esp32wifi::ResetFlapPause()
   {
-  m_flap_cooldown_until = 0;
-  memset(m_flap_bssid, 0, sizeof(m_flap_bssid));
-  m_flap_ssid.clear();
+  OvmsRecMutexLock exclusive(&m_mutex);
+  memset(m_flap_entries, 0, sizeof(m_flap_entries));
   }
 
-bool esp32wifi::IsFlapPaused(const uint8_t* bssid, const char* ssid)
+bool esp32wifi::IsFlapPaused(const uint8_t* bssid, const char* ssid, uint32_t* remaining /*=nullptr*/)
   {
-  if (m_flap_cooldown_until == 0 || m_flap_timeout <= 0)
-    return false;
-  if (monotonictime >= m_flap_cooldown_until || !MyNetManager.m_connected_modem)
+  OvmsRecMutexLock exclusive(&m_mutex);
+  if (m_flap_timeout <= 0 || !MyNetManager.m_connected_modem)
     {
-    ResetFlapPause();
+    memset(m_flap_entries, 0, sizeof(m_flap_entries));
     return false;
     }
+
   static const uint8_t zero_bssid[6] = {0, 0, 0, 0, 0, 0};
-  if (bssid && memcmp(m_flap_bssid, zero_bssid, 6) != 0 && memcmp(bssid, m_flap_bssid, 6) == 0)
-    return true;
-  if (!m_flap_ssid.empty() && ssid && m_flap_ssid == ssid && memcmp(m_flap_bssid, zero_bssid, 6) == 0)
-    return true;
+  for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+    {
+    wifi_flap_entry_t& entry = m_flap_entries[i];
+    if (entry.cooldown_until == 0)
+      continue;
+    if (monotonictime >= entry.cooldown_until)
+      {
+      memset(&entry, 0, sizeof(entry));
+      continue;
+      }
+    bool entry_has_bssid = (memcmp(entry.bssid, zero_bssid, 6) != 0);
+    if ((bssid && entry_has_bssid && memcmp(bssid, entry.bssid, 6) == 0) ||
+        (!entry_has_bssid && entry.ssid[0] != '\0' && ssid && strcmp(entry.ssid, ssid) == 0))
+      {
+      if (remaining)
+        *remaining = entry.cooldown_until - monotonictime;
+      return true;
+      }
+    }
   return false;
   }
 
@@ -1273,22 +1285,66 @@ void esp32wifi::EventWifiStaDisconnected(std::string event, void* data)
   if (bad_signal_drop && m_flap_timeout > 0 && MyNetManager.m_connected_modem)
     {
     static const uint8_t zero_bssid[6] = {0, 0, 0, 0, 0, 0};
+    uint8_t flap_bssid[6];
     if (memcmp(disconn.bssid, zero_bssid, 6) != 0)
-      memcpy(m_flap_bssid, disconn.bssid, 6);
+      memcpy(flap_bssid, disconn.bssid, 6);
     else if (memcmp(m_sta_ap_info.bssid, zero_bssid, 6) != 0)
-      memcpy(m_flap_bssid, m_sta_ap_info.bssid, 6);
+      memcpy(flap_bssid, m_sta_ap_info.bssid, 6);
     else
-      memcpy(m_flap_bssid, m_wifi_sta_cfg.sta.bssid, 6);
+      memcpy(flap_bssid, m_wifi_sta_cfg.sta.bssid, 6);
 
+    std::string flap_ssid;
     if (disconn.ssid_len > 0)
-      m_flap_ssid.assign((const char*)disconn.ssid, disconn.ssid_len);
+      flap_ssid.assign((const char*)disconn.ssid, disconn.ssid_len);
     else
-      m_flap_ssid = GetSSID();
+      flap_ssid = GetSSID();
 
-    m_flap_cooldown_until = monotonictime + (uint32_t)(m_flap_timeout * 60);
+    bool has_bssid = (memcmp(flap_bssid, zero_bssid, 6) != 0);
+    uint32_t cooldown_until = monotonictime + (uint32_t)(m_flap_timeout * 60);
+
+      {
+      OvmsRecMutexLock exclusive(&m_mutex);
+      size_t slot = 0;
+      bool found = false;
+      for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+        {
+        wifi_flap_entry_t& entry = m_flap_entries[i];
+        if (entry.cooldown_until > 0 && monotonictime >= entry.cooldown_until)
+          memset(&entry, 0, sizeof(entry));
+        if (entry.cooldown_until > 0)
+          {
+          bool entry_has_bssid = (memcmp(entry.bssid, zero_bssid, 6) != 0);
+          if ((has_bssid && entry_has_bssid && memcmp(entry.bssid, flap_bssid, 6) == 0) ||
+              (!has_bssid && !entry_has_bssid && strcmp(entry.ssid, flap_ssid.c_str()) == 0))
+            {
+            slot = i;
+            found = true;
+            break;
+            }
+          }
+        }
+      if (!found)
+        {
+        for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+          {
+          if (m_flap_entries[i].cooldown_until == 0)
+            {
+            slot = i;
+            found = true;
+            break;
+            }
+          if (m_flap_entries[i].cooldown_until < m_flap_entries[slot].cooldown_until)
+            slot = i;
+          }
+        }
+      memcpy(m_flap_entries[slot].bssid, flap_bssid, 6);
+      strlcpy(m_flap_entries[slot].ssid, flap_ssid.c_str(), sizeof(m_flap_entries[slot].ssid));
+      m_flap_entries[slot].cooldown_until = cooldown_until;
+      }
+
     ESP_LOGI(TAG, "STA bad-signal disconnect (%.1f dBm, reason %d=%s) with modem active: pausing reconnect to '%s' (" MACSTR ") for %d min",
       last_dbm, disconn.reason, wifi_err_reason_code((wifi_err_reason_t)disconn.reason),
-      m_flap_ssid.c_str(), MAC2STR(m_flap_bssid), m_flap_timeout);
+      flap_ssid.c_str(), MAC2STR(flap_bssid), m_flap_timeout);
     }
 
   m_sta_connected = false;
@@ -1427,21 +1483,33 @@ void esp32wifi::EventTimer1(std::string event, void* data)
   {
   UpdateNetMetrics();
 
-  if (m_flap_cooldown_until > 0)
-    {
-    if (monotonictime >= m_flap_cooldown_until)
+  {
+    OvmsRecMutexLock exclusive(&m_mutex);
+    bool had_active_flap = false;
+    for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
       {
-      ESP_LOGI(TAG, "Flapping timeout expired for '%s' (" MACSTR "), resuming normal reconnect",
-        m_flap_ssid.c_str(), MAC2STR(m_flap_bssid));
-      ResetFlapPause();
+      wifi_flap_entry_t& entry = m_flap_entries[i];
+      if (entry.cooldown_until == 0)
+        continue;
+      if (!MyNetManager.m_connected_modem)
+        {
+        had_active_flap = true;
+        memset(&entry, 0, sizeof(entry));
+        }
+      else if (monotonictime >= entry.cooldown_until)
+        {
+        ESP_LOGI(TAG, "Flapping timeout expired for '%s' (" MACSTR "), resuming normal reconnect",
+          entry.ssid, MAC2STR(entry.bssid));
+        memset(&entry, 0, sizeof(entry));
+        }
       }
-    else if (!MyNetManager.m_connected_modem)
+    if (had_active_flap)
       {
-      ESP_LOGI(TAG, "Modem connection lost: clearing flapping timeout for '%s' (" MACSTR ")",
-        m_flap_ssid.c_str(), MAC2STR(m_flap_bssid));
-      ResetFlapPause();
+      ESP_LOGI(TAG, "Modem connection lost: clearing flapping timeout(s)");
+      if (!m_sta_connected && (m_mode == ESP32WIFI_MODE_CLIENT || m_mode == ESP32WIFI_MODE_APCLIENT))
+        m_sta_reconnect = monotonictime;
       }
-    }
+  }
 
   // If in AP+Client mode, check number of connected AP stations and trigger AP->Client timeout if none
   if (m_mode == ESP32WIFI_MODE_APCLIENT && m_ap2client_enabled && m_ap2client_active)
@@ -1543,13 +1611,16 @@ void esp32wifi::EventWifiScanDone(std::string event, void* data)
         k+1, (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].primary, list[k].rssi);
       if (ap_connect >= 0)
         continue;
-      if (IsFlapPaused(list[k].bssid, (const char*)list[k].ssid))
+      uint32_t flap_remaining = 0;
+      if (IsFlapPaused(list[k].bssid, (const char*)list[k].ssid, &flap_remaining))
         {
         ESP_LOGD(TAG, "ScanDone: skipping ssid='%s' bssid='" MACSTR "' rssi=%d (flapping timeout: %" PRIu32 "s remaining)",
-          (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].rssi, m_flap_cooldown_until - monotonictime);
+          (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].rssi, flap_remaining);
         continue;
         }
-      if (MyNetManager.IsWifiBadReconnectEnabled() && list[k].rssi <= m_bad_dbm)
+      if ((MyNetManager.IsWifiBadReconnectEnabled() ||
+           (m_flap_timeout > 0 && MyNetManager.m_connected_modem)) &&
+          list[k].rssi <= m_bad_dbm)
         {
         ESP_LOGD(TAG, "ScanDone: skipping ssid='%s' bssid='" MACSTR "' rssi=%d <= bad threshold %.1f",
           (const char*)list[k].ssid, MAC2STR(list[k].bssid), list[k].rssi, m_bad_dbm);
@@ -1667,10 +1738,18 @@ void esp32wifi::OutputStatus(int verbosity, OvmsWriter* writer)
       MAC2STR(m_sta_ap_info.bssid),
       MyNetManager.IsWifiOnline() ? "yes" : "no",
       MyNetManager.IsV2V3ConnCheckEnabled() ? "enabled" : "disabled");
-    if (m_flap_cooldown_until > monotonictime && MyNetManager.m_connected_modem)
+    if (MyNetManager.m_connected_modem)
       {
-      writer->printf("  Flap Timeout: paused reconnect to '%s' (" MACSTR ") for %" PRIu32 "s\n",
-        m_flap_ssid.c_str(), MAC2STR(m_flap_bssid), m_flap_cooldown_until - monotonictime);
+      OvmsRecMutexLock exclusive(&m_mutex);
+      for (size_t i = 0; i < WIFI_FLAP_MAX_ENTRIES; i++)
+        {
+        const wifi_flap_entry_t& entry = m_flap_entries[i];
+        if (entry.cooldown_until > monotonictime)
+          {
+          writer->printf("  Flap Timeout: paused reconnect to '%s' (" MACSTR ") for %" PRIu32 "s\n",
+            entry.ssid, MAC2STR(entry.bssid), entry.cooldown_until - monotonictime);
+          }
+        }
       }
     }
 
