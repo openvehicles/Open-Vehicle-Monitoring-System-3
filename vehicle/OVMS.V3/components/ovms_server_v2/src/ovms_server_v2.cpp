@@ -1025,7 +1025,7 @@ void OvmsServerV2::Connect()
     }
 
   if (m_last_rx == 0) m_last_rx = monotonictime;
-  m_connretry = 60; // Timeout for the connection attempt
+  m_connretry = m_updatetime_probe; // Timeout for the connection attempt
   return;
   }
 
@@ -1066,6 +1066,7 @@ void OvmsServerV2::Reconnect(int connretry)
 void OvmsServerV2::NoteReceive()
   {
   m_last_rx = monotonictime;
+  m_connretry = 0;
   m_probe_sent = false;
   }
 
