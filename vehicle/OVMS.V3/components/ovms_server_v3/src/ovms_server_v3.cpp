@@ -118,6 +118,7 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
           opts.keep_alive = MyOvmsServerV3->m_updatetime_keepalive;
           mg_set_protocol_mqtt(nc);
           mg_send_mqtt_handshake_opt(nc, MyOvmsServerV3->m_clientid.c_str(), opts);
+          MyOvmsServerV3->m_connretry = MyOvmsServerV3->m_updatetime_probe; // Timeout for the MQTT handshake
           }
         else
           {
@@ -182,6 +183,7 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
           MyOvmsServerV3->m_notify_data_waitentry = NULL;
           StandardMetrics.ms_s_v3_connected->SetValue(true);
           MyOvmsServerV3->SetStatus("OVMS V3 MQTT login successful", false, OvmsServerV3::Connected);
+          MyOvmsServerV3->m_connretry = 0;
           MyOvmsServerV3->m_connect_jitter = -1; // reset: allow new jitter selection in next network phase
           }
         }
@@ -1217,8 +1219,8 @@ void OvmsServerV3::Connect()
     return;
     }
 
-  if (m_last_rx == 0) m_last_rx = StandardMetrics.ms_m_monotonic->AsInt();
-  m_connretry = 60; // Timeout for the connection attempt
+  if (m_last_rx == 0) m_last_rx = monotonictime;
+  m_connretry = m_updatetime_probe; // Timeout for the connection attempt
   return;
   }
 
@@ -1243,6 +1245,7 @@ void OvmsServerV3::Disconnect()
 void OvmsServerV3::NoteReceive()
   {
   m_last_rx = monotonictime;
+  m_connretry = 0;
   m_probe_sent = false;
   }
 
