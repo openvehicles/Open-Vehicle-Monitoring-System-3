@@ -1023,6 +1023,9 @@ void OvmsServerV2::Connect()
     m_connretry = 60; // Try again in 60 seconds...
     return;
     }
+
+  if (m_last_rx == 0) m_last_rx = monotonictime;
+  m_connretry = 60; // Timeout for the connection attempt
   return;
   }
 
