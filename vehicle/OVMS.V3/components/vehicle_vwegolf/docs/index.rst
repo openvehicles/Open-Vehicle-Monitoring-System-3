@@ -137,6 +137,9 @@ Cabin Climate Control
 * The metric ``xvg.v.env.heated_front_window`` shows whether windscreen heating is active as part of remote
   pre-conditioning. It does not reflect the windscreen heater button on the dashboard
 * The windscreen heater uses additional energy, which reduces range when climatising on battery power
+* The outside temperature ``v.e.temp`` comes from the outside sensor's unfiltered value while the car is switched off,
+  and from the instrument cluster's filtered value (the one on the dashboard) while it is on, as in VW's own
+  telematics unit
 
 --------------
 Charge Control
