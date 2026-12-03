@@ -1216,6 +1216,9 @@ void OvmsServerV3::Connect()
     m_connection_counter = 0;
     return;
     }
+
+  if (m_last_rx == 0) m_last_rx = StandardMetrics.ms_m_monotonic->AsInt();
+  m_connretry = 60; // Timeout for the connection attempt
   return;
   }
 
