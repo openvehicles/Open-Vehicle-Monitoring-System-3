@@ -605,6 +605,7 @@ void test_charge_state_no_spurious_stop() {
 
 extern void test_crtd_replay();
 extern void test_bat_ctrl_all();
+extern void test_bap_all();
 
 int main() {
     printf("=== vehicle_vwegolf CAN decode tests ===\n");
@@ -624,6 +625,7 @@ int main() {
     test_charge_state_no_spurious_stop();
     test_crtd_replay();
     test_bat_ctrl_all();
+    test_bap_all();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

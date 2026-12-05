@@ -151,7 +151,7 @@ static std::vector<uint8_t> arm_write_body(canbus* bus) {
     for (auto& r : bus->tx_log) {
         if (!r.extended || r.id != BAP_CMD_ID) continue;
         bap::Element el;
-        if (asmb.feed(r.data, r.len, el) && el.opcode == bap::OP_SET_GET &&
+        if (asmb.feed(r.data, r.len, el, 0) && el.opcode == bap::OP_SET_GET &&
             el.lsg == bap::egolf::kLsg && el.func == bap::egolf::FUNC_PROFILES_ARRAY) {
             return std::vector<uint8_t>(el.body, el.body + el.bodyLen);
         }
@@ -414,8 +414,8 @@ void test_climate_no_trigger_without_profile() {
 // Regression: the reassembler is reset per command (else the profile read jams after cmd 1)
 // ---------------------------------------------------------------------------
 
-void test_climate_multiple_commands_reset_assembler() {
-    printf("\ntest_climate_multiple_commands_reset_assembler\n");
+void test_climate_multiple_commands_stale_partials() {
+    printf("\ntest_climate_multiple_commands_stale_partials\n");
     g_metrics = MetricStore{};
     auto* v = new OvmsVehicleVWeGolf();
 
@@ -429,31 +429,79 @@ void test_climate_multiple_commands_reset_assembler() {
     auto e1 = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
     v->IncomingFrameCan3(&e1);  // confirm
 
-    // Jam the reassembler BETWEEN commands: feed long-telegram START frames that are never
-    // continued, filling its pending slots (mirrors the wake-flood leaving half-reassembled
-    // telegrams). No command is in flight, so these must NOT be reset here.
+    // Leave half-reassembled telegrams BETWEEN commands: long-telegram START frames on every group
+    // that are never continued, plus a continuation that would fit one of them (mirrors frames lost
+    // in a wake flood). The old reassembler kept them and gave the 21-frame profile reply's
+    // continuations to them, so the 2nd command never read the profile and timed out.
     CAN_frame_t pf{};
     pf.MsgID = BAP_STS_ID; pf.origin = v->m_can3; pf.FIR.B.DLC = 8;
     const uint8_t partial[8] = {0x80, 0x28, 0x49, 0x59, 0x29, 0x01, 0x40, 0x00};  // long start, no cont
     for (int i = 0; i < 8; i++) pf.data.u8[i] = partial[i];
-    for (int i = 0; i < 6; i++) v->IncomingFrameCan3(&pf);
+    for (uint8_t g = 0; g < 4; g++) {
+        pf.data.u8[0] = (uint8_t)(0x80 | (g << 4));
+        for (int i = 0; i < 2; i++) v->IncomingFrameCan3(&pf);
+    }
+    auto stray = make_kcan_frame(v, BAP_STS_ID, {0xc0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07});
+    v->IncomingFrameCan3(&stray);
 
-    // --- Command 2: must STILL read the profile and fire. The kickoff resets the jammed
-    // reassembler, so the 21-frame profile reply reassembles again. Without the reset this hangs
-    // (the stale slots steal the array's continuations) and the command times out.
+    // --- Command 2: must STILL read the profile and fire: its reply's start frame replaces the
+    // leftover on its group, so the continuations reach the reply.
     kcan(v)->tx_log.clear();
     g_metrics = MetricStore{};  // clear hvac
     v->CommandClimateControl(true);
     auto s2 = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
-    v->IncomingFrameCan3(&s2);  // kickoff resets the reassembler
+    v->IncomingFrameCan3(&s2);
     inject_bap_status(v, bap::egolf::FUNC_BAP_CONFIG, {0x03, 0x00, 0x25, 0x00, 0x04, 0x00});  // ack -> GET
     inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
     CHECK(sent_trigger(kcan(v)),
-          "command 2: profile STILL read after reassembler churn -> trigger (reset works)");
+          "command 2: profile STILL read after leftover partial telegrams -> trigger");
     auto e2 = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x01});
     v->IncomingFrameCan3(&e2);
     CHECK(hvac_on(), "command 2 confirmed");
 
+    delete v;
+}
+
+// The KCAN reassembler gets the receive time: a continuation more than 500 ms after the previous frame
+// drops the message, so a stale start frame can't be completed by another telegram's continuation.
+void test_bap_reassembler_timeout() {
+    printf("\ntest_bap_reassembler_timeout\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+
+    // The profile-array reply as CAN frames (a long telegram: start frame + continuations).
+    std::vector<std::vector<uint8_t>> frames;
+    auto collect = [&](const uint8_t* frame, uint8_t dlc) -> bool {
+        frames.emplace_back(frame, frame + dlc);
+        return true;
+    };
+    const std::vector<uint8_t> body = make_profile0_array(0x06);
+    bap::sendElement(collect, bap::OP_STATUS, bap::egolf::kLsg, bap::egolf::FUNC_PROFILES_ARRAY,
+                     body.data(), static_cast<uint16_t>(body.size()));
+    CHECK(frames.size() > 2, "profile reply spans several frames");
+    auto feed_reply = [&](uint32_t startMs, uint32_t lastGapMs) {
+        for (size_t i = 0; i < frames.size(); i++) {
+            g_tick_count = startMs + (uint32_t)i * 10;  // mock: 1 tick = 1 ms
+            if (i == frames.size() - 1) g_tick_count += lastGapMs;
+            CAN_frame_t f{};
+            f.MsgID = BAP_STS_ID; f.origin = v->m_can3; f.FIR.B.DLC = (uint8_t)frames[i].size();
+            for (size_t b = 0; b < frames[i].size(); b++) f.data.u8[b] = frames[i][b];
+            v->IncomingFrameCan3(&f);
+        }
+    };
+
+    v->CommandClimateControl(true);
+    auto sts = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    v->IncomingFrameCan3(&sts);                                                                // kickoff
+    inject_bap_status(v, bap::egolf::FUNC_BAP_CONFIG, {0x03, 0x00, 0x25, 0x00, 0x04, 0x00});  // ack -> GET
+    kcan(v)->tx_log.clear();
+    feed_reply(1000, 600);
+    CHECK(!sent_trigger(kcan(v)), "last continuation 600 ms late -> reply dropped, no trigger");
+    feed_reply(3000, 0);
+    CHECK(sent_trigger(kcan(v)), "frames 10 ms apart -> reply read -> trigger");
+
+    g_tick_count = 0;
     delete v;
 }
 
@@ -1158,7 +1206,7 @@ static std::vector<uint8_t> timer_record_body(canbus* bus, uint8_t& func_out) {
     for (auto& r : bus->tx_log) {
         if (!r.extended || r.id != BAP_CMD_ID) continue;
         bap::Element el;
-        if (asmb.feed(r.data, r.len, el) && el.opcode == bap::OP_SET_GET &&
+        if (asmb.feed(r.data, r.len, el, 0) && el.opcode == bap::OP_SET_GET &&
             el.lsg == bap::egolf::kLsg && bap::egolf::timerSlotForFunc(el.func) >= 1) {
             func_out = el.func;
             return std::vector<uint8_t>(el.body, el.body + el.bodyLen);
@@ -1174,7 +1222,7 @@ static int timer_mask_written(canbus* bus) {
     for (auto& r : bus->tx_log) {
         if (!r.extended || r.id != BAP_CMD_ID) continue;
         bap::Element el;
-        if (asmb.feed(r.data, r.len, el) && el.opcode == bap::OP_SET_GET &&
+        if (asmb.feed(r.data, r.len, el, 0) && el.opcode == bap::OP_SET_GET &&
             el.lsg == bap::egolf::kLsg && el.func == bap::egolf::FUNC_TIMER_STATE && el.bodyLen >= 1)
             mask = el.body[0];
     }
@@ -1407,7 +1455,8 @@ void test_bat_ctrl_all() {
     test_climate_ignores_foreign_asg_array();
     test_climate_arm_sets_op_preserves_fields();
     test_climate_no_trigger_without_profile();
-    test_climate_multiple_commands_reset_assembler();
+    test_climate_multiple_commands_stale_partials();
+    test_bap_reassembler_timeout();
     test_climate_confirm_sets_hvac();
     test_climate_hvac_from_5ea();
     test_climate_hvac_clears_on_sleep();
