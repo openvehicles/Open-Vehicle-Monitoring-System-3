@@ -1689,7 +1689,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
       {
         // This was only tagged on Battery Type 1 (24kWh) but it is also valid for Type 2 (30kWh, 40kWh, 62kWh)
         //if (m_battery_type->AsInt(0) == BATTERY_TYPE_1_24kWh) {
-          uint8_t soh = (d[4] >> 1 & 0xF7);
+          uint8_t soh = d[4] >> 1;
           m_soh_instrument->SetValue(soh);
           ESP_LOGD(TAG, "IncomingFrameCan1 SOH: %d", soh);
           if (!MyConfig.GetParamValueBool("xnl", "soh.newcar", false))
