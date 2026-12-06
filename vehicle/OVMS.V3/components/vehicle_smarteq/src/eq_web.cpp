@@ -876,8 +876,8 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
   c.input_slider("12V Reference Voltage", "ref12V", 3, "V", -1, atof(map_veh["12v.ref"].c_str()), 12.60, 12.20, 13.05, 0.05,
     "<p>Reference voltage of the 12V battery (default: 12.60V). Sets <code>[vehicle] 12v.ref</code>.</p>");
 
-  c.input_slider("12V Alert Threshold", "alert12V", 3, "V", -1, atof(map_veh["12v.alert"].c_str()), 1.60, 0.50, 2.50, 0.05,
-    "<p>Allowed voltage drop below 12V reference voltage before triggering a 12V alert (default: 1.60V). Sets <code>[vehicle] 12v.alert</code>.</p>");
+  c.input_slider("12V Alert Threshold", "alert12V", 3, "V", -1, atof(map_veh["12v.alert"].c_str()), 0.90, 0.50, 2.50, 0.05,
+    "<p>Allowed voltage drop below 12V reference voltage before triggering a 12V alert (default EQ: 0.90V, Global: 1.60V). Sets <code>[vehicle] 12v.alert</code>.</p>");
 
   c.input_slider("Start 12V trickle charge at", "trickle_charging", 3, "V", -1, atof(map["12v.trickle.charging"].c_str()), 12.00, 11.50, 12.50, 0.05,
     "<p>Voltage threshold to initiate 12V trickle charging (default: 12.00V). Sets <code>[xsq] 12v.trickle.charging</code>.</p>");
