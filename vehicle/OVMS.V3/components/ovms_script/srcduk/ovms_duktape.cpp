@@ -1703,23 +1703,39 @@ void OvmsDuktape::DukTapeInit()
 void OvmsDuktape::DukTapeTask()
   {
   duktape_queue_t msg;
+  TickType_t last_yield = xTaskGetTickCount();
 
   ESP_LOGI(TAG,"Duktape: Scripting task is running");
   esp_task_wdt_add(NULL); // WATCHDOG is active for this task
 
   while(1)
     {
-    if (xQueueReceive(m_duktaskqueue, &msg, pdMS_TO_TICKS(5000))==pdTRUE)
+    bool queue_was_empty = (uxQueueMessagesWaiting(m_duktaskqueue) == 0);
+    if (xQueueReceive(m_duktaskqueue, &msg, pdMS_TO_TICKS(5000)) == pdTRUE)
       {
-      esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
+      if (queue_was_empty)
+        {
+        last_yield = xTaskGetTickCount();
+        }
       ProcessJob(msg);
       if (msg.waitcompletion)
         {
         // Signal the completion...
         xSemaphoreGive(msg.waitcompletion);
         }
+      esp_task_wdt_reset(); // Reset WATCHDOG timer after completing job
+      if ((xTaskGetTickCount() - last_yield) >= pdMS_TO_TICKS(100))
+        {
+        // Yield briefly during sustained queue backlogs so IDLE1 can feed TWDT
+        vTaskDelay(1);
+        last_yield = xTaskGetTickCount();
+        }
       }
-    esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
+    else
+      {
+      esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
+      last_yield = xTaskGetTickCount();
+      }
     }
   }
 
