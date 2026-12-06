@@ -1167,9 +1167,9 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandSetChargeCurrent(uint16_t limit) {
-    // Persistent charge-current-limit edit: RMW profile 0's maxCurrent (snapped to an allowed BCU
-    // step). This is a settings change the car honors on its next charge — it does NOT start a
-    // charge. Shares the BatteryControl command path with climate (one command in flight at a time).
+    // Persistent charge-current-limit edit: RMW profile 0's maxCurrent (clamped to 2-32 A). This is a
+    // settings change the car honors on its next charge — it does NOT start a charge. Shares the
+    // BatteryControl command path with climate (one command in flight at a time).
     return m_batctrl.SetChargeCurrent(limit) ? Success : Fail;
 }
 
@@ -1385,11 +1385,11 @@ void OvmsVehicleVWeGolf::CommandSetProfile(OvmsWriter* writer, int argc, const c
         if (vwe_ciequal(f, "current") || vwe_ciequal(f, "cur") || vwe_ciequal(f, "amps")) {
             int a = atoi(v);
             if (a <= 0) { writer->puts("current: expected a positive amp value."); return; }
-            uint8_t snapped = bap::egolf::clampMaxCurrent((uint16_t)a);  // snap to 5/10/13/32, cap 0x20
-            edit.maxCurrent = snapped;
+            uint8_t clamped = bap::egolf::clampMaxCurrent((uint16_t)a);  // 2-32 A, hard cap 0x20
+            edit.maxCurrent = clamped;
             edit.fields |= PE::F_CURRENT;
-            if ((int)snapped != a)
-                writer->printf("Note: current %dA snapped to %uA (allowed: 5/10/13/32).\n", a, snapped);
+            if ((int)clamped != a)
+                writer->printf("Note: current %dA clamped to %uA (range: 2-32).\n", a, clamped);
         } else if (vwe_ciequal(f, "minsoc") || vwe_ciequal(f, "min")) {
             if (!isGlobal) { writer->puts("minsoc applies only to profile 0 (Optionen)."); return; }
             int s = atoi(v);

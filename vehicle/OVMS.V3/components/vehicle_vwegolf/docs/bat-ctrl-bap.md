@@ -4,6 +4,7 @@ References:
 - https://github.com/karlsen-technologies/smartkar-cano-new/tree/2b191b8e9066d494125b3c0338787a347ec8d205/docs/canbus-reverse-engineering — `BAP_PROTOCOL.md` and `BAP_BATTERY_CONTROL.md` (thomasakarlsen; supersedes e-golf-comfort-can for BAP). Pinned to the commit this reference was validated against.
 - MIB2 firmware RE — message/field names below marked *(MIB2 FW)*
 - Local BAP framing notes: `vw-bap-protocol.md` (being aligned to standard terminology)
+- BCU firmware analysis: [bcu-firmware.md](bcu-firmware.md) — which SETs the BCU accepts, how the charger uses `maxCurrent`, when profiles are written to flash
 
 Terminology (standard BAP terms; the left column lists informal terms sometimes seen elsewhere):
 
@@ -174,10 +175,10 @@ Frames 2..N (cont): C0 <RA0 record: 20 fixed bytes + length-prefixed name …>
   `(op | charge) & ~(climate | onBattery)`;
   see Charge Control).
 
-Field scales (firmware-confirmed, MIB2 RE): maxCurrent = **raw amperes** from the set
-{5,10,13,32}; targetChargeLevel / minChargeLevel = raw %, step 10; temperature (byte 12)
-`raw = °C×10 − 100` (22.0 °C → `0x78`); operation bit0 charge · bit1 climate · bit2
-climateWithoutExternalSupply.
+Field scales (firmware-confirmed, MIB2 RE): maxCurrent = **raw amperes**, used by the BCU as a
+plain cap for any value 1–32 (the MIB UI offers 5, 10, 13 and 32); targetChargeLevel /
+minChargeLevel = raw %, step 10; temperature (byte 12) `raw = °C×10 − 100` (22.0 °C → `0x78`);
+operation bit0 charge · bit1 climate · bit2 climateWithoutExternalSupply.
 
 #### Compact RecordAddr-6 form — NOT used (reference)
 
@@ -244,9 +245,12 @@ only); charge state is read from the existing `0x594` broadcast.
 > climate (no successful profile read + arm → no trigger), so a failed arm can never fall through to
 > an unintended start.
 
-**Set charge current** — edits the `maxCurrent` field of profile 0. Requested amps are snapped to the
-allowed set **{5, 10, 13, 32} A** per phase (`clampMaxCurrent`; the car turns any out-of-set value
-into 10 A, so the value is snapped first). Behaviour depends on whether a charge is running:
+**Set charge current** — edits the `maxCurrent` field of profile 0. Any whole amp value from
+**2 to 32 A** per phase is written as requested (`clampMaxCurrent` clamps outside that range). The
+BCU uses it as a plain cap on the charge current (firmware analysis, see `bcu-firmware.md`; 2, 5, 10,
+13 and 32 A are tested on the car). 2 A is the floor because at 1 A the car keeps stopping and
+restarting the charge. The MIB shows a value outside its own list (5, 10, 13, 32) as 10 A,
+but that is display only. Behaviour depends on whether a charge is running:
 
 * **Not charging** — a pure settings edit: writes only `maxCurrent` (operation untouched), **no
   trigger**; confirmed by the FSG's SET echo `49 59 bx`. The car honours it on its next charge.
