@@ -45,6 +45,7 @@ bool decodeElement(const uint8_t* elem, uint16_t len, Element& out) {
   decodeHeader(elem, out.opcode, out.lsg, out.func);
   out.body = (len > 2) ? (elem + 2) : nullptr;
   out.bodyLen = (uint16_t)(len - 2);
+  out.startMs = 0;
   return true;
 }
 
