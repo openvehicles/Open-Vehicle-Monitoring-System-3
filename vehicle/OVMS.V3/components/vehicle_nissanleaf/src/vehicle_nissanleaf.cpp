@@ -124,6 +124,12 @@ void ccDisableTimer(TimerHandle_t timer)
   nl->CcDisableTimer();
   }
 
+void bodyCommandTimer(TimerHandle_t timer)
+  {
+  OvmsVehicleNissanLeaf* nl = (OvmsVehicleNissanLeaf*) pvTimerGetTimerID(timer);
+  nl->BodyCommandTimer();
+  }
+
 // The published battery types are...
 // ZE0 - 24kWh (3 variants 2011-12, 2013-14, 2015)
 // AZE0 - 24kWh (2 variants 2013-15, 2015), 30kWh
@@ -261,6 +267,7 @@ OvmsVehicleNissanLeaf::OvmsVehicleNissanLeaf()
   m_remoteCommandTimer = xTimerCreate("Nissan Leaf Remote Command", 100 / portTICK_PERIOD_MS, pdTRUE, this, remoteCommandTimer);
   m_ccDisableTimer = xTimerCreate("Nissan Leaf CC Disable", 1000 / portTICK_PERIOD_MS, pdFALSE, this, ccDisableTimer);
   m_MITMstop = xTimerCreate("Nissan Leaf MITM Chargestop Disable", 1000 / portTICK_PERIOD_MS, pdFALSE, this, MITMDisableTimerCallback);
+  m_bodyCommandTimer = xTimerCreate("Nissan Leaf Body Command", 100 / portTICK_PERIOD_MS, pdTRUE, this, bodyCommandTimer);
 
   //load custom shell commands
   CommandInit();
@@ -407,6 +414,12 @@ void OvmsVehicleNissanLeaf::CommandInit()
     "Where <request> includes mode (01, 02, 09, 10, 1A, 21 or 22) and pid.\n"
     "Example: 79B 7BB 2101", 3, 3);
   cmd_can2->RegisterCommand("broadcast", "Send OBD2 request as broadcast", shell_obd_request, "<request>", 1, 1);
+
+  // Body commands, all gated on config xnl/control.enabled
+  cmd_xnl->RegisterCommand("chargeport", "Open chargeport", shell_body_command);
+  cmd_xnl->RegisterCommand("horn", "Sound the horn", shell_body_command);
+  cmd_xnl->RegisterCommand("flash", "Flash the exterior lights", shell_body_command);
+  cmd_xnl->RegisterCommand("buzzer", "Sound the key warning buzzer", shell_body_command);
   }
 
 
@@ -1964,6 +1977,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
   { // CAN2 is connected to CAR-CAN
   uint8_t *d = p_frame->data.u8;
+  m_can2_rx_time = esp_log_timestamp();
 
   switch (p_frame->MsgID)
     {
@@ -2016,6 +2030,9 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         }
       break;
     case 0x35d:
+      // keep the system control frame of the BCM for the body command heartbeat
+      memcpy(m_bcm_control, d, 8);
+      m_bcm_control_time = m_can2_rx_time;
       // Rear defogger relay request from the BCM. Only used on 2013+ cars.
       if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
         {
@@ -2057,6 +2074,13 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
           break;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 Gear: %d", StandardMetrics.ms_v_env_gear->AsInt());
+      break;
+    case 0x50a:
+      // byte 5 reads 1 while the VCM releases the charge port lid
+      if (d[5] == 0x01)
+        {
+        m_lid_release_time = m_can2_rx_time | 1;
+        }
       break;
     case 0x50d:
       // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars.
@@ -2149,6 +2173,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       ESP_LOGV(TAG, "IncomingFrameCan2 Odometer: %f %s", StandardMetrics.ms_v_pos_odometer->AsFloat(m_odometer_units), m_odometer_units == Miles ? "mi" : "km");
       break;
     case 0x60d:
+      m_bcm_state_time = m_can2_rx_time;
       StandardMetrics.ms_v_door_trunk->SetValue(d[0] & 0x80);
       StandardMetrics.ms_v_door_rr->SetValue(d[0] & 0x40);
       StandardMetrics.ms_v_door_rl->SetValue(d[0] & 0x20);
@@ -2362,6 +2387,14 @@ void OvmsVehicleNissanLeaf::Ticker1(uint32_t ticker)
   // Update any derived values
   // Energy used varies a lot during driving
   HandleEnergy();
+
+  // result of a lock or unlock body command that needs attention
+  const char* alert = m_body_alert;
+  if (alert)
+    {
+    m_body_alert = NULL;
+    MyNotify.NotifyString("alert", "v-nissanleaf.lock.status", alert);
+    }
   }
 
 /**
@@ -2980,14 +3013,253 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandClimateControl(bool
   return RemoteCommandHandler(climatecontrolon ? ENABLE_CLIMATE_CONTROL : DISABLE_CLIMATE_CONTROL);
   }
 
+// 2013-2015 cars ignore the TCU lock and unlock frames, the BCM does it with a body command
+static bool UseBodyLock()
+  {
+  int model_year = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
+  return MyConfig.GetParamValueBool("xnl", "control.enabled", false) && model_year >= 2013 && model_year <= 2015;
+  }
+
 OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandLock(const char* pin)
   {
+  if (UseBodyLock())
+    {
+    return BodyCommandStart(BODY_LOCK);
+    }
   return RemoteCommandHandler(LOCK_DOORS);
   }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandUnlock(const char* pin)
   {
+  if (UseBodyLock())
+    {
+    return BodyCommandStart(BODY_UNLOCK);
+    }
   return RemoteCommandHandler(UNLOCK_DOORS);
+  }
+
+////////////////////////////////////////////////////////////////////////
+// Body commands, sent on the CAR bus. All gated on config xnl/control.enabled (default false).
+//
+// The BCM is the master of the body network: the network stays awake as long
+// as it sees the BCM's system control frame 0x35d, so that frame wakes a
+// sleeping car without waking the EV system. The charge port lid opens on the
+// request bit the BCM sets in that frame for the key fob. Everything else
+// uses the active tests of the BCM (service 0x30 in session 0xC0 on 0x745).
+
+void OvmsVehicleNissanLeaf::BodyCommandAdd(uint8_t wait, uint16_t id, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5)
+  {
+  body_step_t step = { wait, id, { b0, b1, b2, b3, b4, b5, 0, 0 } };
+  m_body_steps.push_back(step);
+  }
+
+OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::BodyCommandStart(BodyCommand command)
+  {
+  int model_year = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
+  if (cfg_ze1 || model_year < 2013 || model_year > 2015)
+    {
+    return NotImplemented;
+    }
+  if (!cfg_enable_write)
+    {
+    ESP_LOGE(TAG, "Body commands need config xnl/canwrite");
+    return Fail;
+    }
+  if (!MyConfig.GetParamValueBool("xnl", "control.enabled", false))
+    {
+    ESP_LOGE(TAG, "Body commands need config xnl/control.enabled");
+    return Fail;
+    }
+  if (m_body_phase != 0)
+    {
+    ESP_LOGW(TAG, "Body command refused: another one is running");
+    return Fail;
+    }
+  if (m_ready)
+    {
+    ESP_LOGW(TAG, "Body command refused: car is ready to drive");
+    return Fail;
+    }
+  if (command == BODY_LOCK && BodyDoorOpen())
+    {
+    ESP_LOGW(TAG, "Lock refused: a door is open");
+    return Fail;
+    }
+
+  m_body_steps.clear();
+  switch (command)
+    {
+    case BODY_CHARGEPORT:
+      // the lid request of the BCM, three frames cover a lost one
+      for (int i = 0; i < 3; i++)
+        {
+        BodyCommandAdd(1, 0x35d, 0x00, 0x03, 0x00, 0x00, 0x00, 0x08);
+        }
+      break;
+    case BODY_LOCK:
+    case BODY_UNLOCK:
+      // active test 0x05 (door lock): 1 = lock all, 2 = unlock all
+      BodyCommandAdd(1, 0x745, 0x02, 0x10, 0xc0, 0x00, 0x00, 0x00);
+      BodyCommandAdd(3, 0x745, 0x04, 0x30, 0x05, 0x00, (command == BODY_LOCK) ? 0x01 : 0x02, 0x00);
+      break;
+    case BODY_HORN:
+      // active test 0x22 (vehicle security horn): one 0.5s honk
+      BodyCommandAdd(1, 0x745, 0x02, 0x10, 0xc0, 0x00, 0x00, 0x00);
+      BodyCommandAdd(3, 0x745, 0x04, 0x30, 0x22, 0x00, 0x01, 0x00);
+      break;
+    case BODY_LIGHTS:
+      // active test 0x3b (head lamp): low beams on for 1s
+      BodyCommandAdd(1, 0x745, 0x02, 0x10, 0xc0, 0x00, 0x00, 0x00);
+      BodyCommandAdd(3, 0x745, 0x04, 0x30, 0x3b, 0x20, 0x01, 0x00);
+      BodyCommandAdd(10, 0x745, 0x04, 0x30, 0x3b, 0x20, 0x00, 0x00);
+      break;
+    case BODY_BUZZER:
+      // active test 0x08 (key warning buzzer): on for 0.7s
+      BodyCommandAdd(1, 0x745, 0x02, 0x10, 0xc0, 0x00, 0x00, 0x00);
+      BodyCommandAdd(3, 0x745, 0x04, 0x30, 0x08, 0x20, 0x01, 0x00);
+      BodyCommandAdd(7, 0x745, 0x04, 0x30, 0x08, 0x20, 0x00, 0x00);
+      break;
+    }
+
+  m_body_command = command;
+  m_body_pos = 0;
+  m_lid_release_time = 0;
+  // if the body network is asleep, wake it and keep it awake while the command runs
+  m_body_heartbeat = (esp_log_timestamp() - m_can2_rx_time) > 1500;
+  m_body_ticks = 20; // the BCM has 2s to show up
+  m_body_phase = 1;
+  ESP_LOGI(TAG, "Body command %d started%s", command, m_body_heartbeat ? ", waking the body network" : "");
+  xTimerStart(m_bodyCommandTimer, 0);
+  return Success;
+  }
+
+bool OvmsVehicleNissanLeaf::BodyDoorOpen()
+  {
+  return StandardMetrics.ms_v_door_fl->AsBool() || StandardMetrics.ms_v_door_fr->AsBool() ||
+         StandardMetrics.ms_v_door_rl->AsBool() || StandardMetrics.ms_v_door_rr->AsBool() ||
+         StandardMetrics.ms_v_door_trunk->AsBool();
+  }
+
+// alert: text for the notification raised by Ticker1, the command has already returned to its caller
+void OvmsVehicleNissanLeaf::BodyCommandStop(const char* result, const char* alert /*=NULL*/)
+  {
+  xTimerStop(m_bodyCommandTimer, 0);
+  m_body_phase = 0;
+  m_body_heartbeat = false;
+  ESP_LOGI(TAG, "Body command %d: %s", m_body_command, result);
+  if (alert) m_body_alert = alert;
+  }
+
+// Called every 100ms while a body command runs
+void OvmsVehicleNissanLeaf::BodyCommandTimer()
+  {
+  uint32_t now = esp_log_timestamp();
+
+  if (m_body_heartbeat)
+    {
+    // Once the BCM sends its own system control frame, copy it so that its
+    // relay requests in byte 0 are kept. Byte 1 = 3 keeps the network awake.
+    uint8_t data[8] = {0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    if (now - m_bcm_control_time < 300)
+      {
+      memcpy(data, m_bcm_control, 8);
+      data[1] = 0x03;
+      }
+    m_can2->WriteStandard(0x35d, 8, data);
+    }
+
+  if (m_body_phase == 1)
+    {
+    // The VCM answers before the BCM is up, so wait for the BCM's 0x60d. It brings fresh door states too.
+    if (now - m_bcm_state_time >= 300)
+      {
+      if (m_body_ticks == 0)
+        {
+        BodyCommandStop("no answer from the BCM",
+          (m_body_command == BODY_LOCK) ? "Lock failed: no answer from the BCM" :
+          (m_body_command == BODY_UNLOCK) ? "Unlock failed: no answer from the BCM" : NULL);
+        }
+      else m_body_ticks--;
+      return;
+      }
+    if (m_body_command == BODY_LOCK && BodyDoorOpen())
+      {
+      BodyCommandStop("refused, a door is open", "Lock failed: a door is open");
+      return;
+      }
+    m_body_phase = 2;
+    m_body_ticks = 1;
+    }
+
+  if (m_body_phase == 2)
+    {
+    if (--m_body_ticks > 0) return;
+    body_step_t& step = m_body_steps[m_body_pos++];
+    m_can2->WriteStandard(step.id, 8, step.data);
+    if (m_body_pos < m_body_steps.size())
+      {
+      m_body_ticks = m_body_steps[m_body_pos].wait;
+      }
+    else
+      {
+      // all frames sent, give the car time to show the result
+      m_body_phase = 3;
+      m_body_ticks = (m_body_command == BODY_CHARGEPORT) ? 15 :
+                     (m_body_command == BODY_LOCK || m_body_command == BODY_UNLOCK) ? 20 : 7;
+      }
+    return;
+    }
+
+  switch (m_body_command)
+    {
+    case BODY_CHARGEPORT:
+      if (m_lid_release_time != 0) { BodyCommandStop("charge port released"); return; }
+      if (m_body_ticks == 0) { BodyCommandStop("no release from the VCM"); return; }
+      break;
+    case BODY_LOCK:
+      if (StandardMetrics.ms_v_env_locked->AsBool()) { BodyCommandStop("locked"); return; }
+      if (m_body_ticks == 0) { BodyCommandStop("no lock from the BCM", "Lock failed: no lock from the BCM"); return; }
+      break;
+    case BODY_UNLOCK:
+      if (!StandardMetrics.ms_v_env_locked->AsBool())
+        {
+        if (m_alarm_armed) BodyCommandStop("unlocked, alarm still armed", "Unlocked, the alarm is still armed");
+        else BodyCommandStop("unlocked");
+        return;
+        }
+      if (m_body_ticks == 0) { BodyCommandStop("no unlock from the BCM", "Unlock failed: no unlock from the BCM"); return; }
+      break;
+    default:
+      if (m_body_ticks == 0) { BodyCommandStop("sent"); return; }
+      break;
+    }
+  m_body_ticks--;
+  }
+
+void OvmsVehicleNissanLeaf::shell_body_command(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
+  {
+  OvmsVehicleNissanLeaf* nl = GetInstance(writer);
+  if (!nl)
+    return;
+
+  const char* what = cmd->GetName();
+  BodyCommand command = BODY_CHARGEPORT;
+  if (strcmp(what, "horn") == 0) command = BODY_HORN;
+  else if (strcmp(what, "flash") == 0) command = BODY_LIGHTS;
+  else if (strcmp(what, "buzzer") == 0) command = BODY_BUZZER;
+
+  switch (nl->BodyCommandStart(command))
+    {
+    case Success:
+      writer->puts("Sent");
+      break;
+    case NotImplemented:
+      writer->puts("Error: not available for this model");
+      break;
+    default:
+      writer->puts("Error: refused - see log");
+      break;
+    }
   }
 
 /**

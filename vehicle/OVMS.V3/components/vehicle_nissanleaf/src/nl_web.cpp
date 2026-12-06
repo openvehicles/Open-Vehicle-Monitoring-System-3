@@ -74,6 +74,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
   auto lock = MyConfig.Lock();
   std::string error;
   bool canwrite;
+  bool bodycommands;
   bool socnewcar;
   bool sohnewcar;
   bool ze1;
@@ -95,6 +96,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
     socnewcar           = (c.getvar("socnewcar") == "yes");
     sohnewcar           = (c.getvar("sohnewcar") == "yes");
     canwrite            = (c.getvar("canwrite") == "yes");
+    bodycommands        = (c.getvar("bodycommands") == "yes");
     ze1                 = (c.getvar("ze1") == "yes");
 
     // check:
@@ -127,6 +129,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
       MyConfig.SetParamValueBool("xnl", "soc.newcar", socnewcar);
       MyConfig.SetParamValueBool("xnl", "soh.newcar", sohnewcar);
       MyConfig.SetParamValueBool("xnl", "canwrite",   canwrite);
+      MyConfig.SetParamValueBool("xnl", "control.enabled", bodycommands);
       MyConfig.SetParamValueBool("xnl", "ze1", ze1);
 
       c.head(200);
@@ -152,6 +155,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
     socnewcar           = MyConfig.GetParamValueBool("xnl", "soc.newcar", false);
     sohnewcar           = MyConfig.GetParamValueBool("xnl", "soh.newcar", false);
     canwrite            = MyConfig.GetParamValueBool("xnl", "canwrite", false);
+    bodycommands        = MyConfig.GetParamValueBool("xnl", "control.enabled", false);
     ze1                 = MyConfig.GetParamValueBool("xnl", "ze1", false);
 
     c.head(200);
@@ -193,6 +197,9 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
   c.fieldset_start("Remote Control");
   c.input_checkbox("Enable CAN writes", "canwrite", canwrite,
     "<p>Controls overall CAN write access, some functions like remote heating depend on this.</p>");
+  c.input_checkbox("Enable body commands", "bodycommands", bodycommands,
+    "<p>Master switch for the lock, unlock, charge port, horn, lights and buzzer commands through the body control module, "
+    "for model years 2013 to 2015. Seen on a 2015 Leaf only.</p>");
   c.input("number", "Model year", "modelyear", modelyear.c_str(), "Default: " STR(DEFAULT_MODEL_YEAR),
     "<p>This determines the format of CAN write messages as it differs slightly between model years.</p>",
     "min=\"2011\" step=\"1\"", "");
