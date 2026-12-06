@@ -687,10 +687,10 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandDDT4List(int verbosity
   writer->puts("  Digital Speedometer always km/h: 69");
   writer->puts("  -------------------------------");
   writer->puts("--Climate area config");
-  writer->puts("  Zone: 1");
-  writer->puts("  Zone: 2");
-  writer->puts("  Zone: 3");
-  writer->puts("  Zone: 4");
+  writer->puts("  Zone 1: 71");
+  writer->puts("  Zone 2: 72");
+  writer->puts("  Zone 3: 73");
+  writer->puts("  Zone 4: 74");
   writer->puts("  -------------------------------");
   return Success;
 }

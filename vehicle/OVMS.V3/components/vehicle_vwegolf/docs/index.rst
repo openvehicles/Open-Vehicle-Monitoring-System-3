@@ -115,10 +115,9 @@ Metric                           Meaning
   door. Each door reports its own lock state: the per-door lock metrics show which doors are unlocked, and
   ``v.e.locked`` reads ``no`` as soon as one door is unlocked
 * Left / right: the car reports doors, windows and locks per driver / passenger side. OVMS maps them to left / right
-  using ``xvg.v.rhd``. This was verified on a left-hand-drive car only; the right-hand-drive mapping follows the OEM
-  telematics unit's firmware. Owners of right-hand-drive cars: please report in a
-  `GitHub issue <https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3/issues>`_ whether ``xvg.v.rhd``
-  reads ``yes`` and whether the doors and windows show on the correct side
+  using ``xvg.v.rhd``. Verified on a left-hand-drive car and on a right-hand-drive car (UK); please report
+  anything shown on the wrong side in a
+  `GitHub issue <https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3/issues>`_
 
 ---------------------
 Cabin Climate Control
@@ -137,6 +136,9 @@ Cabin Climate Control
 * The metric ``xvg.v.env.heated_front_window`` shows whether windscreen heating is active as part of remote
   pre-conditioning. It does not reflect the windscreen heater button on the dashboard
 * The windscreen heater uses additional energy, which reduces range when climatising on battery power
+* The outside temperature ``v.e.temp`` comes from the outside sensor's unfiltered value while the car is switched off,
+  and from the instrument cluster's filtered value (the one on the dashboard) while it is on, as in VW's own
+  telematics unit
 
 --------------
 Charge Control
@@ -147,7 +149,9 @@ Charge control only applies to the default settings in the car, not the user def
 This means:
 
 * Current limit does not apply by default if you have departure timers enabled because the car will not use the default settings.
-* The moment you use the charge control feature the car will switch to the default charge profile, charging it to 100% SoC
+* The moment you use the charge control feature the car will switch to the default charge profile (profile 0,
+  "Optionen") and charge immediately with its settings, including its charge limit. Where profile 0 sets no limit
+  (``xvg charge profile list`` shows ``-`` under TgtSoC), the car charges to 100% SoC
 * You cannot switch back to your departure timer via OVMS, press the delayed charging button on the charge port
 
 Furthermore to make it compatible with climate control:
