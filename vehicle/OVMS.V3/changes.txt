@@ -1,6 +1,13 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- VW e-Golf: charge values stay live while the car charges with KCAN asleep (AC charging). The module
+    now also listens on FCAN (can2, listen-only, never transmits) and uses it only while KCAN is
+    silent: SoC, pack current / voltage / power, charge current / power, charging state, type and
+    time to full, pack temperature and energy content, and the battery control unit's plug /
+    charge / climate status. An MCP2515 hardware filter passes only these frames (about 70 of
+    FCAN's ~900 frames/s); it is set again whenever can2 restarts. The range estimate is not
+    included and keeps its last value until KCAN wakes up.
 - Nissan Leaf, model year set to 2013 or later (not ZE1):
     - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
       set when shifting to D or R and the trip counters were not reset.

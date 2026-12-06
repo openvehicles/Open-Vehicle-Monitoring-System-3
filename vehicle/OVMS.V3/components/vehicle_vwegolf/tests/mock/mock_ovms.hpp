@@ -113,6 +113,30 @@ struct OvmsNotify {
 };
 extern OvmsNotify MyNotify;
 
+// Event system stub (real OVMS: MyEvents, ovms_events.h). Keeps the registered callbacks so a test can
+// signal an event and check the handler ran. SignalEvent runs them at once (the real one queues them
+// for the events task) and returns how many ran.
+typedef std::function<void(std::string, void*)> EventCallback;
+struct OvmsEvents {
+    struct Entry { std::string caller, event; EventCallback cb; };
+    std::vector<Entry> entries;
+    void RegisterEvent(std::string caller, std::string event, EventCallback cb) {
+        entries.push_back({caller, event, cb});
+    }
+    void DeregisterEvent(std::string caller) {
+        std::vector<Entry> keep;
+        for (auto& e : entries) if (e.caller != caller) keep.push_back(e);
+        entries.swap(keep);
+    }
+    int SignalEvent(const std::string& event, void* data = nullptr) {
+        int n = 0;
+        auto copy = entries;  // a callback may (de)register
+        for (auto& e : copy) if (e.event == event) { e.cb(event, data); n++; }
+        return n;
+    }
+};
+extern OvmsEvents MyEvents;
+
 // Unit tags used in some metric SetValue calls (real code passes metric_unit_t; ignored here)
 static constexpr int Minutes = 0;
 static constexpr int Amps    = 0;

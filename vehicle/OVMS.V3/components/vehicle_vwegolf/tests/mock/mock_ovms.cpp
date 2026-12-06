@@ -9,3 +9,4 @@ OvmsConfig          MyConfig;
 OvmsCommandApp      MyCommandApp;
 OvmsVehicleFactory  MyVehicleFactory;
 OvmsNotify          MyNotify;
+OvmsEvents          MyEvents;
