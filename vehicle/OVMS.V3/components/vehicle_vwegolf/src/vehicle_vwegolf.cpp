@@ -44,9 +44,6 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     // gear-selector frame 0x187 in IncomingFrameCan3. -1 until first seen in D/B.
     m_recup_level = MyMetrics.InitInt("xvg.v.recup", SM_STALE_MIN, -1);
 
-    // Front windscreen heating active during remote pre-conditioning (0x594 byte 7 bit 7).
-    m_env_heated_front_window = MyMetrics.InitBool("xvg.v.env.heated_front_window", SM_STALE_MIN, false);
-
     // Body signals from the comfort bus (decoded in IncomingFrameCan3). Windows and per-door locks
     // can't change while the car sleeps, so they go stale slowly: a window left open while parked
     // stays visible. Metric names must be literals (OvmsMetric keeps the pointer).
@@ -71,6 +68,9 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 
     // The climate controller drives the BCU over the KCAN (comfort) bus.
     m_batctrl.SetBus(m_can3);
+    // BCU status metrics (xvg.v.env.climate.*, xvg.v.env.heated_front_window, xvg.v.c.bcu.*,
+    // xvg.v.c.plug.*), fed passively from the BCU's PlugState / ChargeState / ClimateState broadcasts.
+    m_batctrl.InitStatusMetrics();
 
     OvmsCommand* cmd_vweg = MyCommandApp.RegisterCommand("xvg", "VW e-Golf controls");
     cmd_vweg->RegisterCommand("offline", "Stop sending OCU keepalive (diagnostic)", [this](...) {
@@ -630,10 +630,8 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
             //   //
             // }
 
-            // Front window heating active during remote pre-conditioning (bit 7). Follows the profile 0
-            // operation2 heater bit while climate runs; not set by the dashboard heater button.
-            tmp_u8 = ((uint8_t)(d[7] & 0x80) >> 7);
-            m_env_heated_front_window->SetValue(tmp_u8 == 0x1);
+            // Bit 7 is the BCU's front window heating request, not the heater state, so it is not
+            // decoded: xvg.v.env.heated_front_window comes from the BCU's ClimateState (0x12).
 
             // ESP_LOGV(TAG, "0x0594 charging=%d timer=%d type=%s setpoint=%.1f°C",
                      // StdMetrics.ms_v_charge_inprogress->AsBool(),

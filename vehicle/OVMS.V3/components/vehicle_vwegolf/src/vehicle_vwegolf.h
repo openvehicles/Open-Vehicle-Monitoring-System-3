@@ -134,9 +134,6 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // D1 = 1, D2 = 2, D3 = 3, B = 4. -1 = N/A (not in gear D or B).
     OvmsMetricInt* m_recup_level = nullptr;
 
-    // Heated front windshield
-    OvmsMetricBool* m_env_heated_front_window = nullptr;
-
     // Body signals (comfort bus): window positions, per-door locks, side lights.
     // The door / window frames are driver / passenger based; m_rhd (from 0x32A) maps them to left /
     // right, as the OEM OCU does. Array index: 0 fl, 1 fr, 2 rl, 3 rr.

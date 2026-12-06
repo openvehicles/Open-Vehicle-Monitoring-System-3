@@ -197,7 +197,8 @@ static void test_bap_long_length() {
     CHECK(small.stats().replaced == 1, "the oversize start still clears its group");
 }
 
-// Seen on the car: a ClimateState heartbeat lost its continuation, then the profile list lost one continuation, and the
+// A false alert seen on the car ("Window/seat heating not started: unknown (14)"): a
+// ClimateState heartbeat lost its continuation, then the profile list lost one continuation, and the
 // old reassembler completed the stale ClimateState start with the list's last frame (c0 65 6e 64)
 // as 00 00 00 0a 65 6e 64.
 static void test_bap_stitch_lost_continuation() {
@@ -232,6 +233,37 @@ static void test_bap_eviction() {
     CHECK(a.stats().evictions == 1 && a.stats().droppedOrphans == 1, "group 0 (least recent) evicted");
 }
 
+// Element::startMs = receive time of the element's first frame: the frame itself for a short frame,
+// the start frame for a long message, also when two groups interleave and the later one completes first.
+static void test_bap_start_time() {
+    printf("\ntest_bap_start_time\n");
+    bap::AssemblerT<224, 4> a;
+    bap::Element el;
+    const Bytes shortF = {0x49, 0x58, 0x01};
+    CHECK(a.feed(shortF.data(), (uint8_t)shortF.size(), el, 100) && el.startMs == 100,
+          "short frame: startMs = its receive time");
+    CHECK(!a.feed(kCsStart.data(), (uint8_t)kCsStart.size(), el, 200) &&
+          a.feed(kCsCont.data(), (uint8_t)kCsCont.size(), el, 250) && el.startMs == 200,
+          "long message: startMs = its start frame's time, not the last frame's");
+    const Bytes single = {0x80, 0x03, 0x49, 0x51, 0x01, 0x02, 0x03};  // length 3: complete in the start frame
+    CHECK(a.feed(single.data(), (uint8_t)single.size(), el, 300) && el.startMs == 300 && el.bodyLen == 3,
+          "long message complete in its start frame: startMs = that frame's time");
+
+    // Group 0 starts first, group 1 starts later and completes first.
+    const Bytes b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    auto g0 = frame_of(4, 0x01, b, 0), g1 = frame_of(4, 0x12, b, 1);
+    CHECK(!a.feed(g0[0].data(), (uint8_t)g0[0].size(), el, 1000), "group 0 start at 1000 ms");
+    CHECK(!a.feed(g1[0].data(), (uint8_t)g1[0].size(), el, 1050), "group 1 start at 1050 ms");
+    CHECK(a.feed(g1[1].data(), (uint8_t)g1[1].size(), el, 1100) && el.func == 0x12 && el.startMs == 1050,
+          "group 1 completes first: startMs 1050");
+    CHECK(a.feed(g0[1].data(), (uint8_t)g0[1].size(), el, 1150) && el.func == 0x01 && el.startMs == 1000,
+          "group 0 completes last: startMs 1000, before group 1's");
+
+    bap::Element dec;
+    const uint8_t raw[] = {0x49, 0x58, 0x01};
+    CHECK(bap::decodeElement(raw, sizeof(raw), dec) && dec.startMs == 0, "decodeElement: startMs 0");
+}
+
 void test_bap_all() {
     test_bap_short_and_long();
     test_bap_groups();
@@ -241,4 +273,5 @@ void test_bap_all() {
     test_bap_long_length();
     test_bap_stitch_lost_continuation();
     test_bap_eviction();
+    test_bap_start_time();
 }
