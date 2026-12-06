@@ -92,6 +92,9 @@ class esp32wifi : public pcp, public InternalRamAllocated
     void SetSTAWifiMAC(std::string ssid="");
     bool WifiHasIp();
     bool IsWifiOnline();
+    int GetFlapTimeout() const { return m_flap_timeout; }
+    bool IsFlapPaused(const uint8_t* bssid, const char* ssid, uint32_t* remaining = nullptr);
+    void ResetFlapPause();
 
   public:
     void EventWifiStaState(std::string event, void* data);
@@ -142,6 +145,17 @@ class esp32wifi : public pcp, public InternalRamAllocated
     float m_good_dbm;
     float m_bad_dbm;
     bool m_good_signal;
+    bool m_sta_bad_signal;
+    bool m_manual_disconnect;
+    int m_flap_timeout;                          //!< Wifi flapping reconnect pause timeout in minutes (0 = disabled, default 5)
+    static constexpr size_t WIFI_FLAP_MAX_ENTRIES = 8;
+    struct wifi_flap_entry_t
+      {
+      uint8_t bssid[6];                          //!< BSSID of flapping station
+      char ssid[33];                             //!< SSID of flapping station
+      uint32_t cooldown_until;                   //!< Monotonic timestamp until reconnect is paused (0 = unused)
+      };
+    wifi_flap_entry_t m_flap_entries[WIFI_FLAP_MAX_ENTRIES];
     int m_ap2client_timeout;                     //!< Wifi Mode APClient to client timeout in minutes
     bool m_ap2client_enabled;                    //!< Wifi Mode APClient to client enable/disable
     bool m_ap2client_active;                     //!< Wifi Mode APClient enabled and timeout not reached
