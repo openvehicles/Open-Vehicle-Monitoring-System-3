@@ -53,6 +53,11 @@ Open Vehicle Monitor System v3 - Change log
     - Improved `[network] wifi.bad.reconnect` handling: skip access points with RSSI at or below the
       configured `wifi.sq.bad` threshold during WiFi scans and ensure immediate disconnect/reconnect
       even if signal quality never reached the `wifi.sq.good` threshold after association.
+    - Added WiFi flapping timeout (`[network] wifi.flap.timeout`, configurable in the WiFi web UI,
+      default 5 minutes): when a WiFi connection drops due to bad signal while a cellular modem
+      connection is active, reconnecting to the same WiFi station (BSSID/SSID) is paused for the
+      configured duration while allowing connections to other known access points. The pause is
+      cleared automatically if the cellular connection is lost or upon manual WiFi restart/reconnect.
     - Power Management: use V2/V3-aware WiFi online state for `modemoff_wifi_delay`, `wifioff_if_disconnected`,
       and `modem_wifi_fallback` (with a 5-minute fallback delay on server link loss and immediate event-based
       fallback on `network.wifi.sta.bad` / `network.wifi.down`), and defer restoring `notcharging_timer`
@@ -60,6 +65,7 @@ Open Vehicle Monitor System v3 - Change log
   New configs:
     [network] wifi.conncheck.v2v3 (bool, default auto) -- require active V2/V3 server connection for online state
     [network] modem.prefer.on (bool, default false)    -- prefer cellular modem over WiFi when vehicle is on
+    [network] wifi.flap.timeout (int, default 5)       -- pause reconnect to same WiFi AP after bad-signal drop when modem is active (minutes, 0 = disabled)
 - Time / Cellular: added automatic timezone detection via cellular network (NITZ) and GPS lookup,
     and optional system time synchronization from cellular network (NITZ).
     When enabled (`[modem] enable.autotz`), cellular NITZ updates the timezone dynamically in memory
