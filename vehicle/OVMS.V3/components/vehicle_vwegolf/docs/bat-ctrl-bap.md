@@ -174,10 +174,10 @@ Frames 2..N (cont): C0 <RA0 record: 20 fixed bytes + length-prefixed name …>
   `(op | charge) & ~(climate | onBattery)`;
   see Charge Control).
 
-Field scales (firmware-confirmed, MIB2 RE): maxCurrent = **raw amperes** from the set
-{5,10,13,32}; targetChargeLevel / minChargeLevel = raw %, step 10; temperature (byte 12)
-`raw = °C×10 − 100` (22.0 °C → `0x78`); operation bit0 charge · bit1 climate · bit2
-climateWithoutExternalSupply.
+Field scales (firmware-confirmed, MIB2 RE): maxCurrent = **raw amperes** (the MIB UI offers 5, 10,
+13 and 32; the car also charges with other values, see "Set charge current"); targetChargeLevel /
+minChargeLevel = raw %, step 10; temperature (byte 12) `raw = °C×10 − 100` (22.0 °C → `0x78`);
+operation bit0 charge · bit1 climate · bit2 climateWithoutExternalSupply.
 
 #### Compact RecordAddr-6 form — NOT used (reference)
 
@@ -244,9 +244,11 @@ only); charge state is read from the existing `0x594` broadcast.
 > climate (no successful profile read + arm → no trigger), so a failed arm can never fall through to
 > an unintended start.
 
-**Set charge current** — edits the `maxCurrent` field of profile 0. Requested amps are snapped to the
-allowed set **{5, 10, 13, 32} A** per phase (`clampMaxCurrent`; the car turns any out-of-set value
-into 10 A, so the value is snapped first). Behaviour depends on whether a charge is running:
+**Set charge current** — edits the `maxCurrent` field of profile 0. Any whole amp value from
+**2 to 32 A** per phase is written as requested (`clampMaxCurrent` clamps outside that range). On the
+car, 2, 5, 10, 13 and 32 A are tested, and 2 A is used as set (the car estimates about 14 h from 66 %
+to 100 %). 2 A is the floor because at 1 A the car keeps stopping and restarting the charge. The MIB shows a value outside its own list (5, 10, 13, 32) as 10 A,
+but that is display only. Behaviour depends on whether a charge is running:
 
 * **Not charging** — a pure settings edit: writes only `maxCurrent` (operation untouched), **no
   trigger**; confirmed by the FSG's SET echo `49 59 bx`. The car honours it on its next charge.
