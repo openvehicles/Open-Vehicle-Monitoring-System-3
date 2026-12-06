@@ -160,8 +160,9 @@ The dedicated web page provides monitoring, settings, and manual controls:
 - **Configuration:**
   - *Enable trickle 12V charging* (``[xsq] 12v.charge``, default: yes).
   - *Trickle charge duration* (``[xsq] 12v.trickle.time``, 5–30 min in 5 min steps, default: 10 min).
-  - *12V Reference Voltage* (``[vehicle] 12v.ref``, 12.00–13.00 V, default: 12.50 V).
-  - *Start 12V trickle charge at* (calculated as ``[vehicle] 12v.ref`` − ``[vehicle] 12v.alert``, default: 11.75 V).
+  - *12V Reference Voltage* (``[vehicle] 12v.ref``, 12.20–13.05 V, default: 12.60 V).
+  - *12V Alert Threshold* (``[vehicle] 12v.alert``, 0.50–2.50 V, default: 1.60 V).
+  - *Start 12V trickle charge at* (``[xsq] 12v.trickle.charging``, 11.50–12.50 V, default: 12.00 V).
   - *Park Time Trickle Charge:*
     - *Trickle after park days* (``[xsq] 12v.trickle.park.days``, 0 = disabled, 1–60 days, default: 0).
     - *Scheduled time* (``[xsq] 12v.trickle.park.time``, local time ``HH:MM``, default: ``12:00``).

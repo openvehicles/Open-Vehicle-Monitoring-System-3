@@ -181,36 +181,26 @@ void OvmsVehicleSmartEQ::ResetTotalCounters() {
 
 // check the 12V alert periodically and charge the 12V battery if needed
 void OvmsVehicleSmartEQ::Check12vState() {
-  static const float MIN_VOLTAGE = 10.0f;
+  static const float MIN_VOLTAGE = 11.0f;
   static const int ALERT_THRESHOLD_TICKS = 10;
-  
-  float mref = StdMetrics.ms_v_bat_12v_voltage_ref->AsFloat();
-  bool alert_on = StdMetrics.ms_v_bat_12v_voltage_alert->AsBool();
   float volt = StdMetrics.ms_v_bat_12v_voltage->AsFloat();
-  
-  // Validate and update reference voltage
-  if (mref > m_ref12V) 
-    {
-    ESP_LOGI(TAG, "Adjusting 12V reference voltage from %.1fV to %.1fV", mref, m_ref12V);
-    StdMetrics.ms_v_bat_12v_voltage_ref->SetValue(m_ref12V);
-    }
-  
+
   // Handle alert conditions
-  if (alert_on && (volt > MIN_VOLTAGE)) 
+  if ((volt > MIN_VOLTAGE) && (m_12v_trickle_charging > volt))
     {
     m_12v_ticker++;
-    ESP_LOGI(TAG, "12V alert active for %d ticks, voltage: %.1fV", m_12v_ticker, volt);
+    ESP_LOGI(TAG, "12V alert active for %d ticks, voltage: %.2fV", m_12v_ticker, volt);
     
     if (m_12v_ticker > ALERT_THRESHOLD_TICKS) 
       {
-        m_12v_ticker = 0;
-        ESP_LOGI(TAG, "Initiating Pre-conditioning due to 12V alert");        
-        // Start scheduled Pre-conditioning immediately by setting variables
-        m_climate_restart_ticker = m_12v_trickle_time;
-        m_climate_restart = true;
-        m_climate_trickle = true;
-        m_trickle_counted = false;
-        m_trickle_voltage = volt;   // Store the voltage at the time of trickle charging activation for notification purposes
+      m_12v_ticker = 0;
+      ESP_LOGI(TAG, "Initiating Pre-conditioning due to 12V alert");        
+      // Start scheduled Pre-conditioning immediately by setting variables
+      m_climate_restart_ticker = m_12v_trickle_time;
+      m_climate_restart = true;
+      m_climate_trickle = true;
+      m_trickle_counted = false;
+      m_trickle_voltage = volt;   // Store the voltage at the time of trickle charging activation for notification purposes
       }
     } 
   else if (m_12v_ticker > 0) 

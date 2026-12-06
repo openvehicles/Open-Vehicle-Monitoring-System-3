@@ -25,6 +25,8 @@
 
 #include "egolf/battery_control.h"
 
+#include <cstdio>  // snprintf — status value names
+
 namespace bap {
 namespace egolf {
 
@@ -128,6 +130,223 @@ size_t decodeProfileArray(const uint8_t* body, uint16_t bodyLen,
   }
   if (result) *result = res;
   return count;
+}
+
+// ---------------------------------------------------------------------------
+// Status property names (PlugState / ChargeState / ClimateState)
+// ---------------------------------------------------------------------------
+
+namespace {
+// One enum value or bit and its name. Values seen on the wire in the matching car state are marked
+// [WIRE]; the others are firmware names not seen on a car yet.
+struct ValueName {
+  uint8_t value;
+  const char* name;
+};
+
+// snprintf into out + len, keeping len <= cap - 1 when the output is truncated.
+size_t appendf(char* out, size_t cap, size_t len, const char* fmt, const char* a, const char* b) {
+  if (len + 1 >= cap) return len;
+  int n = snprintf(out + len, cap - len, fmt, a, b);
+  if (n < 0) return len;
+  len += (size_t)n;
+  return len < cap ? len : cap - 1;
+}
+
+size_t nameOf(const ValueName* table, size_t n, uint8_t v, char* out, size_t cap) {
+  if (cap == 0) return 0;
+  for (size_t i = 0; i < n; i++) {
+    if (table[i].value == v)
+      return appendf(out, cap, 0, "%s%s", table[i].name, "");
+  }
+  int len = snprintf(out, cap, "unknown (%u)", (unsigned)v);
+  return len < 0 ? 0 : ((size_t)len < cap ? (size_t)len : cap - 1);
+}
+
+size_t bitNames(const ValueName* table, size_t n, uint8_t bits, char* out, size_t cap) {
+  if (cap == 0) return 0;
+  out[0] = '\0';
+  if (bits == 0) return appendf(out, cap, 0, "%s%s", "none", "");
+  size_t len = 0;
+  uint8_t known = 0;
+  for (size_t i = 0; i < n; i++) {
+    known |= table[i].value;
+    if (!(bits & table[i].value)) continue;
+    if (len) len = appendf(out, cap, len, "%s%s", ",", "");
+    len = appendf(out, cap, len, "%s%s", table[i].name, "");
+  }
+  if (bits & ~known) {
+    char hex[8];
+    snprintf(hex, sizeof(hex), "0x%02x", (unsigned)(bits & ~known));
+    if (len) len = appendf(out, cap, len, "%s%s", ",", "");
+    len = appendf(out, cap, len, "unknown bits %s%s", hex, "");
+  }
+  return len;
+}
+
+#define VWE_N(t) (sizeof(t) / sizeof((t)[0]))
+
+const ValueName kClimateStates[] = {
+  {CS_INIT, "init"},
+  {CS_ABORT_BODY_OPEN, "aborted: car body open"},
+  {CS_ABORT_IGNITION_ON, "aborted: ignition on"},  // [WIRE]
+  {CS_ABORT_NO_FUEL, "aborted: park heater fuel low"},
+  {CS_ABORT_HEATER_MAX_TIME, "aborted: park heater max time"},
+  {CS_ABORT_NO_EXT_SUPPLY, "aborted: no external supply"},
+  {CS_ABORT_DEVICE_ERROR, "aborted: device error"},
+  {CS_ABORT_BATTERY_CONDITION, "aborted: battery condition"},
+  {CS_ABORT_BATTERY_CHARGING, "aborted: battery charging"},
+  {CS_ABORT_BATTERY_LOW, "aborted: battery low"},
+  {CS_IDLE, "idle"},  // [WIRE]
+  {CS_RUNNING, "running"},  // [WIRE]
+  {CS_ABORT_NOT_IN_PARK, "aborted: not in park"},
+  {CS_ABORT_POWER_REDUCTION, "aborted: power reduction"},  // [WIRE: for 0.5-2 s,
+                                                           //  climate kept running]
+  {CS_COMPLETED, "completed"},  // [WIRE: remote climate ended as the car was switched on]
+};
+// seatheaterWindowState uses a subset of the climateState numbers.
+const ValueName kHeaterStates[] = {
+  {CS_INIT, "init"},
+  {CS_ABORT_IGNITION_ON, "aborted: ignition on"},
+  {CS_ABORT_DEVICE_ERROR, "aborted: device error"},
+  {CS_ABORT_BATTERY_CONDITION, "aborted: battery condition"},
+  {CS_ABORT_BATTERY_LOW, "aborted: battery low"},
+  {CS_IDLE, "idle"},  // [WIRE]
+  {CS_RUNNING, "running"},  // [WIRE]
+  {CS_COMPLETED, "completed"},
+};
+const ValueName kClimateModes[] = {
+  {CM_CLIMATING, "climating"},  // [WIRE]
+  {CM_DEFROST, "defrost"},
+  {CM_HEATING, "heating"},  // [WIRE]
+  {CM_COOLING, "cooling"},
+  {CM_VENTILATION, "ventilation"},  // [WIRE]
+  {CM_FUEL_HEATING, "fuel heating"},
+};
+const ValueName kClimateHeaters[] = {
+  {CH_SEAT_FL, "seat front left"},
+  {CH_SEAT_FR, "seat front right"},
+  {CH_SEAT_RL, "seat rear left"},
+  {CH_SEAT_RR, "seat rear right"},
+  {CH_WINDOW_FRONT, "front window"},  // [WIRE]
+  {CH_WINDOW_REAR, "rear window"},  // [WIRE: 0x20 with 0x588 byte 2 bit 0x10]
+};
+const ValueName kChargeModes[] = {
+  {CHM_OFF, "off"},  // [WIRE]
+  {CHM_AC, "AC"},  // [WIRE: AC charging]
+  {CHM_DC, "DC"},
+  {CHM_CONDITIONING, "conditioning"},  // [WIRE]
+  {CHM_AC_CONDITIONING, "AC + conditioning"},
+  {CHM_DC_CONDITIONING, "DC + conditioning"},
+  {CHM_INIT, "init"},
+};
+const ValueName kChargeStates[] = {
+  {CHS_INIT, "init"},
+  {CHS_IDLE, "idle"},  // [WIRE]
+  {CHS_RUNNING, "running"},  // [WIRE: AC charging, 0x12]
+  {CHS_CONSERVATION, "conservation"},
+  {CHS_ABORT_TEMP_LOW, "aborted: temperature too low"},
+  {CHS_ABORT_DEVICE_ERROR, "aborted: device error"},
+  {CHS_ABORT_NO_SUPPLY, "aborted: power supply not available"},
+  {CHS_ABORT_NOT_IN_PARK, "aborted: not in park"},
+  {CHS_COMPLETED, "completed"},  // [WIRE: charge ended as the cable was pulled]
+};
+// ChargeState byte 8 high nibble, DSI numbering.
+const ValueName kChargeStartReasons[] = {
+  {0, "init"},  // [WIRE: every reading with no charge running]
+  {1, "timer 1"},  // [WIRE: charge for departure timer 1]
+  {2, "timer 2"},  // [WIRE: charges for departure timer 2]
+  {3, "timer 3"},  // [WIRE: 0x31 while departure timer 3 was set in the car]
+  {4, "timer 4"},
+  {5, "immediately"},  // [WIRE: after `charge start`]
+  {6, "push button"},
+};
+const ValueName kPlugLockSetups[] = {
+  {0, "unlocked"},  // [WIRE]
+  {1, "locked"},  // [WIRE: cable locked while charging]
+  {15, "init"},
+};
+const ValueName kPlugLockStates[] = {
+  {2, "auto-lock error"},
+  {3, "unlock error"},
+  {15, "no error"},  // [WIRE]
+};
+const ValueName kPlugSupplies[] = {
+  {0, "inactive"},  // [WIRE]
+  {1, "active"},  // [WIRE: while charging]
+  {2, "charging station connected"},
+  {15, "init"},
+};
+const ValueName kPlugStates[] = {
+  {0, "unplugged"},  // [WIRE]
+  {1, "plugged"},  // [WIRE: car plugged in and charging]
+  {15, "init"},
+};
+}  // namespace
+
+size_t climateStateName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kClimateStates, VWE_N(kClimateStates), v, out, cap);
+}
+size_t heaterStateName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kHeaterStates, VWE_N(kHeaterStates), v, out, cap);
+}
+size_t climateModeNames(uint8_t bits, char* out, size_t cap) {
+  return bitNames(kClimateModes, VWE_N(kClimateModes), bits, out, cap);
+}
+size_t climateHeaterNames(uint8_t bits, char* out, size_t cap) {
+  return bitNames(kClimateHeaters, VWE_N(kClimateHeaters), bits, out, cap);
+}
+size_t chargeModeName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kChargeModes, VWE_N(kChargeModes), v, out, cap);
+}
+size_t chargeStateName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kChargeStates, VWE_N(kChargeStates), v, out, cap);
+}
+size_t chargeStartReasonName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kChargeStartReasons, VWE_N(kChargeStartReasons), v, out, cap);
+}
+size_t plugLockSetupName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kPlugLockSetups, VWE_N(kPlugLockSetups), v, out, cap);
+}
+size_t plugLockStateName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kPlugLockStates, VWE_N(kPlugLockStates), v, out, cap);
+}
+size_t plugSupplyName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kPlugSupplies, VWE_N(kPlugSupplies), v, out, cap);
+}
+size_t plugStateName(uint8_t v, char* out, size_t cap) {
+  return nameOf(kPlugStates, VWE_N(kPlugStates), v, out, cap);
+}
+
+#undef VWE_N
+
+bool findGetAllValue(const uint8_t* body, uint16_t len, uint8_t func, const uint8_t** val,
+                     uint16_t* vlen) {
+  // This BCU's GetAll layout: properties in function order; fixedLen 0 = u16le length-prefixed.
+  static const struct { uint8_t func; uint8_t fixedLen; } kLayout[] = {
+    {0x02, 6}, {0x03, 0}, {0x04, 1}, {0x0D, 1}, {0x0E, 6}, {0x0F, 1}, {FUNC_PLUG_STATE, 2},
+    {FUNC_CHARGE_STATE, 0}, {FUNC_CLIMATE_STATE, 0}, {FUNC_TIMER_STATE, 2}, {FUNC_TIMER_1, 0},
+    {FUNC_TIMER_2, 0}, {FUNC_TIMER_3, 0},
+  };
+  if (body == nullptr) return false;
+  uint32_t pos = 0;
+  bool found = false;
+  for (const auto& e : kLayout) {
+    uint32_t n = e.fixedLen;
+    if (n == 0) {
+      if (pos + 2 > len) return false;
+      n = (uint32_t)body[pos] | ((uint32_t)body[pos + 1] << 8);
+      pos += 2;
+    }
+    if (pos + n > len) return false;
+    if (e.func == func) {
+      *val = body + pos;
+      *vlen = (uint16_t)n;
+      found = true;
+    }
+    pos += n;
+  }
+  return found && pos == len;  // the whole body must account for exactly this layout
 }
 
 }  // namespace egolf

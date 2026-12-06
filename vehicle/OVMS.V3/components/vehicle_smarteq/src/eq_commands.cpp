@@ -690,19 +690,13 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
     bool changed = false;
     if (PRESET_VERSION == PRESET_VERSION_12VREF) 
     {
-      map_vehicle["12v.ref"] = "12.5";
-      map_vehicle["12v.alert"] = "0.8";
-      map_xsq["charge12v.threshold"] = "11.70";
+      map_vehicle["12v.ref"] = "12.6";
+      map_vehicle["12v.alert"] = "0.9";
       changed = true;
     }
-    if (map_vehicle.find("12v.ref") == map_vehicle.end())
-      {
-      map_vehicle["12v.ref"] = "12.5";
-      changed = true;
-      }
     if (map_vehicle.find("12v.alert") == map_vehicle.end())
       {
-      map_vehicle["12v.alert"] = "0.8";
+      map_vehicle["12v.alert"] = "0.9";
       changed = true;
       }
     if (need_stream)
@@ -817,6 +811,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
     "calc.adcfactor.samples",
     "cell_interval_drv",
     "cell_interval_chg",
+    "charge12v.threshold",
   };
 
   int removed_count = 0;
@@ -879,8 +874,8 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandSetDefault(int verbosi
   // vehicle section
   auto map_vehicle = MyConfig.GetParamMap("vehicle");
   map_vehicle["stream"] = "10";
-  map_vehicle["12v.ref"] = "12.5";
-  map_vehicle["12v.alert"] = "0.8";
+  map_vehicle["12v.ref"] = "12.6";
+  map_vehicle["12v.alert"] = "0.9";  
   MyConfig.SetParamMap("vehicle", map_vehicle);
 
   // ota section

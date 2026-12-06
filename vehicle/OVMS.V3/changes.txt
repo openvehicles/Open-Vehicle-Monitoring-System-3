@@ -1,6 +1,40 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Nissan Leaf, model year set to 2013 or later (not ZE1):
+    - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
+      set when shifting to D or R and the trip counters were not reset.
+    - v.e.alarm follows the theft alarm flag of the BCM (0x358 byte 4 bit 2).
+    - The CAN2 filter also admits 0x358, 0x35d, 0x50a, 0x50d, 0x510, 0x625 and 0x765.
+  New metrics:
+    xnl.v.c.lock.switch                -- position of the charge connector lock switch (lock, auto, unlock)
+    xnl.cc.reardefrost                 -- bool: rear defogger relay request of the BCM (0x35d byte 0 bits 2-1)
+  New events:
+    vehicle.alarm.armed, vehicle.alarm.unarmed -- follow the armed flag of the BCM (0x358 byte 1 bit 3)
+- VW e-Golf: plug, charge and climate status from the battery control unit (BAP PlugState /
+    ChargeState / ClimateState, LSG 0x25), as metrics and alerts. v.e.hvac follows the car's remote
+    climate state while the car is not switched on (the clima ECU's 0x5EA bit otherwise),
+    v.e.heating / v.e.cooling follow the climate mode, and xvg.v.env.heated_front_window now shows
+    the windscreen heater running as reported by the car (it showed the heating request, KCAN 0x594).
+    Alerts when remote climate or seat / window heating stops or does not start for a reason
+    (xvg.climate, held 15 s, not when the driver switches the car on or opens it), and when charging
+    is aborted or the charge port lock reports an error (xvg.charge).
+  New metrics:
+    xvg.v.env.climate.state          -- remote climate state (idle, running, completed, aborted: <reason>, ...)
+    xvg.v.env.climate.heaterstate    -- remote seat / window heating state, same values
+    xvg.v.env.climate.mode           -- climate mode (climating, heating, cooling, defrost, ventilation)
+    xvg.v.env.climate.heaters        -- seat / window heaters running
+    xvg.v.env.climate.raw            -- climate status bytes (diagnosis)
+    xvg.v.env.heated_rear_window     -- bool: rear window heating running in a remote session
+    xvg.v.c.bcu.mode                 -- charge mode (off, AC, DC, conditioning, ...)
+    xvg.v.c.bcu.state                -- charge state (idle, running, completed, aborted: <reason>, ...)
+    xvg.v.c.bcu.remaining            -- remaining charge time in minutes (-1 = none)
+    xvg.v.c.bcu.startreason          -- what started the charge (timer 1-4, immediately, ...)
+    xvg.v.c.bcu.raw                  -- charge status bytes (diagnosis)
+    xvg.v.c.plug.state               -- plugged / unplugged
+    xvg.v.c.plug.supply              -- power supply state (inactive, active, charging station connected)
+    xvg.v.c.plug.lock                -- charge port lock (locked / unlocked)
+    xvg.v.c.plug.lockerror           -- charge port lock error (no error, auto-lock error, unlock error)
 - Server V2 (MP): added an optional liveness check in the web UI. When enabled, the client sends
     an MP ping after the configured period without inbound traffic and reconnects if no response is
     received within another 30 seconds. When disabled, the existing `timeout.rx` workaround remains
@@ -39,8 +73,10 @@ Open Vehicle Monitor System v3 - Change log
   New config:
     [modem] enable.autotz (bool, default false)       -- automatically set timezone dynamically from cellular network (NITZ)
     [modem] enable.gsmtime (bool, default false)      -- set system time from cellular network (NITZ)
-- smart EQ: added scheduled park-time 12V trickle charging and HV contactor alert CAN write lock
+- smart EQ: added scheduled park-time 12V trickle charging, dedicated 12V trickle charge start
+    voltage threshold, and HV contactor alert CAN write lock
   New configs:
+    [xsq] 12v.trickle.charging        -- Voltage threshold to start 12V trickle charging (11.50–12.50 V, default: 12.00 V)
     [xsq] 12v.trickle.park.days       -- Trickle after park days (0 = disabled, 1–60 days, default: 0)
     [xsq] 12v.trickle.park.time       -- Scheduled time (local time ``HH:MM``, default: ``12:00``)
     [xsq] 12v.trickle.park.duration   -- Park trickle duration (5 / 10 / 15 / 20 / 25 / 30 min, default: 10 min)
