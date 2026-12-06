@@ -1121,10 +1121,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
         { // pad leading 1s for 2s complement signed
         nl_mot_torq = nl_mot_torq | 0xf800;
         }
-      if ( (d[4] & 0x40) == 0x40 ) // indicates negative value
-        { // pad leading 1s for 2s complement signed
-        nl_rpm = nl_rpm | 0x8000;
-        }
+      if ( nl_rpm == 0x7fff || nl_rpm == 0x7ffe )
+        break;
       nl_rpm = nl_rpm / 2;
       nl_mot_torq = nl_mot_torq / 2; // guess based on rpm
       StandardMetrics.ms_v_mot_rpm  ->SetValue(nl_rpm);
@@ -1156,6 +1154,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 
       // voltage is 10 bits unsigned big endian starting at bit 16
       int16_t nl_battery_voltage = ((uint16_t) d[2] << 2) | (d[3] & 0xc0) >> 6;
+      // the LBC sends filler (voltage all ones) for about 0.6s after waking up
+      if (nl_battery_voltage == 0x3ff) break;
       float battery_voltage = nl_battery_voltage / 2.0f;
 
       // Power (in kw) resulting from voltage and current
@@ -1235,7 +1235,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
     { // additional HVBAT messages see https://github.com/dalathegreat/leaf_can_bus_messages
       // power into and out of battery while driving
       m_battery_out_power_limit->SetValue( ( d[0] << 2 | d[1] >> 6 ) / 4.0 );
-      m_battery_in_power_limit->SetValue( ( (d[1] & 0x3f) << 2 | d[2] >> 4 ) / 4.0 );
+      m_battery_in_power_limit->SetValue( ( (d[1] & 0x3f) << 4 | d[2] >> 4 ) / 4.0 );
       // max allowed power into battery whilst charging, changes with SOC, temp etc
       m_battery_chargerate_max->SetValue( ( (d[2] & 0x0f) << 6 | d[3] >> 2 ) / 10.0 );
     }
