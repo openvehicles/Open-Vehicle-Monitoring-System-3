@@ -880,7 +880,8 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     "<p>Allowed voltage drop below 12V reference voltage before triggering a 12V alert (default EQ: 0.90V, Global: 1.60V). Sets <code>[vehicle] 12v.alert</code>.</p>");
 
   c.input_slider("Start 12V trickle charge at", "trickle_charging", 3, "V", -1, atof(map["12v.trickle.charging"].c_str()), 12.00, 11.50, 12.50, 0.05,
-    "<p>Voltage threshold to initiate 12V trickle charging (default: 12.00V). Sets <code>[xsq] 12v.trickle.charging</code>.</p>");
+    "<p>Voltage threshold to initiate 12V trickle charging (default: 12.00V). Sets <code>[xsq] 12v.trickle.charging</code>.</p>"
+    "<p>Note: This value must be fallen below for 10 minutes before trickle charging begins.</p>");
 
   c.input_checkbox("Enable DCDC charging log", "dcdclog", strtobool(map["dcdc.log"]),
     "<p>Opt in to send a DCDC history log record (<code>XSQ-DCDC-charging</code>) every minute while 12V charging is active.</p>");
