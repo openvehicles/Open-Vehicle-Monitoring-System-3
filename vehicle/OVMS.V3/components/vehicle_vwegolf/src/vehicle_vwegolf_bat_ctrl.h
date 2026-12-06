@@ -184,6 +184,10 @@ class VWeGolfBatteryControl {
     // Feed the BatteryControl BAP status frame (0x17332510) — this DRIVES the state machine
     // (channel open, profile read + arm, command confirmation, HVAC state).
     void IncomingBapStatus(const CAN_frame_t* p_frame);
+    // The same BCU status frame heard on FCAN (can2, listen-only) while KCAN sleeps, e.g. during AC
+    // charging. PASSIVE only: status metrics and the timer cache, never the command state machine. Uses
+    // its own reassembler (both buses carry the BCU while KCAN is awake; sharing one would mix them).
+    void IncomingFcanBapStatus(const CAN_frame_t* p_frame);
     // Feed the clima ECU status frame (0x5EA) — the HVAC conditioning bit.
     void IncomingClimaEcuStatus(const CAN_frame_t* p_frame);
 
@@ -247,7 +251,7 @@ class VWeGolfBatteryControl {
     // Timer STATUS/HEARTBEAT handler: drive the in-flight timer command off the (already-updated) cache
     // — write once the enable mask is known, confirm on the 49 53 echo, finish a list. RX task only.
     void HandleTimerStatus(const bap::Element& el);
-    // Ambient BCU broadcasts: the timer cache and the status properties below.
+    // Ambient BCU broadcasts, from either bus: the timer cache and the status properties below.
     void HandleAmbientStatus(const bap::Element& el);
 
     // ---- Passive BCU status: PlugState 0x10 / ChargeState 0x11 / ClimateState 0x12 ----------------
@@ -338,9 +342,10 @@ class VWeGolfBatteryControl {
     // values (0xFF = none yet), used for the abort-transition notifications and v.e.hvac; the climate
     // one resets on sleep, the charge / plug ones persist across sleep (charging continues asleep).
     static constexpr uint8_t kClimateFreshSecs = 30;  // ClimateState heartbeat is ~13 s
-    // No status property heard for this long = the BCU is asleep -> ClearStatus().
+    // No status property heard on either bus for this long = the BCU is asleep -> ClearStatus().
     static constexpr uint8_t kStatusSilentSecs = 30;
-    uint8_t  m_status_age         = 0xFF;  // seconds since the last status property
+    uint8_t  m_status_age         = 0xFF;  // seconds since the last status property (any bus)
+    bap::AssemblerT<128, 4> m_fcan_asm;    // FCAN copy of the BCU stream (GetAll = 79 bytes)
     struct StatusSeen { uint8_t raw[12]; uint8_t len; };
     StatusSeen m_status_seen[3]   = {};
     // When each property's own status / heartbeat last completed (BapNowMs, same index as

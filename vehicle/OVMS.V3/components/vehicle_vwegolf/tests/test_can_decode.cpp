@@ -626,6 +626,24 @@ void test_window_heat_0x594() {
 }
 
 // ---------------------------------------------------------------------------
+// FCAN hardware filter: set at start and again after every can2 restart ("power.can2.on")
+// ---------------------------------------------------------------------------
+void test_fcan_filter_reapplied() {
+    printf("\ntest_fcan_filter_reapplied\n");
+    MyEvents = OvmsEvents{};
+    auto* v = make_vehicle();
+    CHECK(v->test_fcan_filter_sets() == 1, "filter set once when the vehicle starts");
+    MyEvents.SignalEvent("power.can2.on");
+    MyEvents.SignalEvent("power.can2.on");
+    CHECK(v->test_fcan_filter_sets() == 3, "each power.can2.on (can2 restarted) sets it again");
+    MyEvents.SignalEvent("power.can2.off");
+    MyEvents.SignalEvent("power.can3.on");
+    CHECK(v->test_fcan_filter_sets() == 3, "can2 off or another bus on: not set");
+    delete v;
+    CHECK(MyEvents.SignalEvent("power.can2.on") == 0, "vehicle stopped: no longer subscribed");
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -651,6 +669,7 @@ int main() {
     test_charge_current_0x191();
     test_charge_state_no_spurious_stop();
     test_window_heat_0x594();
+    test_fcan_filter_reapplied();
     test_crtd_replay();
     test_bat_ctrl_all();
     test_bap_all();

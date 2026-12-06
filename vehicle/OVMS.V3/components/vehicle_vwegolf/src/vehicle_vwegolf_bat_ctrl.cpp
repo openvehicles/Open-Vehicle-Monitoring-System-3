@@ -41,7 +41,7 @@
 // records). Early-completion (all slots + mask) still finishes a lucky wake in a few seconds.
 static constexpr uint8_t kTimerCollectSecs = 15;
 
-// Module time in ms: receive time for the BAP reassembler (its 500 ms inter-frame timeout) and the
+// Module time in ms: receive time for the BAP reassemblers (their 500 ms inter-frame timeout) and the
 // NM wake frame's timing.
 static uint32_t BapNowMs() {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
@@ -255,7 +255,8 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
     // conditioning ends and the car sleeps.
     if (!bus_alive) StandardMetrics.ms_v_env_hvac->SetValue(false);
 
-    // BCU status: reset once nothing has been heard from the BCU for a while.
+    // BCU status: reset once nothing has been heard from the BCU on EITHER bus for a while. Not on KCAN
+    // sleep alone: during AC charging KCAN sleeps but the BCU keeps reporting on FCAN.
     if (m_status_age < 0xFF) m_status_age++;
     if (m_status_age >= kStatusSilentSecs && !m_status_cleared) ClearStatus();
 
@@ -690,6 +691,16 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
 // ---------------------------------------------------------------------------
 // Passive BCU status: PlugState (0x10) / ChargeState (0x11) / ClimateState (0x12)
 // ---------------------------------------------------------------------------
+
+void VWeGolfBatteryControl::IncomingFcanBapStatus(const CAN_frame_t* p_frame) {
+    // FCAN copy of the BCU stream, only fed while KCAN sleeps (see OvmsVehicleVWeGolf::IncomingFrameCan2).
+    // Passive: no m_bcu_seen / handshake / command progress — KCAN alone drives the commands.
+    bap::Element el;
+    if (!m_fcan_asm.feed(p_frame->data.u8, p_frame->FIR.B.DLC, el, BapNowMs()) ||
+        el.lsg != bap::egolf::kLsg)
+        return;
+    HandleAmbientStatus(el);
+}
 
 void VWeGolfBatteryControl::HandleAmbientStatus(const bap::Element& el) {
     if (el.opcode != bap::OP_STATUS && el.opcode != bap::OP_HEARTBEAT) return;
