@@ -1118,10 +1118,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
         { // pad leading 1s for 2s complement signed
         nl_mot_torq = nl_mot_torq | 0xf800;
         }
-      if ( (d[4] & 0x40) == 0x40 ) // indicates negative value
-        { // pad leading 1s for 2s complement signed
-        nl_rpm = nl_rpm | 0x8000;
-        }
+      if ( nl_rpm == 0x7fff || nl_rpm == 0x7ffe )
+        break;
       nl_rpm = nl_rpm / 2;
       nl_mot_torq = nl_mot_torq / 2; // guess based on rpm
       StandardMetrics.ms_v_mot_rpm  ->SetValue(nl_rpm);
