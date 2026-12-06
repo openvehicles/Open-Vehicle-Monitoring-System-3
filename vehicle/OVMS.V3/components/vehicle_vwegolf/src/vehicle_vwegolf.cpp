@@ -780,11 +780,15 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
 
             // Park time: 17-bit field at bit offset 20, factor 1 s.
             // d[2] bits [7:4] → result bits [3:0], d[3] → [11:4], d[4] bits [4:0] → [16:12].
-            // The field saturates at its 17-bit max (0x1FFFF ≈ 36.5 h); ignore that
-            // clamped value so v.e.parktime falls back to OVMS's native (uncapped) counter.
+            // The car's counter pins just below the 17-bit max (~36.4 h; seen on-car at 0x1FFFC,
+            // not 0x1FFFF), and every KCAN wake (e.g. a departure timer) re-sends that pinned value.
+            // A reading in the top band that is below the current metric is the clamp, not a real
+            // reset -- skip it so OVMS's native (uncapped) counter keeps running. A higher one is
+            // still taken (e.g. after an OVMS reboot mid-park); a real reset restarts near 0.
             tmp_u32 = ((uint32_t)(d[2] & 0xf0) >> 4) | ((uint32_t)(d[3]) << 4) |
                       ((uint32_t)(d[4] & 0x1f) << 12);
-            if (tmp_u32 != 0x1FFFF) {
+            if (tmp_u32 < 0x1FF00 ||
+                tmp_u32 > (uint32_t)StandardMetrics.ms_v_env_parktime->AsInt()) {
                 StandardMetrics.ms_v_env_parktime->SetValue(tmp_u32);
                 // ESP_LOGV(TAG, "0x06B7 parktime=%u", tmp_u32);
             }
