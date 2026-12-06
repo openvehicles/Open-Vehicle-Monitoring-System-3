@@ -93,6 +93,10 @@ struct Element {
   uint8_t func = 0;    // function / property id within the LSG
   uint16_t bodyLen = 0;
   const uint8_t* body = nullptr;
+  // Receive time of the element's first frame (feed()'s nowMs; for a long
+  // message its start frame), so a consumer can tell which of two interleaved
+  // messages the sender began first. 0 from decodeElement().
+  uint32_t startMs = 0;
 };
 
 // Copy an Element's body into caller storage (for retaining it past the next
@@ -361,6 +365,7 @@ class AssemblerT {
       if (dlc < 2) return false;
       decodeHeader(data, out.opcode, out.lsg, out.func);
       if (out.opcode == OP_RESET && out.func == kFuncBapConfig) reset();  // the sender restarted
+      out.startMs = nowMs;
       out.bodyLen = (uint16_t)(dlc - 2);       // <= 6
       if (out.bodyLen) {
         memcpy(shortBuf_, data + 2, out.bodyLen);
@@ -390,6 +395,7 @@ class AssemblerT {
       pm.hdr1 = data[3];
       memcpy(pm.buf, data + 4, first);
       pm.got = first;
+      pm.startMs = nowMs;
       pm.lastMs = nowMs;
       pm.lastSeq = seq_++;
       if (pm.got >= pm.expected) return complete(pm, out);
@@ -443,6 +449,7 @@ class AssemblerT {
     uint8_t hdr1 = 0;
     uint16_t expected = 0;
     uint16_t got = 0;
+    uint32_t startMs = 0;     // time of the start frame (Element::startMs)
     uint32_t lastMs = 0;      // time of the last frame (inter-frame timeout)
     uint32_t lastSeq = 0;     // eviction order (see allocSlot)
     uint8_t buf[MaxBody];     // also backs the emitted Element for long messages
@@ -470,6 +477,7 @@ class AssemblerT {
   bool complete(Pending& pm, Element& out) {
     const uint8_t hdr[2] = {pm.hdr0, pm.hdr1};
     decodeHeader(hdr, out.opcode, out.lsg, out.func);
+    out.startMs = pm.startMs;
     out.bodyLen = pm.got;
     // No copy: pm.buf is stable until this (now inactive) slot is reused, which
     // is >= the "valid until next feed()" contract Element promises.

@@ -35,13 +35,13 @@
 
 // --- Constants ---
 #define VERSION "2.2.0"
-#define PRESET_VERSION 20261123        // Configuration preset version
-#define PRESET_VERSION_12VREF 20261014 // Configuration preset version for 12V reference migration, defined separately to allow setting 12V reference migration
+#define PRESET_VERSION 20261206        // Configuration preset version
+#define PRESET_VERSION_12VREF 20261206 // Configuration preset version for 12V reference migration, defined separately to allow setting 12V reference migration
 #define DEFAULT_BATTERY_CAPACITY 16700 // <- net 16700 Wh, gross 17600 Wh
 #define MAX_POLL_DATA_LEN 126
 #define CELLCOUNT 96
 #define SQ_CANDATA_TIMEOUT 10          // seconds until car goes to sleep without CAN activity
-#define ADC_CALIB_FACTOR 0.9925f       // empirical calibration factor
+#define ADC_CALIB_FACTOR 0.992f        // empirical calibration factor
 
 #include "ovms_log.h"
 
@@ -485,6 +485,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     int m_12v_trickle_park_hour = 12;       // scheduled hour (0..23) for park-time 12V trickle charge
     int m_12v_trickle_park_min = 0;         // scheduled minute (0..59) for park-time 12V trickle charge
     int m_12v_trickle_park_time = 10;       // park-time 12V trickle charge duration in minutes (5..30)
+    float m_12v_trickle_charging = 12.0f;   // threshold voltage for 12V trickle charge starting (default: 12.0V)
     float m_front_pressure = 225.0f;        // Front Tire Pressure
     float m_rear_pressure = 255.0f;         // Rear Tire Pressure
     float m_pressure_warning = 40.0f;       // Pressure Warning
@@ -492,8 +493,8 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     std::string m_hl_canbyte = "";          // canbyte variable for unv
     std::deque<float> m_adc_factor_history;     // ring buffer (max 10) for ADC factors
     std::deque<float> m_12v_undervolt_history;  // ring buffer (max 10) for 12V undervoltage measurements
-    float m_ref12V = 12.5f;                 // reference 12V (12.5V)
-    float m_alert12V = 0.75f;                // alert threshold 12V (0.75V)
+    float m_ref12V = 12.6f;                 // reference 12V voltage (default: 12.6V)
+    float m_alert12V = 0.9f;                // alert threshold 12V voltage drop (vehicle default: 1.6V)
     bool m_12v_alerted = false;             // 12V undervolt alert triggered
     int m_12v_alerted_ticker = -1;          // cooldown ticker for 12V undervolt alert reset
 

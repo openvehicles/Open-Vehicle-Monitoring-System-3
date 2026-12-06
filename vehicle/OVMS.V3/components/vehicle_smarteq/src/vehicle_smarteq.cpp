@@ -264,11 +264,12 @@ OvmsVehicleSmartEQ::~OvmsVehicleSmartEQ() {
  * ConfigChanged: reload single/all configuration variables (cfgupdate)
  */
 void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
-  if (param && param->GetName() == "vehicle")
+  if (!param || param->GetName() == "vehicle")
     {
-    setTPMSValue();   // update TPMS metrics
-    m_ref12V = MyConfig.GetParamValueFloat("vehicle", "12v.ref", 12.5f);
-    m_alert12V = MyConfig.GetParamValueFloat("vehicle", "12v.alert", 0.75f);
+    if (param)
+      setTPMSValue();   // update TPMS metrics
+    m_ref12V = MyConfig.GetParamValueFloat("vehicle", "12v.ref", 12.6f);
+    m_alert12V = MyConfig.GetParamValueFloat("vehicle", "12v.alert", 0.9f);
     }
   if (param && param->GetName() != "xsq")
     return;
@@ -328,7 +329,8 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     m_12v_trickle_time     = map->GetValueInt("12v.trickle.time", 10);
     m_12v_trickle_park_days = map->GetValueInt("12v.trickle.park.days", 0);
     m_12v_trickle_park_time = map->GetValueInt("12v.trickle.park.duration", 10);
-    std::string park_hhmm  = map->GetValue("12v.trickle.park.time", "12:00");
+    m_12v_trickle_charging  = map->GetValueFloat("12v.trickle.charging", 12.0f);
+    std::string park_hhmm   = map->GetValue("12v.trickle.park.time", "12:00");
     int park_h = 12, park_m = 0;
     if (!park_hhmm.empty() && sscanf(park_hhmm.c_str(), "%d:%d", &park_h, &park_m) == 2 &&
         park_h >= 0 && park_h <= 23 && park_m >= 0 && park_m <= 59)
