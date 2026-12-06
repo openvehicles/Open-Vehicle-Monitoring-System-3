@@ -691,12 +691,12 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
     if (PRESET_VERSION == PRESET_VERSION_12VREF) 
     {
       map_vehicle["12v.ref"] = "12.6";
-      map_vehicle["12v.alert"] = "0.8";
+      map_vehicle["12v.alert"] = "0.9";
       changed = true;
     }
     if (map_vehicle.find("12v.alert") == map_vehicle.end())
       {
-      map_vehicle["12v.alert"] = "0.8";
+      map_vehicle["12v.alert"] = "0.9";
       changed = true;
       }
     if (need_stream)
@@ -875,7 +875,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandSetDefault(int verbosi
   auto map_vehicle = MyConfig.GetParamMap("vehicle");
   map_vehicle["stream"] = "10";
   map_vehicle["12v.ref"] = "12.6";
-  map_vehicle["12v.alert"] = "0.8";
+  map_vehicle["12v.alert"] = "0.9";  
   MyConfig.SetParamMap("vehicle", map_vehicle);
 
   // ota section
