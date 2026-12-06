@@ -67,10 +67,9 @@ bool VWeGolfBatteryControl::Charge(bool enable) {
 }
 
 bool VWeGolfBatteryControl::SetChargeCurrent(uint16_t amps) {
-    // Snap to an allowed BCU step {5,10,13,32} — the car turns any out-of-set value into 10 A (it
-    // echoes the requested value but charges at 10 A), so snapping to the nearest valid step is what
-    // the user actually gets. clampMaxCurrent also enforces the 0x20 hard cap (again capped in
-    // SendArm) — a maxCurrent above 0x20 bricks the car's charging until a factory reset.
+    // Any whole amp value from 2 to 32 is written as requested — the car charges with values outside the
+    // steps its own UI offers. clampMaxCurrent keeps the value in that range and enforces the 0x20 hard cap
+    // (again capped in SendArm) — a maxCurrent above 0x20 bricks the car's charging until a factory reset.
     return Begin(BC_SET_CURRENT, /*enable=*/true, bap::egolf::clampMaxCurrent(amps));
 }
 

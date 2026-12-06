@@ -278,8 +278,9 @@ Open Vehicle Monitor System v3 - Change log
     vehicle_vwegolf_bat_ctrl.cpp module (BatteryControl: climate + charge).
 - VW e-Golf: remote charge control over the same Battery Control channel (LSG 0x25), sharing the
     climate command path (one command in flight at a time). The "charge current" command sets the
-    charge-current limit as a persistent edit of the stored global profile (snapped to the car's
-    allowed steps 5/10/13/32 A); it changes only that field and sends no start trigger. All charge
+    charge-current limit as a persistent edit of the stored global profile (any whole amp value from
+    2 to 32 A; 2 / 5 / 10 / 13 / 32 A are tested on the car, and the car's own screen shows values it
+    doesn't offer as 10 A); it changes only that field and sends no start trigger. All charge
     control acts on the global ("Optionen") immediate-charge profile only — a departure timer uses
     its own per-timer profile, so an OVMS-set current does not apply to a timer-scheduled charge. The
     "charge start" / "charge stop" commands arm the global profile for charging and fire the
