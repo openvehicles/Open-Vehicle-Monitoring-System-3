@@ -595,8 +595,9 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     // Process form submission
     map["12v.charge"]          = (c.getvar("charge12v") == "yes") ? "yes" : "no";
     map["dcdc.log"]            = (c.getvar("dcdclog") == "yes") ? "yes" : "no";
-    map["charge12v.threshold"]        = c.getvar("charge12v_threshold");
+    map["12v.trickle.charging"]       = c.getvar("trickle_charging");
     map_veh["12v.ref"]                = c.getvar("ref12V");
+    map_veh["12v.alert"]              = c.getvar("alert12V");
     map["12v.trickle.time"]           = c.getvar("trickle_time");
     map["12v.trickle.park.days"]      = c.getvar("trickle_park_days");
     map["12v.trickle.park.time"]      = c.getvar("trickle_park_time");
@@ -624,8 +625,9 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
       return true;
     };
 
-    if (!validFloat(map["charge12v.threshold"], 11.25, 12.25, "12V trickle charge threshold")) map["charge12v.threshold"] = "11.70";
-    if (!validFloat(map_veh["12v.ref"], 12.00, 13.50, "12V reference voltage")) map_veh["12v.ref"] = "12.50";
+    if (!validFloat(map["12v.trickle.charging"], 11.20, 12.60, "12V trickle charge threshold")) map["12v.trickle.charging"] = "12.00";
+    if (!validFloat(map_veh["12v.ref"], 12.00, 13.05, "12V reference voltage")) map_veh["12v.ref"] = "12.60";
+    if (!validFloat(map_veh["12v.alert"], 0.10, 3.00, "12V alert threshold")) map_veh["12v.alert"] = "1.60";
     if (!validFloat(map["12v.trickle.time"], 5, 30, "Trickle charge duration")) map["12v.trickle.time"] = "10";
     if (!validInt(map["12v.trickle.park.days"], 0, 60, "Park time trickle days")) map["12v.trickle.park.days"] = "0";
     if (!validInt(map["12v.trickle.park.duration"], 5, 30, "Park time trickle duration")) map["12v.trickle.park.duration"] = "10";
@@ -688,10 +690,13 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
       sq->m_12v_trickle_park_min = park_min;
       sq->m_12v_trickle_park_time = park_duration;
 
+      float new_trickle_chg = atof(map["12v.trickle.charging"].c_str());
       float new_ref = atof(map_veh["12v.ref"].c_str());
-      float new_thresh = atof(map["charge12v.threshold"].c_str());
-      float new_alert = new_ref - new_thresh;
-      if (new_alert < 0.1f) new_alert = 0.1f;
+      float new_alert = atof(map_veh["12v.alert"].c_str());
+
+      snprintf(tbuf, sizeof(tbuf), "%.2f", new_trickle_chg);
+      map["12v.trickle.charging"] = tbuf;
+      map.erase("charge12v.threshold");
 
       snprintf(tbuf, sizeof(tbuf), "%.2f", new_ref);
       map_veh["12v.ref"] = tbuf;
@@ -700,6 +705,7 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
 
       MyConfig.SetParamMap("xsq", map);
       MyConfig.SetParamMap("vehicle", map_veh);
+      sq->m_12v_trickle_charging = new_trickle_chg;
       sq->m_ref12V = new_ref;
       sq->m_alert12V = new_alert;
 
@@ -729,15 +735,12 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     map["12v.trickle.park.time"] = "12:00";
   if (map["12v.trickle.park.duration"].empty())
     map["12v.trickle.park.duration"] = "10";
+  if (map["12v.trickle.charging"].empty())
+    map["12v.trickle.charging"] = "12.00";
   if (map_veh["12v.ref"].empty())
-    map_veh["12v.ref"] = "12.50";
+    map_veh["12v.ref"] = "12.60";
   if (map_veh["12v.alert"].empty())
-    map_veh["12v.alert"] = "0.75";
-  if (map["charge12v.threshold"].empty()) {
-    char def[16];
-    snprintf(def, sizeof(def), "%.2f", atof(map_veh["12v.ref"].c_str()) - atof(map_veh["12v.alert"].c_str()));
-    map["charge12v.threshold"] = def;
-  }
+    map_veh["12v.alert"] = "1.60";
 
   c.panel_start("primary", "smart EQ 12V Trickle Charge");
   c.form_start(p.uri);
@@ -870,12 +873,15 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     "<p>Note: Preconditioning has a fixed runtime of 5 minutes, and it restarts depending on the set time!</p>" 
     "<p>This means the power contactors are switched every time it restarts!</p>");
 
-  c.input_slider("12V Reference Voltage", "ref12V", 3, "V", -1, atof(map_veh["12v.ref"].c_str()), 12.50, 12.20, 12.80, 0.05,
-    "<p>Reference voltage of the 12V battery (default: 12.50V). Sets <code>[vehicle] 12v.ref</code>.</p>");
+  c.input_slider("12V Reference Voltage", "ref12V", 3, "V", -1, atof(map_veh["12v.ref"].c_str()), 12.60, 12.20, 13.05, 0.05,
+    "<p>Reference voltage of the 12V battery (default: 12.60V). Sets <code>[vehicle] 12v.ref</code>.</p>");
 
-  c.input_slider("Start 12V trickle charge at", "charge12v_threshold", 3, "V", -1, atof(map["charge12v.threshold"].c_str()), 11.70, 11.50, 12.50, 0.05,
-    "<p>Voltage threshold to initiate 12V trickle charging (default: 11.70V).</p>"
-    "<p>Sets <code>[vehicle] 12v.alert</code> to <i>Reference Voltage &minus; Start Threshold</i>.</p>");
+  c.input_slider("12V Alert Threshold", "alert12V", 3, "V", -1, atof(map_veh["12v.alert"].c_str()), 0.90, 0.50, 2.50, 0.05,
+    "<p>Allowed voltage drop below 12V reference voltage before triggering a 12V alert (default EQ: 0.90V, Global: 1.60V). Sets <code>[vehicle] 12v.alert</code>.</p>");
+
+  c.input_slider("Start 12V trickle charge at", "trickle_charging", 3, "V", -1, atof(map["12v.trickle.charging"].c_str()), 12.00, 11.50, 12.50, 0.05,
+    "<p>Voltage threshold to initiate 12V trickle charging (default: 12.00V). Sets <code>[xsq] 12v.trickle.charging</code>.</p>"
+    "<p>Note: This value must be fallen below for 10 minutes before trickle charging begins.</p>");
 
   c.input_checkbox("Enable DCDC charging log", "dcdclog", strtobool(map["dcdc.log"]),
     "<p>Opt in to send a DCDC history log record (<code>XSQ-DCDC-charging</code>) every minute while 12V charging is active.</p>");
