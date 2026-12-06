@@ -160,4 +160,7 @@ Furthermore to make it compatible with climate control:
 * Enabling climate control while plugged in will cause the car to start charging again
 * To avoid climate preconditioning from starting when using the charge start command while unplugged the flag "climatise on battery" is cleared
 
-Charge current limit only supports a few set values: 5A, 10A, 13A or 32A (= Max)
+Charge current limit accepts any whole amp value from 2A to 32A (32A = Max) per phase. The car's own screen
+only offers 5A, 10A, 13A and Max and shows any other value as 10A (display only). According to the charger
+firmware the car charges with the value that was set; 2A, 5A, 10A, 13A and Max have been tested on the car.
+2A is the lowest value that charges steadily: at 1A the car keeps stopping and restarting the charge.
