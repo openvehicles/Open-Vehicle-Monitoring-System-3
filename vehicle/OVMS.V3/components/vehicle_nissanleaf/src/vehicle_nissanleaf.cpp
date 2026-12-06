@@ -1232,7 +1232,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
     { // additional HVBAT messages see https://github.com/dalathegreat/leaf_can_bus_messages
       // power into and out of battery while driving
       m_battery_out_power_limit->SetValue( ( d[0] << 2 | d[1] >> 6 ) / 4.0 );
-      m_battery_in_power_limit->SetValue( ( (d[1] & 0x3f) << 2 | d[2] >> 4 ) / 4.0 );
+      m_battery_in_power_limit->SetValue( ( (d[1] & 0x3f) << 4 | d[2] >> 4 ) / 4.0 );
       // max allowed power into battery whilst charging, changes with SOC, temp etc
       m_battery_chargerate_max->SetValue( ( (d[2] & 0x0f) << 6 | d[3] >> 2 ) / 10.0 );
     }
