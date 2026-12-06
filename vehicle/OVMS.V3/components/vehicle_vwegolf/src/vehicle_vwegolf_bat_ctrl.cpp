@@ -169,6 +169,8 @@ uint8_t VWeGolfBatteryControl::GetTimers(bap::egolf::Timer* out, uint8_t maxOut,
 bool VWeGolfBatteryControl::Begin(BcOp op, bool enable, uint16_t param) {
     if (op == BC_SET_CURRENT)
         ESP_LOGI(TAG, "BatteryControl SetChargeCurrent -> %u A", (unsigned)param);
+    else if (op == BC_LIST)
+        ESP_LOGI(TAG, "BatteryControl ListProfiles");
     else if (op == BC_PROFILE_SET)
         ESP_LOGI(TAG, "BatteryControl SetProfile pos %u (fields 0x%02x)", m_prof_set_pos,
                  m_prof_edit.fields);
