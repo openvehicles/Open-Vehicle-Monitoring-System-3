@@ -72,6 +72,9 @@ BMS v+t                     Yes
 TPMS                        Yes (If hardware available)
 Charge Status               Yes
 Charge Interruption Alerts  Yes
+Theft Alarm                 Yes (2013-2017 models) [6]_
+Charge Connector Lock       Switch position only (2013-2017 models) [7]_
+Rear Defogger               Request only (2013-2017 models) [8]_
 =========================== ==============
 
 .. [1] OVMS currently supports all models of Nissan LEAF and all models of Nissan e-NV200
@@ -83,6 +86,12 @@ Charge Interruption Alerts  Yes
 .. [4] For ZE0 (2011-2013) vehicles, select the "relative to fixed value" option for SOC display, as the "from dashboard display" method is not supported on these models. For ZE1 (2018+) vehicles, use the "from dashboard display" option for SOC. For further details, see the troubleshooting section :ref:`soc-and-soh-values-showing-0`.
 
 .. [5] For ZE1 models, a separate 8-wire CAN tap cable and DB9 connector are required. The standard OBD-II to DB9 cable supplied with OVMS cannot be used, as it only has 6 wires. Additionally, the OBD-II port itself cannot be used because the vehicle’s CAN gateway module powers down when the ignition is off, isolating the port from the rest of the vehicle. Instead, you need to build an adapter cable to tap into the CAN buses going to the CAN gateway module located behind the instrument cluster. See the :ref:`2018+ models (ZE1)` for more details.
+
+.. [6] ``v.e.alarm`` follows the theft alarm flag of the BCM (0x358 byte 4 bit 2), and the events ``vehicle.alarm.armed`` and ``vehicle.alarm.unarmed`` follow its armed flag (byte 1 bit 3). The panic button of the key fob sets neither. Needs the model year set to 2013 or later. Seen on a 2015 model only.
+
+.. [7] ``xnl.v.c.lock.switch`` is the position of the charge connector lock switch (``lock``, ``auto`` or ``unlock``), from 0x510 byte 4 bits 2-1. The car does not report whether the connector is latched. Needs the model year set to 2013 or later. Seen on a 2015 model only.
+
+.. [8] ``xnl.cc.reardefrost`` is the rear defogger relay request of the BCM (0x35d byte 0 bits 2-1). Needs the model year set to 2013 or later. Seen on a 2015 model only.
 
 ----------------
 CAN Bus Mapping

@@ -232,6 +232,7 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     OvmsMetricBool *m_climate_fan_only;
     OvmsMetricBool *m_climate_remoteheat;
     OvmsMetricBool *m_climate_remotecool;
+    OvmsMetricBool *m_climate_reardefrost;
     OvmsMetricBool *m_climate_rqinprogress;
     OvmsMetricString *m_climate_vent;
     OvmsMetricString *m_climate_intake;
@@ -245,6 +246,7 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     OvmsMetricFloat *m_qc_relay_status;
     OvmsMetricFloat *m_ac_relay_status;
     OvmsMetricInt *m_charge_mode;
+    OvmsMetricString *m_connector_lock;                 // Position of the charge connector lock switch
 
     int    cfg_ev_request_port = DEFAULT_PIN_EV;        // EGPIO port number for EV SYSTEM ACTIVATION REQUEST
     int    cfg_allowed_rangedrop;                       // Allowed drop of range after charging
@@ -268,6 +270,8 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     bool        m_ZE0_charger = false;                  // True if 2011-2012 ZE0 LEAF with 0x380 message (Gen 1)
     bool        m_AZE0_charger = false;                 // True if 2013+ AZE0, NV200, ZE1 LEAF with 0x390 message (Gen 2)
     bool        m_climate_really_off = false;           // Needed for AZE0 to shown correct hvac status while charging
+    bool        m_ready = false;                        // True while the ready lamp (0x50d) is on
+    bool        m_alarm_armed = false;                  // True while the alarm is armed (0x358)
     bool        m_kWh_capacity_read = false;            // m_battery_energy_capacity Ah*V fallback inhibitor
 
     OvmsPoller::poll_pid_t* obdii_polls;
