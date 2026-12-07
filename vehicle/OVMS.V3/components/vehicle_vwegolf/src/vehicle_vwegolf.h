@@ -45,6 +45,10 @@
 // and we suppress OCU keepalive transmission to avoid accumulating TX errors.
 #define VWEGOLF_BUS_TIMEOUT_SECS 10
 
+// Car-state model: CHARGING and ON (the states that allow diagnostic polling) are entered only after
+// their evidence has held this long. Leaving them, and every other change, happens at once.
+#define VWEGOLF_STATE_ENTRY_SECS 30
+
 // `wakeup` session (WakeKcanBus): OVMS holds its NM wake request this long, like the OCU's 10 s
 // status wake. The car's gateway keeps the bus up ~15-17 s after an active wake anyway, enough for
 // one BCU heartbeat (~13 s). The 0x5A7 frame stops with it.
@@ -101,6 +105,18 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // incremented each second in Ticker1. Bus is alive while < VWEGOLF_BUS_TIMEOUT_SECS.
     // Initialized to timeout so we treat the bus as offline at cold boot.
     uint8_t m_bus_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
+    // The same for FCAN (can2): reset in IncomingFrameCan2 for every frame, also while KCAN is awake.
+    // FCAN keeps running while the car AC-charges with KCAN asleep.
+    uint8_t m_fcan_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
+
+    // Car-state model, from passive evidence only (bus activity, ignition, charging flag). Evaluated
+    // once a second from Ticker1; sets xvg.v.state / xvg.v.state.reason, v.e.aux12v and the poll state.
+    void UpdateCarState();
+    uint8_t m_car_state = VWEGOLF_OFF;
+    uint8_t m_car_state_pending = VWEGOLF_OFF;  // CHARGING / ON waiting for VWEGOLF_STATE_ENTRY_SECS
+    uint8_t m_car_state_pending_secs = 0;
+    OvmsMetricString* m_state_metric = nullptr;         // xvg.v.state
+    OvmsMetricString* m_state_reason_metric = nullptr;  // xvg.v.state.reason
 
     // Seconds since the car's own OCU was last seen: its KN frame 0x17F00067 (every 500 ms while it is
     // awake), an NM frame from its node 0x67 (OVMS never sends as 0x67), or a non-zero 0x5A7. While it
@@ -177,6 +193,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
 #ifdef VWEGOLF_NATIVE_TEST
  public:
     uint8_t test_bus_idle_ticks() const { return m_bus_idle_ticks; }
+    uint8_t test_car_state() const { return m_car_state; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
     int test_fcan_filter_sets() const { return m_test_fcan_filter_sets; }
     int m_test_fcan_filter_sets = 0;  // SetFcanFilter() calls

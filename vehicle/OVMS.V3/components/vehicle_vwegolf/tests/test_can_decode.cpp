@@ -309,6 +309,99 @@ void test_charging12v() {
     delete v;
 }
 
+// Car-state model (xvg.v.state, v.e.aux12v, poll state): passive evidence only. CHARGING / ON need their
+// evidence for VWEGOLF_STATE_ENTRY_SECS; leaving them and every other change is immediate; a charging
+// flag left set after both buses went quiet must not keep CHARGING.
+void test_car_state() {
+    printf("\ntest_car_state\n");
+    auto* v = make_vehicle();
+    const CAN_frame_t kl15_on  = make_frame(0x3C0, {0x00, 0x00, 0x03, 0x00});  // KL_S + KL_15
+    const CAN_frame_t kl15_off = make_frame(0x3C0, {0x00, 0x00, 0x00, 0x00});
+    const CAN_frame_t chg_on   = make_frame(0x594, {0x00, 0xF0, 0x21, 0xA3, 0x06, 0x34, 0x30, 0x0D});
+    const CAN_frame_t chg_off  = make_frame(0x594, {0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x0D});
+    // n seconds: optionally one frame on KCAN and / or FCAN, then Ticker1.
+    auto sec = [v](const CAN_frame_t* kcan, const CAN_frame_t* fcan, int n = 1) {
+        for (int i = 0; i < n; i++) {
+            if (kcan) { CAN_frame_t f = *kcan; v->IncomingFrameCan3(&f); }
+            if (fcan) { CAN_frame_t f = *fcan; v->IncomingFrameCan2(&f); }
+            static_cast<OvmsVehicle*>(v)->Ticker1(1);
+        }
+    };
+    auto state  = []() { return g_metrics.strings["xvg.v.state"]; };
+    auto reason = []() { return g_metrics.strings["xvg.v.state.reason"]; };
+    auto aux    = []() { return StandardMetrics.ms_v_env_aux12v->AsBool(); };
+    auto poll   = [v]() { return static_cast<OvmsVehicle*>(v)->m_poll_state; };
+
+    sec(nullptr, nullptr);
+    CHECK(state() == "off" && !aux() && poll() == VWEGOLF_OFF, "boot, both buses silent -> off, aux12v off");
+    CHECK(reason() == "KCAN and FCAN silent", "off reason");
+
+    sec(&kl15_off, nullptr);
+    CHECK(state() == "awake" && aux() && poll() == VWEGOLF_AWAKE, "KCAN frame -> awake at once, aux12v on");
+    CHECK(reason() == "KCAN active", "awake reason: KCAN");
+
+    sec(&kl15_on, nullptr, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "awake" && poll() == VWEGOLF_AWAKE, "ignition on: still awake before the entry delay");
+    CHECK(reason() == "ignition on, pending", "pending reason while waiting");
+    sec(&kl15_on, nullptr);
+    CHECK(state() == "on" && poll() == VWEGOLF_ON && reason() == "ignition on", "ignition on for 30 s -> on");
+
+    sec(&kl15_off, nullptr);
+    CHECK(state() == "awake" && poll() == VWEGOLF_AWAKE, "ignition off -> awake at once");
+
+    sec(&kl15_on, nullptr, 20);
+    sec(&kl15_off, nullptr);
+    sec(&kl15_on, nullptr, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "awake", "ignition off in between restarts the entry delay");
+    sec(&kl15_on, nullptr);
+    CHECK(state() == "on", "... then on after a full entry delay");
+
+    // The tick after the last frame already counts as the first idle second (m_bus_idle_ticks).
+    sec(&kl15_off, nullptr);
+    sec(nullptr, nullptr, VWEGOLF_BUS_TIMEOUT_SECS - 2);
+    CHECK(state() == "awake", "KCAN silent for less than the bus timeout -> still awake");
+    sec(nullptr, nullptr);
+    CHECK(state() == "off" && !aux() && poll() == VWEGOLF_OFF, "KCAN silent for the bus timeout -> off");
+
+    // AC charging with KCAN asleep: FCAN carries 0x594.
+    sec(nullptr, &chg_on);
+    CHECK(state() == "awake" && reason() == "charging, FCAN (KCAN asleep), pending",
+          "FCAN charging frame -> awake, charging pending");
+    sec(nullptr, &chg_on, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "charging" && poll() == VWEGOLF_CHARGING && reason() == "charging, FCAN (KCAN asleep)",
+          "charging for 30 s -> charging (from FCAN)");
+    sec(nullptr, &chg_off);
+    CHECK(state() == "awake" && reason() == "FCAN active (KCAN asleep)", "charge end -> awake at once");
+    sec(nullptr, nullptr, VWEGOLF_BUS_TIMEOUT_SECS);
+    CHECK(state() == "off", "FCAN silent -> off");
+
+    // A charge that stops with both buses going quiet leaves the charging flag set (CCS design).
+    sec(nullptr, &chg_on, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(state() == "charging", "charging again");
+    sec(nullptr, nullptr, VWEGOLF_BUS_TIMEOUT_SECS);
+    CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(), "charging flag still set after the buses went quiet");
+    CHECK(state() == "off" && poll() == VWEGOLF_OFF, "... but no bus activity -> off");
+
+    // FCAN frames count while KCAN is awake too (not decoded then), so KCAN falling asleep during an AC
+    // charge leaves no gap.
+    sec(&chg_off, &chg_off, 3);
+    CHECK(state() == "awake" && reason() == "KCAN active", "both buses active -> awake (KCAN)");
+    sec(nullptr, &chg_off, VWEGOLF_BUS_TIMEOUT_SECS);
+    CHECK(state() == "awake" && reason() == "FCAN active (KCAN asleep)", "KCAN asleep, FCAN active -> still awake");
+
+    // Ignition on while charging: CHARGING wins. Charging ends with the ignition still on: awake at once
+    // (never straight from one polling state to the other), on after the entry delay.
+    { CAN_frame_t f = kl15_on; v->IncomingFrameCan3(&f); }
+    sec(&chg_on, nullptr, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(state() == "charging" && reason() == "charging, KCAN", "ignition on + charging -> charging");
+    sec(&chg_off, nullptr);
+    CHECK(state() == "awake" && reason() == "ignition on, pending", "charging ends, ignition on -> awake at once");
+    sec(&chg_off, nullptr, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(state() == "on" && poll() == VWEGOLF_ON, "... then on after the entry delay");
+
+    delete v;
+}
+
 // Outside temperature (v.e.temp), as the OEM telematics unit uses it: unfiltered 0x5E1 byte 0 while terminal 15
 // is off, the cluster's filtered 0x6B7 byte 7 while it is on. 0x6B7 byte 6 bit 7 = invalid; raw 0xFD-0xFF rejected.
 // Frames recorded on the car (0x5E1 / 0x6B7 at 14.0 and 16.5 °C; 0x3C0 byte 2 = 0x03 with the ignition on).
@@ -769,6 +862,7 @@ int main() {
     test_speed_0xFD();
     test_gear_0x187_park();
     test_charging12v();
+    test_car_state();
     test_outside_temperature();
     test_vin_0x6B4();
     test_gps_0x486();

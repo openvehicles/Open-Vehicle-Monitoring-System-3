@@ -259,6 +259,7 @@ struct StandardMetricsType {
     OvmsMetricBool*   ms_v_env_heating          = new OvmsMetricBool("ms_v_env_heating");
     OvmsMetricBool*   ms_v_env_cooling          = new OvmsMetricBool("ms_v_env_cooling");
     OvmsMetricBool*   ms_v_env_charging12v      = new OvmsMetricBool("ms_v_env_charging12v");
+    OvmsMetricBool*   ms_v_env_aux12v           = new OvmsMetricBool("ms_v_env_aux12v");
     OvmsMetricInt*    ms_v_env_parktime         = new OvmsMetricInt("ms_v_env_parktime");
     // Doors
     OvmsMetricBool*   ms_v_door_fl              = new OvmsMetricBool("ms_v_door_fl");
@@ -404,6 +405,10 @@ struct OvmsVehicle {
             (*slot)->m_busnumber = static_cast<uint8_t>(bus);
         }
     }
+
+    // Poller state: the real one only stores it and queues it for a poll task (no frames sent).
+    uint8_t m_poll_state = 0;
+    void PollSetState(uint8_t state, canbus* = nullptr) { m_poll_state = state; }
 
     virtual void IncomingFrameCan1(CAN_frame_t*) {}
     virtual void IncomingFrameCan2(CAN_frame_t*) {}

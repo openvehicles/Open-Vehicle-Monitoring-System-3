@@ -61,6 +61,12 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     m_sidelights     = MyMetrics.InitBool("xvg.v.e.sidelights", SM_STALE_MID, false);
     m_rhd_metric     = MyMetrics.InitBool("xvg.v.rhd", SM_STALE_NONE, false);
 
+    // Car state (UpdateCarState): re-evaluated every second, so it never goes stale. Starts OFF until a
+    // bus shows activity.
+    m_state_metric        = MyMetrics.InitString("xvg.v.state", SM_STALE_NONE, "off");
+    m_state_reason_metric = MyMetrics.InitString("xvg.v.state.reason", SM_STALE_NONE, "KCAN and FCAN silent");
+    StandardMetrics.ms_v_env_aux12v->SetValue(false);
+
     // The J533 gateway rebroadcasts the powertrain/HV frames the module reads — gear (0x187),
     // VIN (0x6B4), SoC, pack current/voltage, speed — onto KCAN (CAN3) with the comfort/clima traffic,
     // so a single KCAN tap sees everything while KCAN is awake (confirmed in drive captures: gear and
@@ -201,6 +207,8 @@ void OvmsVehicleVWeGolf::SetFcanFilter() {
 }
 
 void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
+    m_fcan_idle_ticks = 0;  // FCAN activity counts for the car state even while KCAN is awake
+
     // FCAN charging fallback. While KCAN is awake it carries all of these frames itself, so FCAN is
     // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands.
     if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) return;
@@ -985,6 +993,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // Count consecutive seconds of KCAN silence. IncomingFrameCan3 resets this to 0
     // whenever a frame arrives, so it measures how long since the last activity.
     if (m_bus_idle_ticks < 254) m_bus_idle_ticks++;
+    if (m_fcan_idle_ticks < 254) m_fcan_idle_ticks++;
     if (m_oem_ocu_idle_ticks < 254) m_oem_ocu_idle_ticks++;
 
     bool bus_alive = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
@@ -1016,6 +1025,8 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         m_hv_active || StandardMetrics.ms_v_charge_inprogress->AsBool() ||
         StandardMetrics.ms_v_env_hvac->AsBool());
 
+    UpdateCarState();
+
     // `wakeup` session: once a second, the NM wake request (unless a battery-control command holds its
     // own) and the 0x5A7 frame (not while the car's own OCU is present). Ends after
     // VWEGOLF_WAKE_HOLD_SECS with a release frame, or when the bus has gone idle. Do NOT clear metrics
@@ -1042,6 +1053,74 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // self-contained (spare-node NM wake on KCAN, independent of the OCU heartbeat above)
     // and owns ms_v_env_hvac, including clearing it when the bus sleeps.
     m_batctrl.Ticker1(bus_alive);
+}
+
+static const char* CarStateName(uint8_t state) {
+    switch (state) {
+        case VWEGOLF_AWAKE: return "awake";
+        case VWEGOLF_CHARGING: return "charging";
+        case VWEGOLF_ON: return "on";
+        default: return "off";
+    }
+}
+
+// Car-state model, from passive evidence only. It sends nothing: the state only tells later code when
+// the car is awake enough for diagnostic requests (CHARGING / ON) and when nothing may be sent at all.
+//   CHARGING  charging flag (0x594, from KCAN or, while KCAN sleeps, FCAN) and a bus still active: the
+//             flag alone stays set after a silent stop by design (CCS keeps KCAN silent while charging)
+//   ON        ignition on (KL15 from 0x3C0; READY not required)
+//   AWAKE     any frame on KCAN or FCAN within VWEGOLF_BUS_TIMEOUT_SECS
+//   OFF       both buses silent (the car is asleep)
+// CHARGING and ON are entered only after their evidence has held for VWEGOLF_STATE_ENTRY_SECS (start-up
+// frames, flapping). Leaving them is immediate, so polling stops as soon as charging ends or the
+// ignition goes off, well before the car sleeps. Switching between the two goes through AWAKE.
+void OvmsVehicleVWeGolf::UpdateCarState() {
+    const bool kcan = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
+    const bool fcan = m_fcan_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
+
+    uint8_t want;
+    std::string reason;
+    if (StandardMetrics.ms_v_charge_inprogress->AsBool() && (kcan || fcan)) {
+        want = VWEGOLF_CHARGING;
+        reason = kcan ? "charging, KCAN" : "charging, FCAN (KCAN asleep)";
+    } else if (m_kl15_on && kcan) {
+        want = VWEGOLF_ON;
+        reason = "ignition on";
+    } else if (kcan || fcan) {
+        want = VWEGOLF_AWAKE;
+        reason = kcan ? "KCAN active" : "FCAN active (KCAN asleep)";
+    } else {
+        want = VWEGOLF_OFF;
+        reason = "KCAN and FCAN silent";
+    }
+
+    uint8_t next = want;
+    if ((want == VWEGOLF_CHARGING || want == VWEGOLF_ON) && want != m_car_state) {
+        if (want != m_car_state_pending) {
+            m_car_state_pending = want;
+            m_car_state_pending_secs = 0;
+        }
+        if (++m_car_state_pending_secs < VWEGOLF_STATE_ENTRY_SECS) {
+            next = VWEGOLF_AWAKE;  // not yet; leaves the other polling state at once
+            reason += ", pending";
+        }
+    }
+    if (next == want) {
+        m_car_state_pending = VWEGOLF_OFF;
+        m_car_state_pending_secs = 0;
+    }
+
+    if (next != m_car_state) {
+        ESP_LOGI(TAG, "Car state: %s -> %s (%s)", CarStateName(m_car_state), CarStateName(next),
+                 reason.c_str());
+        m_car_state = next;
+        m_state_metric->SetValue(CarStateName(next));
+        StandardMetrics.ms_v_env_aux12v->SetValue(next != VWEGOLF_OFF);
+        PollSetState(next);
+    } else if (reason != m_state_reason_metric->AsString()) {
+        ESP_LOGI(TAG, "Car state: %s (%s)", CarStateName(next), reason.c_str());
+    }
+    if (reason != m_state_reason_metric->AsString()) m_state_reason_metric->SetValue(reason);
 }
 
 // ---------------------------------------------------------------------------
