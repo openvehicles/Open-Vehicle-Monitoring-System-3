@@ -134,6 +134,12 @@ bool OvmsVehicleNissanLeaf::BodyDoorOpen()
          StandardMetrics.ms_v_door_trunk->AsBool();
   }
 
+// The BCM sends 0x60d every 100ms, three periods without one and it is not up
+bool OvmsVehicleNissanLeaf::BodyBcmLive()
+  {
+  return esp_log_timestamp() - m_bcm_state_time < 300;
+  }
+
 // alert: text for the notification raised by Ticker1, the command has already returned to its caller
 void OvmsVehicleNissanLeaf::BodyCommandStop(const char* result, const char* alert /*=NULL*/)
   {
@@ -223,9 +229,8 @@ void OvmsVehicleNissanLeaf::BodyCommandTimer()
     // Wait for a 0x60d from the BCM, for the ticks set by BodyCommandStart.
     // The VCM answers before the BCM is up. The 0x60d brings fresh door states too.
     case BODY_PHASE_WAIT_BCM:
-      if (esp_log_timestamp() - m_bcm_state_time >= 300)
+      if (!BodyBcmLive())
         {
-        // no 0x60d in the last 300ms
         if (m_body_ticks == 0)
           {
           BodyCommandStop("no answer from the BCM",

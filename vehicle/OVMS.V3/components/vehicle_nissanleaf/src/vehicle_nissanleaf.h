@@ -179,6 +179,7 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
   private:
     void BodyCommandStop(const char* result, const char* alert = NULL);
     bool BodyDoorOpen();
+    bool BodyBcmLive();
     void BodyCommandAdd(uint8_t wait, uint16_t id, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5);
     void BodyHeartbeat();
     void BodySendStep();
