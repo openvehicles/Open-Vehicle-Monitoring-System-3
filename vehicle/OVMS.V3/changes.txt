@@ -1,6 +1,18 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Nissan Leaf, model year set to 2013, 2014 or 2015: body commands through the BCM on the CAR bus.
+    Lock and unlock use them.
+  New commands:
+    xnl chargeport                     -- Open the charge port lid
+    xnl horn                           -- Sound the horn
+    xnl flash                          -- Flash the exterior lights
+    xnl buzzer                         -- Sound the key warning buzzer
+  New config:
+    [xnl] control.enabled (bool, default no) -- Master switch for the body commands
+  New notification:
+    [alert] v-nissanleaf.lock.status   -- Lock or unlock not confirmed by the lock state (0x60d),
+                                          or alarm still armed after an unlock
 - Nissan Leaf, model year set to 2013 or later (not ZE1):
     - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
       set when shifting to D or R and the trip counters were not reset.

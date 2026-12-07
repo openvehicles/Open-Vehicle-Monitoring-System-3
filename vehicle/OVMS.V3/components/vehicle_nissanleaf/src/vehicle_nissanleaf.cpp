@@ -124,6 +124,12 @@ void ccDisableTimer(TimerHandle_t timer)
   nl->CcDisableTimer();
   }
 
+void bodyCommandTimer(TimerHandle_t timer)
+  {
+  OvmsVehicleNissanLeaf* nl = (OvmsVehicleNissanLeaf*) pvTimerGetTimerID(timer);
+  nl->BodyCommandTimer();
+  }
+
 // The published battery types are...
 // ZE0 - 24kWh (3 variants 2011-12, 2013-14, 2015)
 // AZE0 - 24kWh (2 variants 2013-15, 2015), 30kWh
@@ -261,6 +267,7 @@ OvmsVehicleNissanLeaf::OvmsVehicleNissanLeaf()
   m_remoteCommandTimer = xTimerCreate("Nissan Leaf Remote Command", 100 / portTICK_PERIOD_MS, pdTRUE, this, remoteCommandTimer);
   m_ccDisableTimer = xTimerCreate("Nissan Leaf CC Disable", 1000 / portTICK_PERIOD_MS, pdFALSE, this, ccDisableTimer);
   m_MITMstop = xTimerCreate("Nissan Leaf MITM Chargestop Disable", 1000 / portTICK_PERIOD_MS, pdFALSE, this, MITMDisableTimerCallback);
+  m_bodyCommandTimer = xTimerCreate("Nissan Leaf Body Command", 100 / portTICK_PERIOD_MS, pdTRUE, this, bodyCommandTimer);
 
   //load custom shell commands
   CommandInit();
@@ -407,6 +414,12 @@ void OvmsVehicleNissanLeaf::CommandInit()
     "Where <request> includes mode (01, 02, 09, 10, 1A, 21 or 22) and pid.\n"
     "Example: 79B 7BB 2101", 3, 3);
   cmd_can2->RegisterCommand("broadcast", "Send OBD2 request as broadcast", shell_obd_request, "<request>", 1, 1);
+
+  // Body commands, all gated on config xnl/control.enabled
+  cmd_xnl->RegisterCommand("chargeport", "Open chargeport", shell_body_command);
+  cmd_xnl->RegisterCommand("horn", "Sound the horn", shell_body_command);
+  cmd_xnl->RegisterCommand("flash", "Flash the exterior lights", shell_body_command);
+  cmd_xnl->RegisterCommand("buzzer", "Sound the key warning buzzer", shell_body_command);
   }
 
 
@@ -1964,6 +1977,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
   { // CAN2 is connected to CAR-CAN
   uint8_t *d = p_frame->data.u8;
+  m_can2_rx_time = esp_log_timestamp();
 
   switch (p_frame->MsgID)
     {
@@ -2016,6 +2030,9 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         }
       break;
     case 0x35d:
+      // keep the system control frame of the BCM for the body command heartbeat
+      memcpy(m_bcm_control, d, 8);
+      m_bcm_control_time = m_can2_rx_time;
       // Rear defogger relay request from the BCM. Only used on 2013+ cars.
       if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
         {
@@ -2057,6 +2074,13 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
           break;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 Gear: %d", StandardMetrics.ms_v_env_gear->AsInt());
+      break;
+    case 0x50a:
+      // byte 5 reads 1 while the VCM releases the charge port lid
+      if (d[5] == 0x01)
+        {
+        m_lid_release_time = m_can2_rx_time | 1;
+        }
       break;
     case 0x50d:
       // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars.
@@ -2149,6 +2173,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       ESP_LOGV(TAG, "IncomingFrameCan2 Odometer: %f %s", StandardMetrics.ms_v_pos_odometer->AsFloat(m_odometer_units), m_odometer_units == Miles ? "mi" : "km");
       break;
     case 0x60d:
+      m_bcm_state_time = m_can2_rx_time;
       StandardMetrics.ms_v_door_trunk->SetValue(d[0] & 0x80);
       StandardMetrics.ms_v_door_rr->SetValue(d[0] & 0x40);
       StandardMetrics.ms_v_door_rl->SetValue(d[0] & 0x20);
@@ -2362,6 +2387,14 @@ void OvmsVehicleNissanLeaf::Ticker1(uint32_t ticker)
   // Update any derived values
   // Energy used varies a lot during driving
   HandleEnergy();
+
+  // result of a lock or unlock body command that needs attention
+  const char* alert = m_body_alert;
+  if (alert)
+    {
+    m_body_alert = NULL;
+    MyNotify.NotifyString("alert", "v-nissanleaf.lock.status", alert);
+    }
   }
 
 /**
@@ -2980,13 +3013,28 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandClimateControl(bool
   return RemoteCommandHandler(climatecontrolon ? ENABLE_CLIMATE_CONTROL : DISABLE_CLIMATE_CONTROL);
   }
 
+// 2013-2015 cars ignore the TCU lock and unlock frames, the BCM does it with a body command
+static bool UseBodyLock()
+  {
+  int model_year = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
+  return MyConfig.GetParamValueBool("xnl", "control.enabled", false) && model_year >= 2013 && model_year <= 2015;
+  }
+
 OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandLock(const char* pin)
   {
+  if (UseBodyLock())
+    {
+    return BodyCommandStart(BODY_LOCK);
+    }
   return RemoteCommandHandler(LOCK_DOORS);
   }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandUnlock(const char* pin)
   {
+  if (UseBodyLock())
+    {
+    return BodyCommandStart(BODY_UNLOCK);
+    }
   return RemoteCommandHandler(UNLOCK_DOORS);
   }
 
