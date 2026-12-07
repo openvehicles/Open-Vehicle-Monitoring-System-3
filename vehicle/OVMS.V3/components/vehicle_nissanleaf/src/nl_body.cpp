@@ -158,7 +158,8 @@ void OvmsVehicleNissanLeaf::BodyHeartbeat()
   m_can2->WriteStandard(0x35d, 8, data);
   }
 
-// Sends the next frame of the running command
+// Sends the next frame of the running command and sets the ticks to wait before the one after it.
+// After the last frame the command moves on to BODY_PHASE_WAIT_RESULT.
 void OvmsVehicleNissanLeaf::BodySendStep()
   {
   body_step_t& step = m_body_steps[m_body_pos++];
@@ -176,11 +177,13 @@ void OvmsVehicleNissanLeaf::BodySendStep()
     }
   }
 
+// Ends the command once the car shows the result, or when the ticks set by BodySendStep run out
 void OvmsVehicleNissanLeaf::BodyCheckResult()
   {
   switch (m_body_command)
     {
     case BODY_CHARGEPORT:
+      // set by a 0x50a with byte 5 = 1 received after the command started
       if (m_lid_release_time != 0) { BodyCommandStop("charge port released"); return; }
       if (m_body_ticks == 0) { BodyCommandStop("no release from the VCM"); return; }
       break;
@@ -198,25 +201,31 @@ void OvmsVehicleNissanLeaf::BodyCheckResult()
       if (m_body_ticks == 0) { BodyCommandStop("no unlock from the BCM", "Unlock failed: no unlock from the BCM"); return; }
       break;
     default:
+      // horn, lights and buzzer have no result to check
       if (m_body_ticks == 0) { BodyCommandStop("sent"); return; }
       break;
     }
   m_body_ticks--;
   }
 
-// Called every 100ms while a body command runs
+// Called every 100ms while a body command runs: BodyCommandStart starts the timer
+// in BODY_PHASE_WAIT_BCM, BodyCommandStop stops it.
 void OvmsVehicleNissanLeaf::BodyCommandTimer()
   {
+  // in every phase, if the body network was asleep when the command started
   if (m_body_heartbeat) BodyHeartbeat();
 
   switch (m_body_phase)
     {
     case BODY_PHASE_IDLE:
       break;
+
+    // Wait for a 0x60d from the BCM, for the ticks set by BodyCommandStart.
+    // The VCM answers before the BCM is up. The 0x60d brings fresh door states too.
     case BODY_PHASE_WAIT_BCM:
-      // The VCM answers before the BCM is up, so wait for the BCM's 0x60d. It brings fresh door states too.
       if (esp_log_timestamp() - m_bcm_state_time >= 300)
         {
+        // no 0x60d in the last 300ms
         if (m_body_ticks == 0)
           {
           BodyCommandStop("no answer from the BCM",
@@ -231,13 +240,18 @@ void OvmsVehicleNissanLeaf::BodyCommandTimer()
         }
       else
         {
+        // the BCM is up, the first frame goes out in this tick
         m_body_phase = BODY_PHASE_SEND;
         BodySendStep();
         }
       break;
+
+    // Send the remaining frames, each one "wait" ticks after the one before it
     case BODY_PHASE_SEND:
       if (--m_body_ticks == 0) BodySendStep();
       break;
+
+    // All frames are sent, look for the result
     case BODY_PHASE_WAIT_RESULT:
       BodyCheckResult();
       break;
