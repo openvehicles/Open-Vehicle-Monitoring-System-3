@@ -126,6 +126,14 @@ typedef struct
   uint8_t data[8];
   } body_step_t;
 
+typedef enum
+  {
+  BODY_PHASE_IDLE,
+  BODY_PHASE_WAIT_BCM,      // waiting for the BCM's 0x60d
+  BODY_PHASE_SEND,          // sending the frames
+  BODY_PHASE_WAIT_RESULT    // waiting for the result
+  } BodyPhase;
+
 class OvmsVehicleNissanLeaf : public OvmsVehicle
   {
   public:
@@ -156,9 +164,40 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     void RemoteCommandTimer();
     void CcDisableTimer();
     void MITMDisableTimer();
+    
+
+  // --------------------------------------------------------------------------
+  // Body commands
+  //  - implementation: nl_body.cpp
+  //
+
+  public:
     void BodyCommandTimer();
     vehicle_command_t BodyCommandStart(BodyCommand command);
-    
+    static void shell_body_command(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+
+  private:
+    void BodyCommandStop(const char* result, const char* alert = NULL);
+    bool BodyDoorOpen();
+    void BodyCommandAdd(uint8_t wait, uint16_t id, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5);
+    void BodyHeartbeat();
+    void BodySendStep();
+    void BodyCheckResult();
+
+    TimerHandle_t m_bodyCommandTimer;
+    std::vector<body_step_t> m_body_steps;              // frames of the running body command
+    BodyCommand m_body_command = BODY_CHARGEPORT;
+    BodyPhase   m_body_phase = BODY_PHASE_IDLE;
+    uint8_t     m_body_ticks = 0;                       // 100ms ticks left in the current phase or step
+    size_t      m_body_pos = 0;                         // next step to send
+    bool        m_body_heartbeat = false;               // True if the body network was asleep and is held awake by us
+    const char* m_body_alert = NULL;                    // Notification text waiting for Ticker1
+    uint32_t    m_can2_rx_time = 0;                     // Time of the last frame received on the CAR bus
+    uint32_t    m_bcm_state_time = 0;                   // Time of the last 0x60d from the BCM
+    uint32_t    m_bcm_control_time = 0;                 // Time of the last 0x35d from the BCM
+    uint8_t     m_bcm_control[8] = {0};                 // Last 0x35d from the BCM
+    uint32_t    m_lid_release_time = 0;                 // Time of the last 0x50a showing the charge port lid release
+
 
   // --------------------------------------------------------------------------
   // Webserver subsystem
@@ -173,7 +212,6 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     static void WebCfgBattery(PageEntry_t& p, PageContext_t& c);
 #endif
     static void shell_obd_request(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
-    static void shell_body_command(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
 
   public:
     void GetDashboardConfig(DashboardConfig& cfg);
@@ -211,26 +249,9 @@ class OvmsVehicleNissanLeaf : public OvmsVehicle
     void ResetTripCounters();
     void UpdateTripCounters();
 
-    void BodyCommandStop(const char* result, const char* alert = NULL);
-    bool BodyDoorOpen();
-    void BodyCommandAdd(uint8_t wait, uint16_t id, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5);
-
     TimerHandle_t m_remoteCommandTimer;
     TimerHandle_t m_ccDisableTimer;
     TimerHandle_t m_MITMstop;
-    TimerHandle_t m_bodyCommandTimer;
-    std::vector<body_step_t> m_body_steps;              // frames of the running body command
-    BodyCommand m_body_command = BODY_CHARGEPORT;
-    uint8_t     m_body_phase = 0;                       // 0 = idle, 1 = waiting for the BCM, 2 = sending, 3 = waiting for the result
-    uint8_t     m_body_ticks = 0;                       // 100ms ticks left in the current phase or step
-    size_t      m_body_pos = 0;                         // next step to send
-    bool        m_body_heartbeat = false;               // True if the body network was asleep and is held awake by us
-    const char* m_body_alert = NULL;                    // Notification text waiting for Ticker1
-    uint32_t    m_can2_rx_time = 0;                     // Time of the last frame received on the CAR bus
-    uint32_t    m_bcm_state_time = 0;                   // Time of the last 0x60d from the BCM
-    uint32_t    m_bcm_control_time = 0;                 // Time of the last 0x35d from the BCM
-    uint8_t     m_bcm_control[8] = {0};                 // Last 0x35d from the BCM
-    uint32_t    m_lid_release_time = 0;                 // Time of the last 0x50a showing the charge port lid release
     metric_unit_t m_odometer_units = Other;
     OvmsMetricInt *m_gids;
     OvmsMetricInt *m_max_gids;
