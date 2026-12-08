@@ -298,7 +298,7 @@ void OvmsVehicleSmartEQ::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
  * WebCfgTPMS: TPMS Configuration (URL /xsq/tpms)
  */
 void OvmsVehicleSmartEQ::WebCfgTPMS(PageEntry_t& p, PageContext_t& c) {
-  OvmsVehicleSmartEQ* sq = (OvmsVehicleSmartEQ*)MyVehicleFactory.ActiveVehicle();
+  OvmsVehicleSmartEQ* sq = GetInstance();
   if (!sq) {
       c.head(400);
       c.alert("danger", "Error: smartEQ vehicle not available");
@@ -371,18 +371,9 @@ void OvmsVehicleSmartEQ::WebCfgTPMS(PageEntry_t& p, PageContext_t& c) {
     "<p>Over/under pressure warning threshold</p>");
   c.input_slider("Pressure Alert", "pressure_alert", 3, "kPa",-1, atof(map["tpms.value.alert"].c_str()), 70, 30, 120, 5,
     "<p>Over/under pressure alert threshold</p>");
-  {
-    static const char* const pos_labels[] = {"Front Left Sensor","Front Right Sensor","Rear Left Sensor","Rear Right Sensor"};
-    static const char* const pos_names[]  = {"TPMS_FL","TPMS_FR","TPMS_RL","TPMS_RR"};
-    static const char* const cfg_keys[]   = {"tpms.fl","tpms.fr","tpms.rl","tpms.rr"};
-    static const char* const opt_labels[] = {"Front_Left","Front_Right","Rear_Left","Rear_Right"};
-    static const char* const opt_vals[]   = {"0","1","2","3"};
-    for (int s = 0; s < 4; s++) {
-      c.input_select_start(pos_labels[s], pos_names[s]);
-      for (int i = 0; i < 4; i++)
-        c.input_select_option(opt_labels[i], opt_vals[i], map_veh[cfg_keys[s]] == opt_vals[i]);
-      c.input_select_end();
-    }
+  c.fieldset_end();
+
+  c.fieldset_start("Sensor Position Assignment");
   c.print("<p><strong>Note:</strong></p>"
     "<p>Smart TPMS sensors do not always stay in one fixed wheel position.</p>"
     "<p>They may be front/rear, left/right, or diagonally swapped depending on the vehicle and sensor ID.</p>"
@@ -390,6 +381,35 @@ void OvmsVehicleSmartEQ::WebCfgTPMS(PageEntry_t& p, PageContext_t& c) {
     "<p>After changing the TPMS sensor positions, please drive the vehicle for a few minutes to allow the system to update and reflect the new configuration.</p>"
     "<p>Ensure that the sensors are correctly assigned to their respective wheel positions to avoid any confusion or incorrect readings.</p>"
     "<p>Remember to check the tire pressures regularly and maintain them within the recommended range for optimal performance and safety.</p>");
+  {
+    static const char* const pos_labels[] = {"Front Left Sensor","Front Right Sensor","Rear Left Sensor","Rear Right Sensor"};
+    static const char* const pos_names[]  = {"TPMS_FL","TPMS_FR","TPMS_RL","TPMS_RR"};
+    static const char* const cfg_keys[]   = {"tpms.fl","tpms.fr","tpms.rl","tpms.rr"};
+    static const char* const opt_names[]  = {"Front Left","Front Right","Rear Left","Rear Right"};
+    static const char* const opt_vals[]   = {"0","1","2","3"};
+
+    metric_unit_t user_pressure = OvmsMetricGetUserUnit(GrpPressure, kPa);
+    const char* unit_label = OvmsMetricUnitLabel(user_pressure);
+    int precision = (user_pressure == Bar) ? 2 : 1;
+
+    char opt_labels[4][40];
+    for (int i = 0; i < 4; i++) {
+      float raw_kpa = sq->m_tpms_pressure[i];
+      if (raw_kpa >= 10.0f && raw_kpa < 500.0f) {
+        float val = UnitConvert(kPa, user_pressure, raw_kpa);
+        snprintf(opt_labels[i], sizeof(opt_labels[i]), "%s (%.*f %s)",
+                 opt_names[i], precision, val, unit_label);
+      } else {
+        snprintf(opt_labels[i], sizeof(opt_labels[i]), "%s (-)", opt_names[i]);
+      }
+    }
+
+    for (int s = 0; s < 4; s++) {
+      c.input_select_start(pos_labels[s], pos_names[s]);
+      for (int i = 0; i < 4; i++)
+        c.input_select_option(opt_labels[i], opt_vals[i], map_veh[cfg_keys[s]] == opt_vals[i]);
+      c.input_select_end();
+    }
   }
   c.fieldset_end();
 
