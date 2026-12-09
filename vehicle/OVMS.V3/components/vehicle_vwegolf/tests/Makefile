@@ -12,12 +12,14 @@ SRC := mock/mock_ovms.cpp \
        ../src/vehicle_vwegolf_obd.cpp \
        ../src/bap/bap.cpp \
        ../src/egolf/battery_control.cpp \
+       ../src/egolf/variant.cpp \
        test_can_decode.cpp \
        test_crtd_replay.cpp \
        test_bap.cpp \
        test_bat_ctrl.cpp \
        test_wake.cpp \
-       test_obd.cpp
+       test_obd.cpp \
+       test_variant.cpp
 
 all: test
 

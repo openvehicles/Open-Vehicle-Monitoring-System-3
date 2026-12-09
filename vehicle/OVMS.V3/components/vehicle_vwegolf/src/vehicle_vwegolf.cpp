@@ -67,6 +67,12 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     m_state_reason_metric = MyMetrics.InitString("xvg.v.state.reason", SM_STALE_NONE, "KCAN and FCAN silent");
     StandardMetrics.ms_v_env_aux12v->SetValue(false);
 
+    // Battery variant (VariantUpdate): unknown until the config, the stored result or the VIN names it.
+    m_variant_metric        = MyMetrics.InitInt("xvg.b.variant", SM_STALE_NONE, VWEGOLF_VARIANT_UNKNOWN);
+    m_variant_source_metric = MyMetrics.InitString("xvg.b.variant.source", SM_STALE_NONE, "unknown");
+    // The base class reads the config before this object exists (ConfigChanged), so evaluate it here.
+    VariantUpdate();
+
     // The J533 gateway rebroadcasts the powertrain/HV frames the module reads — gear (0x187),
     // VIN (0x6B4), SoC, pack current/voltage, speed — onto KCAN (CAN3) with the comfort/clima traffic,
     // so a single KCAN tap sees everything while KCAN is awake (confirmed in drive captures: gear and
@@ -830,6 +836,9 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 // Set the VIN now that we've received all three parts.
                 m_vin_buf[17] = '\0';
                 StandardMetrics.ms_v_vin->SetValue(m_vin_buf);
+                // Evaluated in Ticker1, not here: this is the CAN RX task, and VariantUpdate may write the
+                // config (flash) and runs on the events task otherwise (ConfigChanged).
+                __atomic_store_n(&m_variant_vin_ready, true, __ATOMIC_SEQ_CST);
             }
             break;
         }
@@ -996,10 +1005,47 @@ void OvmsVehicleVWeGolf::UpdateLocked() {
 void OvmsVehicleVWeGolf::ConfigChanged(OvmsConfigParam* param) {
     if (param && param->GetName() != "xvg") return;
     ObdConfigChanged();
+    VariantUpdate();
+}
+
+void OvmsVehicleVWeGolf::VariantUpdate() {
+    const std::string config = MyConfig.GetParamValue("xvg", "variant", "auto");
+    const std::string stored = MyConfig.GetParamValue("xvg", "variant.detected", "");
+    const VWeGolfVariantResult from_vin =
+        VWeGolfVariantFromVin(m_vin_parts_received == 0x07 ? m_vin_buf : nullptr);
+    const VWeGolfVariantResult r = VWeGolfVariantResolve(config, from_vin, atoi(stored.c_str()));
+
+    // Keep what the VIN says for the time after a module restart: 0x6B4 is sent on KCAN only, which may stay
+    // asleep for hours (AC charging). Written only when it changes.
+    if (from_vin.variant != VWEGOLF_VARIANT_UNKNOWN) {
+        char detected[32];
+        snprintf(detected, sizeof(detected), "%d %s", from_vin.variant, VWeGolfVariantSourceName(from_vin.source));
+        if (stored != detected) MyConfig.SetParamValue("xvg", "variant.detected", detected);
+    }
+
+    m_variant_metric->SetValue(r.variant);
+    m_variant_source_metric->SetValue(VWeGolfVariantSourceName(r.source));
+    const bool changed = !m_variant_logged || r.variant != m_variant.variant || r.source != m_variant.source;
+    m_variant = r;
+    m_variant_logged = true;
+    if (!changed) return;
+    if (r.variant == VWEGOLF_VARIANT_UNKNOWN)
+        ESP_LOGI(TAG, "Battery variant unknown (set it with: config set xvg variant 190|300)");
+    else if (r.source == VWeGolfVariantSource::Stored)
+        ESP_LOGI(TAG, "Battery variant %d (stored from an earlier %s)", r.variant,
+                 stored.substr(stored.find(' ') + 1).c_str());
+    else
+        ESP_LOGI(TAG, "Battery variant %d (%s)", r.variant, VWeGolfVariantSourceName(r.source));
 }
 
 void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     OvmsVehicle::Ticker1(ticker);
+
+    // VIN completed on the RX task since the last tick (see the 0x6B4 decode).
+    if (Atomic_Get(m_variant_vin_ready)) {
+        __atomic_store_n(&m_variant_vin_ready, false, __ATOMIC_SEQ_CST);
+        VariantUpdate();
+    }
 
     // Count consecutive seconds of KCAN silence. IncomingFrameCan3 resets this to 0
     // whenever a frame arrives, so it measures how long since the last activity.

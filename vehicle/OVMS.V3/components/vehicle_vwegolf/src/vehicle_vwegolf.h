@@ -33,6 +33,7 @@
 #include "ovms_metrics.h"
 #include "vehicle.h"
 #include "vehicle_vwegolf_bat_ctrl.h"  // BatteryControl: remote climate + charge (self-contained)
+#include "egolf/variant.h"             // battery variant 190 / 300
 
 // Poll states — index matches the timing array in poll_pid_t entries.
 #define VWEGOLF_OFF 0       // All systems sleeping
@@ -109,6 +110,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void IncomingFrameCan1(CAN_frame_t* p_frame) override;
     // config.changed / config.mounted (param nullptr = all): re-reads the xvg settings.
     void ConfigChanged(OvmsConfigParam* param) override;
+    // Battery variant in use (VWEGOLF_VARIANT_190 / _300, or _UNKNOWN), see VariantUpdate().
+    int Variant() const { return m_variant.variant; }
 
     // Poller hooks (vehicle_vwegolf_obd.cpp). PollerStateTicker runs in the poller task at the start of
     // every poll round, before anything is sent: the send gate.
@@ -206,6 +209,17 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // identified by data[0]. We collect all three before committing to the metric.
     uint8_t m_vin_parts_received = 0;
     char m_vin_buf[18] = {};
+
+    // Battery variant (190 / 300), from config xvg variant, the VIN and the stored automatic result (config
+    // xvg variant.detected, kept because the VIN is only seen while KCAN is awake). Re-evaluated at start, on
+    // config changes and in the Ticker1 after the VIN is complete; sets xvg.b.variant / xvg.b.variant.source.
+    // Runs on the events task only (constructor aside), so its state needs no lock.
+    void VariantUpdate();
+    volatile bool m_variant_vin_ready = false;  // set by the CAN RX task when the VIN is complete
+    VWeGolfVariantResult m_variant;
+    bool m_variant_logged = false;  // first result logged (later ones only on a change)
+    OvmsMetricInt* m_variant_metric = nullptr;           // xvg.b.variant
+    OvmsMetricString* m_variant_source_metric = nullptr;  // xvg.b.variant.source
     // Regenerative-braking strength, decoded from 0x187 (see IncomingFrameCan3).
     // The e-Golf's five regen levels as a 0..4 scale (least->most): D0 (coast) = 0,
     // D1 = 1, D2 = 2, D3 = 3, B = 4. -1 = N/A (not in gear D or B).
