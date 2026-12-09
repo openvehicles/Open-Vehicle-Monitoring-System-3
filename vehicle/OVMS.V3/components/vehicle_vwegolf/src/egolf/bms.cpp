@@ -43,12 +43,23 @@ bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& ou
         if (out.strongest == 0 || out.cell_ah[i] > out.cell_ah[out.strongest - 1]) out.strongest = i + 1;
     }
 
-    // The second DID follows with its id; a control unit leaves out DIDs it does not support.
-    const uint8_t* p = data + health_len;
-    if (len >= health_len + 4 && U16(p) == VWEGOLF_BMS_DID_SOH_PRECISE) {
-        out.has_precise = true;
-        out.precise_raw = U16(p + 2);
-        out.precise_valid = VWeGolfBmsPreciseSoh(out.precise_raw, out.precise_soh);
+    // The other DIDs follow, each with its id; a control unit leaves out DIDs it does not support. Stops at the
+    // first unknown id (its length is unknown).
+    size_t pos = health_len;
+    while (pos + 2 <= len) {
+        const uint16_t did = U16(data + pos);
+        if (did == VWEGOLF_BMS_DID_SOH_PRECISE && pos + 4 <= len) {
+            out.has_precise = true;
+            out.precise_raw = U16(data + pos + 2);
+            out.precise_valid = VWeGolfBmsPreciseSoh(out.precise_raw, out.precise_soh);
+            pos += 4;
+        } else if (did == VWEGOLF_BMS_DID_MODE && pos + 3 <= len) {
+            out.has_mode = true;
+            out.mode = data[pos + 2];
+            pos += 3;
+        } else {
+            break;
+        }
     }
     return true;
 }

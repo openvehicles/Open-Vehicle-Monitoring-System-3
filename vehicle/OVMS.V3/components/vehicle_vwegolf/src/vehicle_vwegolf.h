@@ -101,6 +101,14 @@
 // A precise state of health (51E0) is used for v.b.soh while it is at most this old; after that the estimate
 // (74CB) takes over, as the battery keeps ageing. The precise value stays visible with its date.
 #define VWEGOLF_PRECISE_MAX_AGE_S (183 * 24 * 3600)
+// `xvg obd read [wake]`: a read session ends after this long whatever is still open; with `wake` this is also the
+// longest OVMS holds the car awake.
+#define VWEGOLF_READ_MAX_SECS 60
+// A read session whose request has not been sent this long after its start ends (with the send gate's reason):
+// normally it goes out after ~7 s (wake, can1 start and settle, gate open 3 rounds).
+#define VWEGOLF_READ_SEND_SECS 20
+// Minimum time between two reads that wake (or hold) the car, from the start of the last one.
+#define VWEGOLF_READ_WAKE_GAP_MS (15 * 60 * 1000)
 // A request without a result after this long is given up (the reply takes well under 1 s).
 #define VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS 30000
 // Wall-clock times before this (2024-01-01) mean the clock is not set yet (after a power loss, before GPS or the
@@ -160,6 +168,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void SendOcuHeartbeat();
     void SendWakeNm(bool release);  // one NM frame of the `wakeup` session (or its last one)
     bool WakeKcanBus();             // false if the KCAN controller could not be restarted
+    bool StartWakeHold();           // car already awake: hold it with the NM request (read session)
     void EndWakeSession(const char* why, bool release);
 
  protected:
@@ -203,9 +212,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // Initialized to timeout so cold boot treats the OEM OCU as absent.
     uint8_t m_oem_ocu_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
 
-    // `wakeup` session: NM wake request as the spare node + the 0x5A7 frame (which carries the
+    // Wake session: NM wake request as the spare node + the 0x5A7 frame (which carries the
     // mirror / lock / horn request flags), both once a second from Ticker1, for
-    // VWEGOLF_WAKE_HOLD_SECS. Only started by `wakeup`, so OVMS never shows up as a node unasked.
+    // VWEGOLF_WAKE_HOLD_SECS (longer while `xvg obd read wake` holds it, see m_read_hold). Started only by
+    // `wakeup` or `xvg obd read wake`, so OVMS never shows up as a node unasked.
     bool m_wake_session = false;
     uint8_t m_wake_secs = 0;           // seconds since the session started
     bool m_wake_ocu_noted = false;     // "OEM OCU seen" logged for this session
@@ -319,7 +329,43 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdCommandStatus(OvmsWriter* writer);
     void ObdCommandPause(OvmsWriter* writer);
     void ObdCommandResume(OvmsWriter* writer);
-    void ObdCommandHealth(OvmsWriter* writer);
+    void ObdCommandRead(OvmsWriter* writer, bool wake);
+
+    // `xvg obd read [wake]`: a read session reads everything that is built (today: the battery health request)
+    // once, now. Without `wake` OVMS sends no wake or hold frame: charging, on or awake, it only sends the read
+    // requests on can1 (as the automatic reads do); asleep, the command refuses. With `wake` (not needed while
+    // charging or on): KCAN active -> the car is held awake (wake session) until the reads are done; KCAN idle
+    // (asleep, or awake on FCAN only) -> full wake, then the hold; release at the end. The command decides and
+    // wakes / holds itself (command task, as `wakeup`), with the guards checked right before; the session then runs
+    // in the events task (ObdReadTicker), the reads use the battery health request machinery.
+    enum ObdReadPhase : uint8_t { READ_NONE, READ_WAKING, READ_RUNNING };
+    enum ObdReadRequest : uint8_t {
+        READ_REQ_NONE,
+        READ_REQ_RESERVED,  // a command is deciding (only one at a time)
+        READ_REQ_PLAIN,     // read, nothing else sent
+        READ_REQ_WAKE,      // the command woke the car (full wake), session waits for the BCU
+        READ_REQ_HOLD,      // the command started holding the awake car
+    };
+    void ObdReadTicker();                 // events task, start of ObdTicker1
+    void ObdReadStart(uint8_t request);
+    void ObdReadFinished(const char* result);  // health result of the session's read (events task)
+    void ObdReadEnd(const char* result);
+    bool ObdReadAllowsAwake() const { return m_read_phase == READ_RUNNING && m_car_state == VWEGOLF_AWAKE; }
+    volatile uint8_t m_read_request = READ_REQ_NONE;  // command task -> events task
+    volatile uint8_t m_read_phase = READ_NONE;        // events task; read by the poller task (gate)
+    // The current wake session is held for a read (NM frames past the usual 10 s): set by the command right before it
+    // starts or joins the session, cleared whenever the session ends (EndWakeSession).
+    bool m_read_hold = false;
+    uint32_t m_read_start_ms = 0;
+    uint32_t m_read_bcu_before = 0;      // BCU frame count when the wake was sent (answer check; command task)
+    uint32_t m_read_wake_ms = 0;         // last time a read woke or held the car (15 min gap; command task)
+    const char* m_read_how = "";         // "woken", "car awake", ... (log, status; set by the command)
+    uint32_t m_read_first_n = 0;         // first health request number that belongs to this session
+    bool m_read_done = false;            // the session's read has a result (m_read_result)
+    char m_read_result[96] = "";
+    // Last finished session, for `xvg obd status` (another task): fixed buffers.
+    char m_read_last[160] = "";
+    uint32_t m_read_last_ms = 0;
 
     // Battery health (group A): 74CB + 51E0 from the BMS as one one-off request. ObdHealthTicker (Ticker1,
     // events task) decides when a read is wanted and applies results; ObdHealthQueue (ObdGateTicker, poller task)
@@ -347,6 +393,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // Number of the current request (poller task). Its callbacks carry their number and do nothing if it is no
     // longer the current one: a request given up after the timeout can't hand over a late result.
     uint32_t m_health_seq = 0;
+    // Requests queued so far (poller task), and the number of the request the current result belongs to: a read
+    // session takes the first result of a request queued after it started (an automatic one counts too).
+    volatile uint32_t m_health_queued_n = 0;
+    uint32_t m_health_result_n = 0;
     uint16_t m_health_chg_secs = 0;    // seconds in CHARGING without a break
     uint8_t m_health_attempts = 0;     // automatic attempts in this charge session
     uint16_t m_health_retry_at = 0;    // m_health_chg_secs when the retry is due (0 = no retry)
@@ -419,7 +469,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void test_obd_pause_cmd(OvmsWriter* w = nullptr) { ObdCommandPause(w); }
     void test_obd_resume_cmd(OvmsWriter* w = nullptr) { ObdCommandResume(w); }
     void test_obd_status_cmd(OvmsWriter* w) { ObdCommandStatus(w); }
-    void test_obd_health_cmd(OvmsWriter* w) { ObdCommandHealth(w); }
+    void test_obd_read_cmd(OvmsWriter* w, bool wake = false) { ObdCommandRead(w, wake); }
+    uint8_t test_read_phase() const { return m_read_phase; }
+    uint8_t test_read_request() const { return m_read_request; }
+    void test_set_read_request(uint8_t r) { m_read_request = r; }
+    bool test_wake_session() const { return m_wake_session; }
     bool test_health_inflight() const { return m_health_inflight; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }

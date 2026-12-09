@@ -1131,11 +1131,13 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // VWEGOLF_WAKE_HOLD_SECS with a release frame, or when the bus has gone idle. Do NOT clear metrics
     // here — decoders own them; stale-expire handles freshness. (Clearing charge_inprogress would
     // falsely show "not charging" during CCS DC, which keeps KCAN silent while actively charging.)
+    // A read session (`xvg obd read wake`) keeps the session going past VWEGOLF_WAKE_HOLD_SECS until its reads are
+    // done, never longer than VWEGOLF_READ_MAX_SECS.
     if (m_wake_session) {
         if (m_wake_secs < 255) m_wake_secs++;
         if (just_went_idle) {
             EndWakeSession("KCAN idle", false);
-        } else if (m_wake_secs >= VWEGOLF_WAKE_HOLD_SECS) {
+        } else if ((m_wake_secs >= VWEGOLF_WAKE_HOLD_SECS && !m_read_hold) || m_wake_secs >= VWEGOLF_READ_MAX_SECS) {
             EndWakeSession("hold time over", bus_alive);
         } else if (bus_alive) {
             if (!m_batctrl.WakeActive()) SendWakeNm(false);
@@ -1295,6 +1297,24 @@ bool OvmsVehicleVWeGolf::WakeKcanBus() {
     return true;
 }
 
+bool OvmsVehicleVWeGolf::StartWakeHold() {
+    // The car is awake already (KCAN active): no controller reset and no wake burst. Starts a wake session as
+    // `wakeup` does, without its wake burst: Ticker1 then sends the NM request (spare node, reason "status") and,
+    // while the car's own OCU is silent, the usual 0x5A7 frame once a second, until the session is released.
+    // A session already running (e.g. a `wakeup`) is joined: its time starts again from here.
+    if (m_wake_session) {
+        m_wake_secs = 0;
+        return true;
+    }
+    ESP_LOGI(TAG, "Wake hold: NM request as node 0x%02X", VWEGOLF_NM_WAKE_NODE);
+    m_wake_nm.Start(vwegolf_nm::REASON_STATUS, WakeNowMs());
+    SendWakeNm(false);
+    m_wake_secs = 0;
+    m_wake_ocu_noted = false;
+    m_wake_session = true;
+    return true;
+}
+
 void OvmsVehicleVWeGolf::SendWakeNm(bool release) {
     uint8_t data[8];
     if (release)
@@ -1307,6 +1327,8 @@ void OvmsVehicleVWeGolf::SendWakeNm(bool release) {
 void OvmsVehicleVWeGolf::EndWakeSession(const char* why, bool release) {
     if (!m_wake_session) return;
     m_wake_session = false;
+    // Whatever ended it: a read no longer holds anything (and must not end a later session as its own).
+    m_read_hold = false;
     // Withdraw the wake request, as the OCU does, unless a battery-control command still holds it.
     if (release && !m_batctrl.WakeActive()) SendWakeNm(true);
     ESP_LOGI(TAG, "Wake session ended: %s", why);

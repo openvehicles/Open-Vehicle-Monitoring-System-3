@@ -120,10 +120,15 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
                              [this](int, OvmsWriter* writer, OvmsCommand*, int, const char* const*) {
                                  ObdCommandResume(writer);
                              });
-    cmd_obd->RegisterCommand("health", "Read the battery health now (car charging or switched on)",
-                             [this](int, OvmsWriter* writer, OvmsCommand*, int, const char* const*) {
-                                 ObdCommandHealth(writer);
-                             });
+    cmd_obd->RegisterCommand("read", "Read the battery data now; 'wake' also wakes a sleeping car",
+                             [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
+                                 if (argc > 0 && strcmp(argv[0], "wake") != 0) {
+                                     writer->puts("Usage: xvg obd read [wake]");
+                                     return;
+                                 }
+                                 ObdCommandRead(writer, argc > 0);
+                             },
+                             "[wake]", 0, 1);
 
     // Multi-frame replies (battery health: 14 frames): 1 ms between the control unit's frames instead of the
     // framework's default 25 ms, as the e-Up does.
@@ -250,6 +255,8 @@ bool OvmsVehicleVWeGolf::ObdForeignActive(uint32_t now) const {
 void OvmsVehicleVWeGolf::ObdTicker1() {
     const uint32_t now = VWeGolfNowMs();
 
+    ObdReadTicker();  // `xvg obd read`: before the can1 decision below (a read may need can1 in AWAKE)
+
     if (m_obd_foreign_ms != 0 && !ObdForeignActive(now)) {
         m_obd_foreign_ms = 0;  // expired: never compared again (see ObdAge on very old stamps)
         if (m_obd_foreign_logged)
@@ -285,7 +292,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
     }
 
     const bool want = m_obd_enabled && !m_obd_can1_busy && !m_obd_start_failed && m_obd_pause == OBD_PAUSE_NONE &&
-                      (m_car_state == VWEGOLF_CHARGING || m_car_state == VWEGOLF_ON);
+                      (m_car_state == VWEGOLF_CHARGING || m_car_state == VWEGOLF_ON || ObdReadAllowsAwake());
 
     switch (m_obd_can1) {
         case OBD_CAN1_OFF:
@@ -408,7 +415,8 @@ const char* OvmsVehicleVWeGolf::ObdGateClosedReason(uint32_t now) const {
     if (!m_obd_enabled) return "disabled (config xvg obd.enable)";
     if (m_obd_pause == OBD_PAUSE_MANUAL) return "paused (xvg obd pause)";
     if (m_obd_pause == OBD_PAUSE_ERROR) return "paused (can1 errors)";
-    if (m_car_state != VWEGOLF_CHARGING && m_car_state != VWEGOLF_ON) return "car not charging or on";
+    if (m_car_state != VWEGOLF_CHARGING && m_car_state != VWEGOLF_ON && !ObdReadAllowsAwake())
+        return "car not charging or on";
     if (m_obd_can1 != OBD_CAN1_READY) return "can1 not ready";
     if (ObdForeignActive(now)) return "another tester on can1";
     const uint32_t kcan = m_obd_kcan_ms, fcan = m_obd_fcan_ms, gw = m_obd_gw_ms;
@@ -640,11 +648,13 @@ void OvmsVehicleVWeGolf::ObdHealthTicker() {
         m_health_retry_at = 0;
     }
 
-    // A wish that can't be served any more (charge ended, car off, disabled) is dropped.
+    // A wish that can't be served any more (charge ended, car off, disabled, read session over) is dropped. A manual
+    // wish belongs to a read session (`xvg obd read`), which ends it itself. While a read session runs, any wish
+    // stays (the session may count on an automatic one, also if charging ends meanwhile).
     const uint8_t want = Atomic_Get(m_health_want);
     if (want != HEALTH_WANT_NONE) {
-        const bool possible = m_obd_enabled && (m_car_state == VWEGOLF_CHARGING ||
-                                                (want == HEALTH_WANT_MANUAL && m_car_state == VWEGOLF_ON));
+        const bool possible = m_obd_enabled && (m_read_phase != READ_NONE ||
+                                                (want == HEALTH_WANT_AUTO && m_car_state == VWEGOLF_CHARGING));
         if (!possible) {
             uint8_t expected = want;
             __atomic_compare_exchange_n(&m_health_want, &expected, (uint8_t)HEALTH_WANT_NONE, false,
@@ -683,6 +693,7 @@ void OvmsVehicleVWeGolf::ObdHealthQueue(const char* gate_closed) {
         RemovePollRequest(m_can1, VWEGOLF_HEALTH_REQUEST);
         m_health_rx.clear();
         m_health_rx_err = POLLSINGLE_TIMEOUT;
+        m_health_result_n = m_health_queued_n;  // the request in flight is always the last one queued
         __atomic_store_n(&m_health_result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
         __atomic_store_n(&m_health_inflight, false, __ATOMIC_SEQ_CST);
         return;
@@ -696,9 +707,12 @@ void OvmsVehicleVWeGolf::ObdHealthQueue(const char* gate_closed) {
         }
         return;
     }
-    // Only with the poll list installed (not while the gate waits to resume), one request at a time, and not
-    // before the events task took the last result.
-    if (!m_obd_list_set || Atomic_Get(m_health_inflight) || Atomic_Get(m_health_result) != HEALTH_RESULT_NONE)
+    // Only with the poll list installed (not while the gate waits to resume), or for a read session once the gate
+    // has been open the usual rounds (the list's rate limit is about re-sending the list, not this request); one
+    // request at a time, and not before the events task took the last result.
+    const bool may_send = m_obd_list_set ||
+                          (m_read_phase != READ_NONE && m_obd_gate_open_rounds >= VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
+    if (!may_send || Atomic_Get(m_health_inflight) || Atomic_Get(m_health_result) != HEALTH_RESULT_NONE)
         return;
     const uint8_t want = __atomic_exchange_n(&m_health_want, (uint8_t)HEALTH_WANT_NONE, __ATOMIC_SEQ_CST);
     if (want == HEALTH_WANT_NONE) return;
@@ -712,25 +726,29 @@ void OvmsVehicleVWeGolf::ObdHealthQueue(const char* gate_closed) {
     // The callbacks run in the poller task: they only hand the result to the events task (result first, then
     // in-flight cleared, so this function never queues before the result was taken).
     const uint32_t seq = ++m_health_seq;
+    const uint32_t n = m_health_queued_n + 1;
+    m_health_queued_n = n;
     auto request = std::shared_ptr<OvmsPoller::OnceOffPoll>(new OvmsPoller::OnceOffPoll(
-        [this, seq](uint16_t, uint32_t, uint32_t, uint16_t, CAN_frame_format_t, const std::string& data) {
+        [this, seq, n](uint16_t, uint32_t, uint32_t, uint16_t, CAN_frame_format_t, const std::string& data) {
             if (seq != m_health_seq) return;  // given up already
             m_obd_replies++;
             m_health_rx = data;
             m_health_rx_err = 0;
+            m_health_result_n = n;
             __atomic_store_n(&m_health_result, (uint8_t)HEALTH_RESULT_OK, __ATOMIC_SEQ_CST);
             __atomic_store_n(&m_health_inflight, false, __ATOMIC_SEQ_CST);
         },
-        [this, seq](uint16_t, uint32_t, uint32_t, uint16_t, int code) {
+        [this, seq, n](uint16_t, uint32_t, uint32_t, uint16_t, int code) {
             if (seq != m_health_seq) return;  // given up already
             if (code > 0) m_obd_nrc++;
             m_health_rx.clear();
             m_health_rx_err = code;
+            m_health_result_n = n;
             __atomic_store_n(&m_health_result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
             __atomic_store_n(&m_health_inflight, false, __ATOMIC_SEQ_CST);
         },
         VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, VWEGOLF_BMS_DID_HEALTH, ISOTP_STD,
-        std::string("\x51\xE0", 2), 1, 0));
+        std::string("\x51\xE0\x74\x48", 4), 1, 0));  // + 51E0 precise SOH, 7448 BMS mode
     ESP_LOGI(TAG, "OBD: reading the battery health (%s)", want == HEALTH_WANT_MANUAL ? "command" : "charging");
     PollRequest(m_can1, VWEGOLF_HEALTH_REQUEST, request);
 }
@@ -744,10 +762,23 @@ void OvmsVehicleVWeGolf::ObdHealthApply(const std::string& data) {
         ObdHealthFailed(why);
         return;
     }
+    if (h.has_mode) {
+        // The BMS mode comes with this request too (the poll list reads it only while charging or on). It is its
+        // own value: also used when the capacity is not.
+        if (m_bms_mode->AsInt() != h.mode) ESP_LOGI(TAG, "OBD: BMS mode %d (%s)", h.mode, BmsModeName(h.mode));
+        m_bms_mode->SetValue(h.mode);
+        const uint32_t ms = VWeGolfNowMs();
+        m_obd_last_reply_ms = ms ? ms : 1;
+    }
     if (!VWeGolfBmsPlausible(h)) {
-        // Not used at all: not as a value, and not as proof of the battery variant.
-        char why[64];
-        snprintf(why, sizeof(why), "implausible capacity (pack %.2f Ah)", h.capacity_ah);
+        // Not used at all: not as a value, and not as proof of the battery variant. The BMS mode may say why
+        // (e.g. still initializing after a wake).
+        char why[80];
+        if (h.has_mode)
+            snprintf(why, sizeof(why), "implausible capacity (pack %.2f Ah, BMS mode %d %s)", h.capacity_ah, h.mode,
+                     BmsModeName(h.mode));
+        else
+            snprintf(why, sizeof(why), "implausible capacity (pack %.2f Ah)", h.capacity_ah);
         ObdHealthFailed(why);
         return;
     }
@@ -805,6 +836,12 @@ void OvmsVehicleVWeGolf::ObdHealthApply(const std::string& data) {
                   "precise SOH: %s",
              h.capacity_ah, soh, h.cell_ah[h.weakest - 1], h.cell_ah[h.strongest - 1], h.weakest, h.strongest,
              precise);
+
+    if (m_read_phase != READ_NONE && m_health_result_n >= m_read_first_n) {
+        char result[96];
+        snprintf(result, sizeof(result), "%.2f Ah, %s", h.capacity_ah, soh);
+        ObdReadFinished(result);
+    }
 }
 
 // Events task.
@@ -819,6 +856,138 @@ void OvmsVehicleVWeGolf::ObdHealthFailed(const char* why) {
                  (unsigned)(VWEGOLF_HEALTH_RETRY_SECS / 60));
     else
         ESP_LOGW(TAG, "OBD: battery health read failed (%s)", why);
+
+    // A read session takes the first result of a request queued after it started (an automatic one too).
+    if (m_read_phase != READ_NONE && m_health_result_n >= m_read_first_n) {
+        char result[96];
+        snprintf(result, sizeof(result), "battery health failed: %s", why);
+        ObdReadFinished(result);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `xvg obd read [wake]`: read session (events task)
+// ---------------------------------------------------------------------------
+
+void OvmsVehicleVWeGolf::ObdReadTicker() {
+    // A request from the command (not while it is still deciding). The session is marked running before the slot
+    // is freed, so a second command in between sees "already in progress" instead of a free slot.
+    uint8_t req = Atomic_Get(m_read_request);
+    if (req != READ_REQ_NONE && req != READ_REQ_RESERVED) {
+        if (m_read_phase == READ_NONE)
+            ObdReadStart(req);
+        else
+            ESP_LOGW(TAG, "OBD: read request discarded: a read is already running");
+        __atomic_compare_exchange_n(&m_read_request, &req, (uint8_t)READ_REQ_NONE, false, __ATOMIC_SEQ_CST,
+                                    __ATOMIC_SEQ_CST);
+    }
+    if (m_read_phase == READ_NONE) return;
+
+    const uint32_t age = ObdAge(VWeGolfNowMs(), m_read_start_ms);
+    if (m_read_done) {
+        ObdReadEnd(m_read_result);
+        return;
+    }
+    if (age >= VWEGOLF_READ_MAX_SECS * 1000U) {
+        ObdReadEnd("not finished within 60 s");
+        return;
+    }
+    if (!m_obd_enabled) {
+        ObdReadEnd("OBD diagnostics disabled");
+        return;
+    }
+
+    if (m_read_phase == READ_WAKING) {
+        // As `wakeup`: woken once the battery-control unit is heard on KCAN.
+        if (m_kcan_bcu_rx != m_read_bcu_before) {
+            m_read_phase = READ_RUNNING;
+            ESP_LOGI(TAG, "OBD: read: car woke (%u ms)", (unsigned)age);
+        } else if (age >= VWEGOLF_WAKE_ANSWER_MS) {
+            EndWakeSession("no answer", false);
+            ObdReadEnd("the car did not wake (no answer from the battery-control unit)");
+        }
+        return;
+    }
+
+    // Running.
+    if (m_car_state == VWEGOLF_OFF) {
+        ObdReadEnd("the car went to sleep");
+        return;
+    }
+    if (m_obd_pause != OBD_PAUSE_NONE || ObdForeignActive(VWeGolfNowMs())) {
+        ObdReadEnd(m_obd_pause == OBD_PAUSE_MANUAL  ? "paused (xvg obd pause)"
+                   : m_obd_pause == OBD_PAUSE_ERROR ? "paused (can1 errors)"
+                                                    : "another tester on can1");
+        return;
+    }
+    // can1 can't be used for the rest of this session: no point in waiting (or holding the car).
+    if (m_obd_start_failed) {
+        ObdReadEnd("can1 start failed");
+        return;
+    }
+    if (m_obd_can1_busy) {
+        ObdReadEnd("can1 is in use outside the e-Golf code");
+        return;
+    }
+    // Not sent yet long after the start: whatever blocks it (e.g. no gateway frame on can1), give up.
+    if (Atomic_Get(m_health_queued_n) < m_read_first_n && age >= VWEGOLF_READ_SEND_SECS * 1000U) {
+        char why[96];
+        const char* closed = ObdGateClosedReason(VWeGolfNowMs());
+        snprintf(why, sizeof(why), "not sent within %u s (%s)", (unsigned)VWEGOLF_READ_SEND_SECS,
+                 closed ? closed : "send gate open, request still waiting");
+        ObdReadEnd(why);
+        return;
+    }
+    // Switched on or charging meanwhile: the car stays awake by itself, the hold is no longer needed.
+    if (m_read_hold && (m_car_state == VWEGOLF_ON || m_car_state == VWEGOLF_CHARGING)) {
+        m_read_hold = false;
+        EndWakeSession("car switched on or charging", true);
+    }
+}
+
+// Events task: the command has decided (and woken or started holding the car, see ObdCommandRead).
+void OvmsVehicleVWeGolf::ObdReadStart(uint8_t request) {
+    const uint32_t now = VWeGolfNowMs();
+    m_read_start_ms = now ? now : 1;
+    m_read_done = false;
+    m_read_result[0] = '\0';
+    m_read_first_n = Atomic_Get(m_health_queued_n) + 1;
+    // m_read_hold was set by the command; a wake session that has ended since leaves nothing to hold.
+    if (m_read_hold && !m_wake_session) m_read_hold = false;
+    m_read_phase = request == READ_REQ_WAKE ? READ_WAKING : READ_RUNNING;
+
+    // The read itself: the battery health request (+ BMS mode); later groups join here. An automatic read already
+    // waiting is fine too: its result counts for this session (queued after its start).
+    uint8_t expected = HEALTH_WANT_NONE;
+    __atomic_compare_exchange_n(&m_health_want, &expected, (uint8_t)HEALTH_WANT_MANUAL, false, __ATOMIC_SEQ_CST,
+                                __ATOMIC_SEQ_CST);
+    ESP_LOGI(TAG, "OBD: read started (%s)", m_read_how);
+}
+
+// The session's read has a result (ObdHealthApply / ObdHealthFailed); the session ends at the next tick.
+void OvmsVehicleVWeGolf::ObdReadFinished(const char* result) {
+    if (m_read_phase == READ_NONE) return;
+    snprintf(m_read_result, sizeof(m_read_result), "%s", result);
+    m_read_done = true;
+}
+
+void OvmsVehicleVWeGolf::ObdReadEnd(const char* result) {
+    const uint32_t now = VWeGolfNowMs();
+    const uint32_t age = ObdAge(now, m_read_start_ms);
+    ESP_LOGI(TAG, "OBD: read finished (%s): %s, %u s", m_read_how, result, (unsigned)((age + 500) / 1000));
+    snprintf(m_read_last, sizeof(m_read_last), "%s: %s", m_read_how, result);
+    m_read_last_ms = now ? now : 1;
+
+    // A read not sent yet is dropped; one in flight is cancelled by the gate once AWAKE no longer allows it.
+    uint8_t expected = HEALTH_WANT_MANUAL;
+    __atomic_compare_exchange_n(&m_health_want, &expected, (uint8_t)HEALTH_WANT_NONE, false, __ATOMIC_SEQ_CST,
+                                __ATOMIC_SEQ_CST);
+    if (m_read_hold) {
+        m_read_hold = false;
+        EndWakeSession("read finished", true);  // release frame (not while a climate / charge command holds)
+    }
+    m_read_done = false;
+    m_read_phase = READ_NONE;
 }
 
 void OvmsVehicleVWeGolf::IncomingPollTxCallback(const OvmsPoller::poll_job_t& job, bool success) {
@@ -870,29 +1039,87 @@ void OvmsVehicleVWeGolf::ObdCommandResume(OvmsWriter* writer) {
     }
 }
 
-void OvmsVehicleVWeGolf::ObdCommandHealth(OvmsWriter* writer) {
-    const char* refused = nullptr;
-    char buf[96];
-    // The gate first: while it is closed (pause, another tester, ...), that is the reason, also if a read waits.
-    if (!m_obd_enabled) {
-        refused = "OBD diagnostics are disabled (config set xvg obd.enable yes)";
-    } else if (const char* closed = ObdGateClosedReason(VWeGolfNowMs())) {
-        snprintf(buf, sizeof(buf), "%s (the car must be charging or switched on)", closed);
-        refused = buf;
-    } else if (Atomic_Get(m_health_inflight) || Atomic_Get(m_health_want) != HEALTH_WANT_NONE) {
-        refused = "a battery health read is already in progress";
-    } else {
-        uint8_t expected = HEALTH_WANT_NONE;
-        if (!__atomic_compare_exchange_n(&m_health_want, &expected, (uint8_t)HEALTH_WANT_MANUAL, false,
-                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            refused = "a battery health read is already in progress";
-    }
-    if (refused) {
-        if (writer) writer->printf("Battery health not read: %s\n", refused);
+// Command task. Decides once and, with `wake`, wakes or starts holding the car itself (as `wakeup` does, in this
+// task), with every guard checked right before; the session then runs in the events task (ObdReadTicker).
+void OvmsVehicleVWeGolf::ObdCommandRead(OvmsWriter* writer, bool wake) {
+    // One command at a time: reserve, decide, then hand over (or release the reservation).
+    uint8_t expected = READ_REQ_NONE;
+    if (m_read_phase != READ_NONE ||
+        !__atomic_compare_exchange_n(&m_read_request, &expected, (uint8_t)READ_REQ_RESERVED, false, __ATOMIC_SEQ_CST,
+                                     __ATOMIC_SEQ_CST)) {
+        if (writer) writer->puts("Not read: a read is already in progress");
         return;
     }
-    ESP_LOGI(TAG, "OBD: battery health read requested by command");
-    if (writer) writer->puts("Battery health read requested: result in a few seconds (log, metrics, 'xvg obd status')");
+
+    const uint32_t now = VWeGolfNowMs();
+    const uint8_t state = m_car_state;
+    const bool asleep = state == VWEGOLF_OFF;
+    // Charging or on: the car is awake by itself, nothing is woken or held (also with `wake`).
+    const bool holds = wake && state != VWEGOLF_CHARGING && state != VWEGOLF_ON;
+    // Full wake when KCAN is idle (asleep, or awake on FCAN only, e.g. right after a charge); else only the hold.
+    const bool kcan_active = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
+    const char* refused = nullptr;
+    char buf[112];
+    if (!m_obd_enabled) {
+        refused = "OBD diagnostics are disabled (config set xvg obd.enable yes)";
+    } else if (m_obd_pause == OBD_PAUSE_MANUAL) {
+        refused = "paused (xvg obd resume)";
+    } else if (m_obd_pause == OBD_PAUSE_ERROR) {
+        refused = "paused after can1 errors (ends when the car is off, or xvg obd resume)";
+    } else if (ObdForeignActive(now)) {
+        refused = "another tester on can1";
+    } else if (m_obd_can1_busy) {
+        refused = "can1 is in use outside the e-Golf code";
+    } else if (m_obd_start_failed) {
+        refused = "can1 start failed (retried after the car was off)";
+    } else if (asleep && !wake) {
+        refused = "the car is asleep (to wake it: xvg obd read wake)";
+    } else if (holds && StdMetrics.ms_v_bat_12v_voltage_alert->AsBool()) {
+        refused = "12 V battery alert: the car is not woken";
+    } else if (holds && m_read_wake_ms != 0 && ObdAge(now, m_read_wake_ms) < VWEGOLF_READ_WAKE_GAP_MS) {
+        const uint32_t wait = VWEGOLF_READ_WAKE_GAP_MS - ObdAge(now, m_read_wake_ms);
+        snprintf(buf, sizeof(buf), "the last read that woke the car was less than %u min ago (next in %u min)",
+                 (unsigned)(VWEGOLF_READ_WAKE_GAP_MS / 60000), (unsigned)((wait + 59999) / 60000));
+        refused = buf;
+    }
+    uint8_t request = READ_REQ_PLAIN;
+    if (!refused && holds) {
+        // Right after the guards, in this task: no state change can slip in between.
+        m_read_wake_ms = now ? now : 1;  // counts for the 15 min gap, also if the car does not wake
+        // The hold flag before the wake session is started or joined (so Ticker1 does not end a joined `wakeup`
+        // session at its 10 s meanwhile), and again after (a session that ended in between clears it).
+        m_read_hold = true;
+        if (kcan_active) {
+            m_read_how = "car awake, held";
+            StartWakeHold();
+            m_read_hold = true;
+            request = READ_REQ_HOLD;
+        } else {
+            m_read_how = "woken";
+            m_read_bcu_before = m_kcan_bcu_rx;
+            if (WakeKcanBus()) {
+                m_read_hold = true;
+                request = READ_REQ_WAKE;
+            } else {
+                m_read_hold = false;
+                refused = "the KCAN controller could not be restarted";
+            }
+        }
+    } else if (!refused) {
+        m_read_how = state == VWEGOLF_CHARGING ? "car charging" : state == VWEGOLF_ON ? "car on" : "car awake";
+    }
+    if (refused) {
+        __atomic_store_n(&m_read_request, (uint8_t)READ_REQ_NONE, __ATOMIC_SEQ_CST);
+        if (writer) writer->printf("Not read: %s\n", refused);
+        return;
+    }
+    __atomic_store_n(&m_read_request, request, __ATOMIC_SEQ_CST);  // hand over to the events task
+    ESP_LOGI(TAG, "OBD: read requested by command (%s)", m_read_how);
+    if (!writer) return;
+    if (request == READ_REQ_WAKE)
+        writer->puts("Waking the car and reading: result within a minute (log, metrics, 'xvg obd status')");
+    else
+        writer->puts("Reading: result in a few seconds (log, metrics, 'xvg obd status')");
 }
 
 void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
@@ -1017,4 +1244,23 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
     } else {
         writer->printf("Next health read: after %u min of charging\n", (unsigned)(VWEGOLF_HEALTH_CHARGING_SECS / 60));
     }
+
+    // `xvg obd read [wake]`.
+    if (m_read_phase != READ_NONE) {
+        writer->printf("Read (command):  running (%s, %u s)\n", m_read_how,
+                       (unsigned)(ObdAge(now, m_read_start_ms) / 1000));
+    } else if (m_read_last_ms != 0) {
+        const uint32_t a = ObdAge(now, m_read_last_ms);
+        if (a == UINT32_MAX)
+            writer->printf("Read (command):  last long ago, %s\n", m_read_last);
+        else
+            writer->printf("Read (command):  last %u min ago, %s\n", (unsigned)(a / 60000), m_read_last);
+    } else {
+        writer->puts("Read (command):  none since the module started");
+    }
+    if (m_read_wake_ms != 0 && ObdAge(now, m_read_wake_ms) < VWEGOLF_READ_WAKE_GAP_MS)
+        writer->printf("Read with wake:  allowed again in %u min\n",
+                       (unsigned)((VWEGOLF_READ_WAKE_GAP_MS - ObdAge(now, m_read_wake_ms) + 59999) / 60000));
+    else
+        writer->puts("Read with wake:  allowed now");
 }

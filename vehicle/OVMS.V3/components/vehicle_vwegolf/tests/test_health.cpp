@@ -1,6 +1,6 @@
 // test_health.cpp — battery health: the 74CB / 51E0 decoder (egolf/bms.*) with the reference vector from
 // a real car, and the read schedule in vehicle_vwegolf_obd.cpp: after 5 min of charging, at most every 12 h,
-// one retry after a failure, never automatically in ON, the clock rule, `xvg obd health`, the gate cancelling a
+// one retry after a failure, never automatically in ON, the clock rule, `xvg obd read`, the gate cancelling a
 // request in flight, the metrics, the stored precise value and the variant proven by capacity.
 
 #include "mock/mock_ovms.hpp"
@@ -223,8 +223,8 @@ static void test_health_timeout() {
         r.sec(&kChgOn, VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS / 1000 + 1);
         CHECK(!r.v->test_health_inflight(), "lost request: given up after 30 s");
         OvmsWriter w;
-        r.v->test_obd_health_cmd(&w);
-        CHECK(w.out.find("requested") != std::string::npos, "a new read can be requested again");
+        r.v->test_obd_read_cmd(&w);
+        CHECK(w.out.find("Reading") != std::string::npos, "a new read can be requested again");
     }
 }
 
@@ -270,8 +270,8 @@ static void test_health_auto_read() {
     auto q = r.request();
     CHECK(q != nullptr && r.requests() == 1, "CHARGING 5 min: one request queued");
     CHECK(q && q->txid == 0x7E5 && q->rxid == 0x7ED && q->type == 0x22 && q->pid == 0x74CB &&
-          q->request == hex("51 E0") && q->pollbus == 1 && q->retry_fail == 0,
-          "request: BMS 0x7E5 -> 0x7ED, 22 74CB 51E0, can1, no poller retries");
+          q->request == hex("51 E0 74 48") && q->pollbus == 1 && q->retry_fail == 0,
+          "request: BMS 0x7E5 -> 0x7ED, 22 74CB 51E0 7448, can1, no poller retries");
     r.sec(&kChgOn, 5);
     CHECK(r.requests() == 1, "nothing more while it is in flight");
 
@@ -417,8 +417,8 @@ static void test_health_paused() {
     CHECK(w.out.find("Battery health:  waiting (paused (xvg obd pause))") != std::string::npos,
           "status: waiting, with the reason (not 'reading')");
     OvmsWriter w2;
-    r.v->test_obd_health_cmd(&w2);
-    CHECK(w2.out.find("not read: paused (xvg obd pause)") != std::string::npos,
+    r.v->test_obd_read_cmd(&w2);
+    CHECK(w2.out.find("Not read: paused (xvg obd resume)") != std::string::npos,
           "command: refused with the pause as the reason (not 'already in progress')");
     r.v->test_obd_resume_cmd(nullptr);
     r.sec(&kChgOn, 90);  // can1 restarts, settles, requests resume
@@ -430,20 +430,20 @@ static void test_health_command() {
     {
         Rig r;
         OvmsWriter w;
-        r.v->test_obd_health_cmd(&w);
-        CHECK(w.out.find("not read: car not charging or on") != std::string::npos, "car off: refused with the reason");
+        r.v->test_obd_read_cmd(&w);
+        CHECK(w.out.find("Not read: the car is asleep (to wake it: xvg obd read wake)") != std::string::npos, "car off, no wake: refused");
         CHECK(r.v->test_health_want() == 0, "... nothing requested");
     }
     {
         Rig r;
         r.sec(&kKl15On, VWEGOLF_STATE_ENTRY_SECS + 4);  // ON, can1 ready, requests running
         OvmsWriter w;
-        r.v->test_obd_health_cmd(&w);
-        CHECK(w.out.find("requested") != std::string::npos, "car ON: accepted");
+        r.v->test_obd_read_cmd(&w);
+        CHECK(w.out.find("Reading") != std::string::npos, "car ON: accepted");
         r.sec(&kKl15On);
         CHECK(r.requests() == 1, "request queued");
         OvmsWriter w2;
-        r.v->test_obd_health_cmd(&w2);
+        r.v->test_obd_read_cmd(&w2);
         CHECK(w2.out.find("already in progress") != std::string::npos, "second command while in flight: refused");
         auto q = r.request();
         r.base()->m_test_poll_requests.erase("!v.xvg.health");
@@ -461,7 +461,7 @@ static void test_health_command() {
         OvmsConfigParam p{"xvg"};
         r.v->ConfigChanged(&p);
         OvmsWriter w;
-        r.v->test_obd_health_cmd(&w);
+        r.v->test_obd_read_cmd(&w);
         CHECK(w.out.find("disabled") != std::string::npos, "obd.enable no: refused");
     }
 }
@@ -500,7 +500,7 @@ static void test_health_precise() {
         Rig r;
         vwegolf_test_wall_time = 1000;  // no clock: manual read
         r.sec(&kKl15On, VWEGOLF_STATE_ENTRY_SECS + 4);
-        r.v->test_obd_health_cmd(nullptr);
+        r.v->test_obd_read_cmd(nullptr);
         r.sec(&kKl15On);
         auto q = r.request();
         r.base()->m_test_poll_requests.erase("!v.xvg.health");

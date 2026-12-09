@@ -24,12 +24,13 @@
 */
 
 // Battery health values from the battery management system (UDS ReadDataByIdentifier), one request
-// `22 74 CB 51 E0`. Pure functions, no OVMS dependencies.
+// `22 74 CB 51 E0 74 48`. Pure functions, no OVMS dependencies.
 //  - 74CB: pack capacity (U16, 0.01 Ah), cell-group count (U16, 88), then one byte per cell group (x 0.6 Ah).
 //    State of health estimate = capacity / nominal capacity (75 or 111 Ah, from the battery variant).
 //  - 51E0: precise state of health, only after the measurement procedure (discharge below 10 %, rest, charge in
 //    one go to 90 % or more, rest). Raw 14162..14949 = 0..100 % in 0.127 % steps; anything else (0xFFFE seen)
 //    = no value.
+//  - 7448: BMS mode (1 byte), so a read outside the regular poll list also has it.
 
 #ifndef __VWEGOLF_BMS_H__
 #define __VWEGOLF_BMS_H__
@@ -39,6 +40,7 @@
 
 constexpr uint16_t VWEGOLF_BMS_DID_HEALTH = 0x74CB;
 constexpr uint16_t VWEGOLF_BMS_DID_SOH_PRECISE = 0x51E0;
+constexpr uint16_t VWEGOLF_BMS_DID_MODE = 0x7448;
 constexpr int VWEGOLF_BMS_CELL_GROUPS = 88;
 
 struct VWeGolfBmsHealth {
@@ -49,10 +51,13 @@ struct VWeGolfBmsHealth {
     uint16_t precise_raw = 0;
     bool precise_valid = false;                    // raw in range: precise_soh is set
     float precise_soh = 0;                         // %
+    bool has_mode = false;                         // 7448 was in the reply
+    uint8_t mode = 0;                              // BMS mode
 };
 
-// Parses the data after `62 74 CB` (the poller strips the response id and the first DID): 74CB, then optionally
-// `51 E0` and its 2 bytes. False if 74CB is too short or its cell-group count is not 88 (nothing usable then).
+// Parses the data after `62 74 CB` (the poller strips the response id and the first DID): 74CB, then the other
+// DIDs as they come (51E0: 2 bytes, 7448: 1 byte; a control unit leaves out DIDs it does not support). False if
+// 74CB is too short or its cell-group count is not 88 (nothing usable then).
 bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& out);
 
 // Highest plausible capacity of the pack and of one cell group (the 300 has 111 Ah when new). A control unit that
