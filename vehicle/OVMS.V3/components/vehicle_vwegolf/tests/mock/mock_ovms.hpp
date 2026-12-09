@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -88,6 +89,19 @@ struct canbus {
     int       reset_count  = 0;
     esp_err_t Reset() { reset_count++; return reset_result; }
 
+    // Start / Stop / ClearStatus as the OBD code (can1) uses them; counted for the tests.
+    CAN_mode_t m_mode = CAN_MODE_OFF;
+    struct { uint32_t error_flags = 0; uint16_t errors_rx = 0; uint16_t errors_tx = 0; } m_status;
+    esp_err_t start_result = ESP_OK;
+    int start_count = 0, stop_count = 0, clear_count = 0;
+    esp_err_t Start(CAN_mode_t mode, CAN_speed_t) {
+        start_count++;
+        m_mode = mode;  // like esp32can: set before the controller init, kept when that fails
+        return start_result;
+    }
+    esp_err_t Stop() { stop_count++; m_mode = CAN_MODE_OFF; return ESP_OK; }
+    void ClearStatus() { clear_count++; m_status = {}; error_state = CAN_errorstate_none; }
+
  private:
     esp_err_t LogTx(bool ext, uint32_t id, uint8_t len, uint8_t* data) {
         TxRecord r;
@@ -99,6 +113,20 @@ struct canbus {
         return fail_tx ? ESP_FAIL : ESP_OK;
     }
 };
+
+// Device lookup (real: pcpapp MyPcpApp in pcp.h). Tests put their can1 object here.
+struct dbcfile;
+struct pcpapp {
+    std::map<std::string, canbus*> devices;
+    canbus* FindDeviceByName(const char* name) {
+        auto it = devices.find(name);
+        return it == devices.end() ? nullptr : it->second;
+    }
+};
+extern pcpapp MyPcpApp;
+
+// Real: main/ovms_utils.h.
+template<typename T> T Atomic_Get(volatile const T& variable) { return __atomic_load_n(&variable, __ATOMIC_SEQ_CST); }
 
 // Minimal user-notification stub (real OVMS: MyNotify.NotifyString). Records the last
 // notification so the climate tests can assert the failure notification fires.
@@ -187,8 +215,8 @@ struct OvmsMetric {
     void SetValue(T v, int /*unit*/) { SetValue(v); }  // unit arg used by real metrics, ignored here
     void Clear()                    { g_metrics.numbers.erase(name); }
     T    AsValue() const  { return static_cast<T>(g_metrics.numbers[name]); }
+    int  AsInt() const    { return static_cast<int>(g_metrics.numbers[name]); }
     float AsFloat() const { return static_cast<float>(g_metrics.numbers[name]); }
-    int   AsInt() const   { return static_cast<int>(g_metrics.numbers[name]); }
 };
 
 template<>
@@ -344,19 +372,38 @@ struct OvmsConfig {
         auto it = store.find(std::string(param) + "/" + instance);
         return it != store.end() ? atoi(it->second.c_str()) : def;
     }
-    bool GetParamValueBool(const char*, const char*, bool def=false) const { return def; }
+    bool GetParamValueBool(const char* param, const char* instance, bool def=false) const {
+        auto it = store.find(std::string(param) + "/" + instance);
+        if (it == store.end() || it->second.empty()) return def;
+        return it->second == "yes" || it->second == "true" || it->second == "1";
+    }
     void SetParamValue(const char* param, const char* instance, const char* value) {
         store[std::string(param) + "/" + instance] = value;
     }
 };
 extern OvmsConfig MyConfig;
+// Real: one config instance ("xvg"), passed with config.changed.
+struct OvmsConfigParam {
+    std::string name;
+    std::string GetName() const { return name; }
+};
 
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
+// Records what a command prints, so tests can check its output.
 struct OvmsWriter {
-    int printf(const char*, ...) { return 0; }
-    int puts(const char*) { return 0; }
+    std::string out;
+    int printf(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
+        char buf[512];
+        va_list ap;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+        va_end(ap);
+        out += buf;
+        return n;
+    }
+    int puts(const char* s) { out += s; out += "\n"; return 0; }
 };
 struct OvmsCommand {
     OvmsCommand* RegisterCommand(const char*, const char*, ...) { return this; }
@@ -376,6 +423,56 @@ struct OvmsVehicleFactory {
     void RegisterVehicle(const char*, const char*) {}
 };
 extern OvmsVehicleFactory MyVehicleFactory;
+
+// ---------------------------------------------------------------------------
+// Poller (subset of vehicle_poller.h / vehicle_common.h)
+// ---------------------------------------------------------------------------
+#define VEHICLE_POLL_NSTATES        4
+#define VEHICLE_POLL_TYPE_READDATA  0x22
+#define ISOTP_STD                   0
+struct OvmsPoller {
+    // Same aggregate shape as the real (packed, union) struct, so poll lists initialize the same way.
+    struct poll_pid_t {
+        uint32_t txmoduleid;
+        uint32_t rxmoduleid;
+        uint16_t type;
+        uint16_t pid;
+        uint16_t polltime[VEHICLE_POLL_NSTATES];
+        uint8_t  pollbus;
+        uint8_t  protocol;
+    };
+    struct poll_job_t {
+        uint16_t type = 0;
+        uint16_t pid = 0;
+        uint16_t mlremain = 0;
+    };
+    // The poll state this bus poller really runs (real: set by the poller task from the queue).
+    uint8_t m_state = 0;
+    uint8_t PollState() const { return m_state; }
+};
+#define POLL_LIST_END { 0, 0, 0x00, 0x00, { 0, 0, 0, 0 }, 0, 0 }
+struct OvmsPollers {
+    OvmsPoller poller;          // the can1 poller, once created
+    bool created = false;
+    int get_poller_count = 0;   // GetPoller(..., force = true) calls
+    bool drop_state = false;    // simulate a full poll queue: PollSetState() changes get lost
+    OvmsPoller* GetPoller(canbus*, bool force = false) {
+        if (force) { created = true; get_poller_count++; }
+        return created ? &poller : nullptr;
+    }
+    // Real: finds "canN", powers it on and starts it; returns the start result.
+    enum class BusPoweroff { None, System, Vehicle };
+    BusPoweroff can1_poweroff = BusPoweroff::Vehicle;
+    esp_err_t RegisterCanBus(int busno, CAN_mode_t mode, CAN_speed_t speed, dbcfile*, BusPoweroff autoPower,
+                             canbus*& bus, int, OvmsWriter*) {
+        bus = (busno == 1) ? MyPcpApp.FindDeviceByName("can1") : nullptr;
+        if (bus == nullptr) return ESP_FAIL;
+        bus->m_busnumber = static_cast<uint8_t>(busno);
+        can1_poweroff = autoPower;
+        return bus->Start(mode, speed);
+    }
+};
+extern OvmsPollers MyPollers;
 
 // ---------------------------------------------------------------------------
 // OvmsVehicle base class
@@ -398,17 +495,42 @@ struct OvmsVehicle {
     // (which call m_canN->WriteStandard/WriteExtended/GetErrorState) have a live object
     // and the clima tests can read its tx_log. Decode-only tests never touch the bus, but
     // a null m_canN segfaults the moment any TX is attempted.
-    void RegisterCanBus(int bus, CAN_mode_t, CAN_speed_t) {
+    // Like the real one, registering starts the bus in the given mode. (can1 is registered by the OBD code
+    // through MyPollers.RegisterCanBus, from MyPcpApp.)
+    void RegisterCanBus(int bus, CAN_mode_t mode, CAN_speed_t speed, dbcfile* = nullptr, bool = true) {
         canbus** slot = (bus == 1) ? &m_can1 : (bus == 2) ? &m_can2 : &m_can3;
         if (!*slot) {
             *slot = new canbus();
             (*slot)->m_busnumber = static_cast<uint8_t>(bus);
         }
+        (*slot)->Start(mode, speed);
     }
 
-    // Poller state: the real one only stores it and queues it for a poll task (no frames sent).
+    // Poller state: the real one stores it (without a bus) and queues it for the poll task (no frames sent).
     uint8_t m_poll_state = 0;
-    void PollSetState(uint8_t state, canbus* = nullptr) { m_poll_state = state; }
+    int m_test_poll_state_sets = 0;
+    void PollSetState(uint8_t state, canbus* bus = nullptr) {
+        if (!bus) m_poll_state = state;
+        m_test_poll_state_sets++;
+        if (!MyPollers.drop_state) MyPollers.poller.m_state = state;
+    }
+    // Poll list: the real one installs it at once (synchronous); recorded for the tests.
+    const OvmsPoller::poll_pid_t* m_test_poll_list = nullptr;
+    int m_test_poll_list_sets = 0;
+    void PollSetPidList(canbus*, const OvmsPoller::poll_pid_t* plist) {
+        m_test_poll_list = plist;
+        m_test_poll_list_sets++;
+    }
+    virtual void PollerStateTicker(canbus*) {}
+    virtual void ConfigChanged(OvmsConfigParam*) {}
+    // Real: ShuttingDown() sets m_is_shutdown and deregisters the poller callbacks, then the factory deletes
+    // the vehicle once IsShutdown() is true.
+    bool m_is_shutdown = false;
+    void ShuttingDown() { m_is_shutdown = true; }
+    virtual bool IsShutdown() { return m_is_shutdown; }
+    virtual void IncomingPollReply(const OvmsPoller::poll_job_t&, uint8_t*, uint8_t) {}
+    virtual void IncomingPollError(const OvmsPoller::poll_job_t&, int32_t) {}
+    virtual void IncomingPollTxCallback(const OvmsPoller::poll_job_t&, bool) {}
 
     virtual void IncomingFrameCan1(CAN_frame_t*) {}
     virtual void IncomingFrameCan2(CAN_frame_t*) {}
@@ -426,5 +548,10 @@ struct OvmsVehicle {
     virtual vehicle_command_t CommandSetChargeCurrent(uint16_t){ return NotImplemented; }
     virtual vehicle_command_t CommandStartCharge()            { return NotImplemented; }
     virtual vehicle_command_t CommandStopCharge()             { return NotImplemented; }
-    virtual ~OvmsVehicle() { delete m_can1; delete m_can2; delete m_can3; }
+    virtual ~OvmsVehicle() {
+        // A can1 from MyPcpApp belongs to the test (also when set by MyPollers.RegisterCanBus).
+        if (m_can1 != MyPcpApp.FindDeviceByName("can1")) delete m_can1;
+        delete m_can2;
+        delete m_can3;
+    }
 };

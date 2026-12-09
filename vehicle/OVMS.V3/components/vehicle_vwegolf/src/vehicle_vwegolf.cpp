@@ -154,9 +154,13 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
             CommandClearTimer(writer, argc, argv);
         },
         "<slot 1-3>", 1, 1);
+
+    // OBD diagnostics on can1 (opt-in): `xvg obd ...`, xvg.b.bms.mode.
+    ObdInit(cmd_vweg);
 }
 
 OvmsVehicleVWeGolf::~OvmsVehicleVWeGolf() {
+    ObdShutdown();
     MyEvents.DeregisterEvent(TAG);
     MyCommandApp.UnregisterCommand("xvg");
     ESP_LOGI(TAG, "Stop vehicle module: VW e-Golf");
@@ -208,6 +212,7 @@ void OvmsVehicleVWeGolf::SetFcanFilter() {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
     m_fcan_idle_ticks = 0;  // FCAN activity counts for the car state even while KCAN is awake
+    m_obd_fcan_ms = VWeGolfNowMs();  // OBD send gate
 
     // FCAN charging fallback. While KCAN is awake it carries all of these frames itself, so FCAN is
     // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands.
@@ -230,6 +235,7 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     m_bus_idle_ticks = 0;
+    m_obd_kcan_ms = VWeGolfNowMs();  // OBD send gate
     if (p_frame->MsgID == bap::egolf::kCanIdStatus) m_kcan_bcu_rx++;  // `wakeup` waits for the BCU
 
     DecodeFrame(p_frame);
@@ -987,6 +993,11 @@ void OvmsVehicleVWeGolf::UpdateLocked() {
 // Periodic tickers
 // ---------------------------------------------------------------------------
 
+void OvmsVehicleVWeGolf::ConfigChanged(OvmsConfigParam* param) {
+    if (param && param->GetName() != "xvg") return;
+    ObdConfigChanged();
+}
+
 void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     OvmsVehicle::Ticker1(ticker);
 
@@ -1026,6 +1037,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         StandardMetrics.ms_v_env_hvac->AsBool());
 
     UpdateCarState();
+    ObdTicker1();  // can1 on / off for the OBD diagnostics, from the new car state
 
     // `wakeup` session: once a second, the NM wake request (unless a battery-control command holds its
     // own) and the 0x5A7 frame (not while the car's own OCU is present). Ends after
@@ -1055,7 +1067,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     m_batctrl.Ticker1(bus_alive);
 }
 
-static const char* CarStateName(uint8_t state) {
+const char* VWeGolfCarStateName(uint8_t state) {
     switch (state) {
         case VWEGOLF_AWAKE: return "awake";
         case VWEGOLF_CHARGING: return "charging";
@@ -1111,16 +1123,17 @@ void OvmsVehicleVWeGolf::UpdateCarState() {
     }
 
     if (next != m_car_state) {
-        ESP_LOGI(TAG, "Car state: %s -> %s (%s)", CarStateName(m_car_state), CarStateName(next),
+        ESP_LOGI(TAG, "Car state: %s -> %s (%s)", VWeGolfCarStateName(m_car_state), VWeGolfCarStateName(next),
                  reason.c_str());
         m_car_state = next;
-        m_state_metric->SetValue(CarStateName(next));
-        StandardMetrics.ms_v_env_aux12v->SetValue(next != VWEGOLF_OFF);
-        PollSetState(next);
+        m_state_metric->SetValue(VWeGolfCarStateName(next));
+        PollSetState(next);  // queued for the poller task; ObdSyncPollState resends it if it got lost
     } else if (reason != m_state_reason_metric->AsString()) {
-        ESP_LOGI(TAG, "Car state: %s (%s)", CarStateName(next), reason.c_str());
+        ESP_LOGI(TAG, "Car state: %s (%s)", VWeGolfCarStateName(next), reason.c_str());
     }
     if (reason != m_state_reason_metric->AsString()) m_state_reason_metric->SetValue(reason);
+    // Every second, not only on a change: the standard metric goes stale after 120 s otherwise.
+    StandardMetrics.ms_v_env_aux12v->SetValue(m_car_state != VWEGOLF_OFF);
 }
 
 // ---------------------------------------------------------------------------

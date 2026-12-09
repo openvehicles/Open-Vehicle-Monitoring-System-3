@@ -9,13 +9,15 @@ CXXFLAGS := -std=c++17 -Wall -Wextra -g \
 SRC := mock/mock_ovms.cpp \
        ../src/vehicle_vwegolf.cpp \
        ../src/vehicle_vwegolf_bat_ctrl.cpp \
+       ../src/vehicle_vwegolf_obd.cpp \
        ../src/bap/bap.cpp \
        ../src/egolf/battery_control.cpp \
        test_can_decode.cpp \
        test_crtd_replay.cpp \
        test_bap.cpp \
        test_bat_ctrl.cpp \
-       test_wake.cpp
+       test_wake.cpp \
+       test_obd.cpp
 
 all: test
 

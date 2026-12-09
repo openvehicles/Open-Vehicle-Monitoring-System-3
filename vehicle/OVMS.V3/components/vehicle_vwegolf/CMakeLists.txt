@@ -3,6 +3,7 @@ set(include_dirs)
 
 if (CONFIG_OVMS_VEHICLE_VWEGOLF)
   list(APPEND srcs "src/vehicle_vwegolf.cpp" "src/vehicle_vwegolf_bat_ctrl.cpp"
+                   "src/vehicle_vwegolf_obd.cpp"
                    "src/bap/bap.cpp" "src/egolf/battery_control.cpp")
   list(APPEND include_dirs "src")
 endif ()

@@ -57,6 +57,46 @@
 // gets through (seen on the car).
 #define VWEGOLF_WAKE_ANSWER_MS 3000
 
+// OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp). Opt-in (config xvg obd.enable, default no), read-only
+// UDS. can1 is started only while the car is CHARGING or ON and stopped again afterwards.
+// Send gate: a request is sent only if a KCAN or FCAN frame and a gateway frame on can1 arrived this recently.
+#define VWEGOLF_OBD_GATE_MS 1000
+// After the gate closed, it must be open this many poll rounds (seconds) in a row before requests resume.
+#define VWEGOLF_OBD_GATE_REOPEN_ROUNDS 3
+// Shortest interval in the poll list: after the gate reopens, the list (which starts with all entries due) is
+// installed again only once this long has passed since the last request attempt or install.
+#define VWEGOLF_OBD_MIN_INTERVAL_MS 60000
+// After a can1 start: no request before this time has passed and a gateway frame arrived after it. A start
+// into the awake OBD CAN raises the receive error counter for a moment (no acknowledgment can reach the bus
+// before the transceiver is enabled), and the ESP32 errata allow the frame after a bus error to be corrupt.
+#define VWEGOLF_OBD_SETTLE_MS 2000
+// can1 error counters are ignored this long after a start (the start-up errors above stay below 128).
+#define VWEGOLF_OBD_ERROR_IGNORE_MS 5000
+// When can1 is no longer wanted, the poll list goes at the next poll round; can1 is stopped once it is gone and
+// at least this many seconds have passed, so the poller never writes to a stopped bus.
+#define VWEGOLF_OBD_STOP_DELAY_SECS 2
+// If the poller task has not removed the list by then (stuck or paused), can1 is stopped anyway.
+#define VWEGOLF_OBD_STOP_TIMEOUT_SECS 10
+// A poll state change queued for the poller but not applied after this many seconds is sent again.
+#define VWEGOLF_OBD_STATE_RETRY_SECS 3
+// Diagnostic traffic on can1 that OVMS did not send means another tester is on the OBD CAN: no requests
+// until this long after its last frame.
+#define VWEGOLF_OBD_FOREIGN_HOLD_MS (10 * 60 * 1000)
+// The gateway's (J533) frame on the OBD CAN, every 500 ms while it is awake.
+#define VWEGOLF_OBD_GATEWAY_ID 0x17F00010
+// Battery management system J840 (UDS request / reply ids).
+#define VWEGOLF_BMS_TX 0x7E5
+#define VWEGOLF_BMS_RX 0x7ED
+#define VWEGOLF_BMS_MODE 0x7448  // 1 byte: 0 standby, 1 HV active, 2 balancing, 3/4 ext. charging, ...
+
+// Milliseconds since boot (FreeRTOS ticks), for the OBD timing. Wraps after ~49 days: compare differences only.
+// Name of a car state (VWEGOLF_OFF ... VWEGOLF_ON): xvg.v.state, log and `xvg obd status`.
+const char* VWeGolfCarStateName(uint8_t state);
+
+static inline uint32_t VWeGolfNowMs() {
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
 class OvmsVehicleVWeGolf : public OvmsVehicle {
  public:
     OvmsVehicleVWeGolf();
@@ -65,6 +105,19 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void IncomingFrameCan3(CAN_frame_t* p_frame) override;
     // FCAN (can2, listen-only): charging fallback while KCAN sleeps (see the constructor).
     void IncomingFrameCan2(CAN_frame_t* p_frame) override;
+    // OBD CAN (can1), only while the OBD diagnostics run (vehicle_vwegolf_obd.cpp).
+    void IncomingFrameCan1(CAN_frame_t* p_frame) override;
+    // config.changed / config.mounted (param nullptr = all): re-reads the xvg settings.
+    void ConfigChanged(OvmsConfigParam* param) override;
+
+    // Poller hooks (vehicle_vwegolf_obd.cpp). PollerStateTicker runs in the poller task at the start of
+    // every poll round, before anything is sent: the send gate.
+    void PollerStateTicker(canbus* bus) override;
+    // Vehicle unload: true only once no PollerStateTicker call is running (see vehicle_vwegolf_obd.cpp).
+    bool IsShutdown() override;
+    void IncomingPollReply(const OvmsPoller::poll_job_t& job, uint8_t* data, uint8_t length) override;
+    void IncomingPollError(const OvmsPoller::poll_job_t& job, int32_t code) override;
+    void IncomingPollTxCallback(const OvmsPoller::poll_job_t& job, bool success) override;
 
     vehicle_command_t CommandHorn();
     vehicle_command_t CommandPanic();
@@ -190,10 +243,93 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // Block (bounded) polling the BatteryControl CLI result; true = LIST_READY, else prints the reason.
     bool PollBatCtrlResult(OvmsWriter* writer);
 
+    // ---- OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp) ----
+    // can1 is the ESP32's own controller. It is started (ACTIVE) only while it is wanted: obd.enable, no
+    // pause, car CHARGING or ON. A stopped can1 keeps its old error flags, and the esp32can bus-off check
+    // would then restart it from them: every stop is followed by ClearStatus(), and ObdTicker1 clears
+    // flags again if they show up while can1 is off.
+    enum ObdCan1 : uint8_t {
+        OBD_CAN1_OFF,       // not started by this code (stopped, or never started)
+        OBD_CAN1_SETTLING,  // started, waiting VWEGOLF_OBD_SETTLE_MS and a gateway frame
+        OBD_CAN1_READY,     // started and settled: requests allowed when the send gate is open
+        OBD_CAN1_STOPPING,  // poll list removed, stop after VWEGOLF_OBD_STOP_DELAY_SECS
+    };
+    enum ObdPause : uint8_t {
+        OBD_PAUSE_NONE,
+        OBD_PAUSE_MANUAL,  // `xvg obd pause`, until `xvg obd resume`, a module restart or a vehicle module reload
+        OBD_PAUSE_ERROR,   // can1 error-passive, until `xvg obd resume` or the car was off
+    };
+    void ObdInit(OvmsCommand* cmd_xvg);  // metric + commands (constructor)
+    void ObdShutdown();                  // destructor: stop can1 if this code started it
+    void ObdConfigChanged();             // reads xvg obd.enable (ObdInit, ConfigChanged)
+    void ObdGateTicker(canbus* bus);     // send gate: poll list install / removal (PollerStateTicker)
+    // This code started can1 and still runs it (and only then stops it).
+    bool ObdOwned() const { return m_obd_can1 != OBD_CAN1_OFF; }
+    canbus* ObdCan1Device();             // m_can1, or the can1 device before it was registered
+    void ObdReleaseBusyIfStopped();      // can1 run by someone else is free again once it is stopped
+    void ObdTicker1();                   // can1 start / stop, pauses (Ticker1, after UpdateCarState)
+    void ObdStartCan1();
+    void ObdBeginStop(const char* why);
+    void ObdStopCan1();
+    void ObdSyncPollState();             // resend a poll state change the poller did not get (Ticker1)
+    // Send gate: nullptr = open, else why it is closed. Read in the poller task.
+    const char* ObdGateClosedReason(uint32_t now) const;
+    bool ObdForeignActive(uint32_t now) const;
+    void ObdCommandStatus(OvmsWriter* writer);
+    void ObdCommandPause(OvmsWriter* writer);
+    void ObdCommandResume(OvmsWriter* writer);
+
+    bool m_obd_enabled = false;                    // config xvg obd.enable
+    bool m_obd_ticker_busy = false;                // PollerStateTicker running (atomic access only)
+    volatile uint8_t m_obd_can1 = OBD_CAN1_OFF;    // ObdCan1
+    volatile uint8_t m_obd_pause = OBD_PAUSE_NONE;  // ObdPause
+    bool m_obd_can1_busy = false;    // can1 run by someone else (shell, script): hands off until the car is off
+    bool m_obd_start_failed = false; // can1 start failed: no retry until the car was off
+    bool m_obd_stopped_by_us = false; // can1 last stopped by this code (and not started by anyone since)
+    uint8_t m_obd_stop_secs = 0;
+    uint8_t m_obd_state_retry_secs = 0;
+    uint32_t m_obd_start_ms = 0;
+    // Last frame times (ms, 0 = none yet). Written by IncomingFrameCan1/2/3, which run in the poller task
+    // (as PollerStateTicker does); read and cleared by ObdTicker1 (events task) and the obd commands.
+    volatile uint32_t m_obd_kcan_ms = 0;
+    volatile uint32_t m_obd_fcan_ms = 0;
+    volatile uint32_t m_obd_gw_ms = 0;
+    volatile uint32_t m_obd_foreign_ms = 0;  // last frame on can1 from someone else
+    volatile uint32_t m_obd_foreign_id = 0;
+    bool m_obd_foreign_logged = false;       // ObdTicker1: "another tester" episode in progress
+    // Frames on can1 that are neither ours, the gateway's nor diagnostic: counted, not a pause. The first
+    // VWEGOLF_OBD_OTHER_LOG_IDS different ids are logged once each.
+    static const uint8_t VWEGOLF_OBD_OTHER_LOG_IDS = 10;
+    uint32_t m_obd_other_frames = 0;
+    uint32_t m_obd_other_id = 0;
+    uint32_t m_obd_other_logged[VWEGOLF_OBD_OTHER_LOG_IDS] = {};
+    uint8_t m_obd_other_logs = 0;
+    uint8_t m_obd_mode_lost_ticks = 0;  // can1 seen not ACTIVE while owned (2 in a row = changed from outside)
+    // Poller task state.
+    bool m_obd_list_set = false;             // poll list installed (= gate open)
+    uint8_t m_obd_gate_open_rounds = 0;
+    const char* m_obd_gate_reason = "not started";
+    // Counters for `xvg obd status`.
+    uint32_t m_obd_tx = 0, m_obd_tx_fail = 0, m_obd_replies = 0, m_obd_nrc = 0;
+    uint32_t m_obd_starts = 0, m_obd_stops = 0, m_obd_gate_closes = 0;
+    uint32_t m_obd_last_reply_ms = 0;
+    uint32_t m_obd_last_req_ms = 0;  // last request attempt or list install (poller task)
+    OvmsMetricInt* m_bms_mode = nullptr;  // xvg.b.bms.mode
+
 #ifdef VWEGOLF_NATIVE_TEST
  public:
     uint8_t test_bus_idle_ticks() const { return m_bus_idle_ticks; }
     uint8_t test_car_state() const { return m_car_state; }
+    uint8_t test_obd_can1() const { return m_obd_can1; }
+    uint8_t test_obd_pause() const { return m_obd_pause; }
+    bool test_obd_can1_owned() const { return ObdOwned(); }
+    bool test_obd_can1_busy() const { return m_obd_can1_busy; }
+    bool test_obd_start_failed() const { return m_obd_start_failed; }
+    uint8_t test_obd_other_logs() const { return m_obd_other_logs; }
+    void test_obd_set_ticker_busy(bool busy) { m_obd_ticker_busy = busy; }
+    void test_obd_pause_cmd(OvmsWriter* w = nullptr) { ObdCommandPause(w); }
+    void test_obd_resume_cmd(OvmsWriter* w = nullptr) { ObdCommandResume(w); }
+    void test_obd_status_cmd(OvmsWriter* w) { ObdCommandStatus(w); }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
     int test_fcan_filter_sets() const { return m_test_fcan_filter_sets; }
     int m_test_fcan_filter_sets = 0;  // SetFcanFilter() calls
