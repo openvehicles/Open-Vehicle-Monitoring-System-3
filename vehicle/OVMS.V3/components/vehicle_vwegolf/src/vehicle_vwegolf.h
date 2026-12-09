@@ -34,6 +34,9 @@
 #include "vehicle.h"
 #include "vehicle_vwegolf_bat_ctrl.h"  // BatteryControl: remote climate + charge (self-contained)
 #include "egolf/variant.h"             // battery variant 190 / 300
+#include "egolf/bms.h"                 // battery health values (74CB / 51E0)
+#include <ctime>
+#include <string>
 
 // Poll states — index matches the timing array in poll_pid_t entries.
 #define VWEGOLF_OFF 0       // All systems sleeping
@@ -89,6 +92,26 @@
 #define VWEGOLF_BMS_TX 0x7E5
 #define VWEGOLF_BMS_RX 0x7ED
 #define VWEGOLF_BMS_MODE 0x7448  // 1 byte: 0 standby, 1 HV active, 2 balancing, 3/4 ext. charging, ...
+// Battery health (74CB + 51E0, egolf/bms.h): read automatically once the car has been CHARGING this long
+// without a break, at most once per VWEGOLF_HEALTH_INTERVAL_S (wall clock, also across restarts); a failed
+// automatic read is retried once VWEGOLF_HEALTH_RETRY_SECS later in the same charge session.
+#define VWEGOLF_HEALTH_CHARGING_SECS 300
+#define VWEGOLF_HEALTH_INTERVAL_S (12 * 3600)
+#define VWEGOLF_HEALTH_RETRY_SECS 600
+// A precise state of health (51E0) is used for v.b.soh while it is at most this old; after that the estimate
+// (74CB) takes over, as the battery keeps ageing. The precise value stays visible with its date.
+#define VWEGOLF_PRECISE_MAX_AGE_S (183 * 24 * 3600)
+// A request without a result after this long is given up (the reply takes well under 1 s).
+#define VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS 30000
+// Wall-clock times before this (2024-01-01) mean the clock is not set yet (after a power loss, before GPS or the
+// network set it): the automatic read waits.
+#define VWEGOLF_CLOCK_VALID_EPOCH 1704067200
+
+// Wall-clock time (seconds since 1970) for the battery health schedule; tests can set it.
+#ifdef VWEGOLF_NATIVE_TEST
+extern time_t vwegolf_test_wall_time;  // 0 = the real clock
+#endif
+time_t VWeGolfWallTime();
 
 // Milliseconds since boot (FreeRTOS ticks), for the OBD timing. Wraps after ~49 days: compare differences only.
 // Name of a car state (VWEGOLF_OFF ... VWEGOLF_ON): xvg.v.state, log and `xvg obd status`.
@@ -216,6 +239,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // Runs on the events task only (constructor aside), so its state needs no lock.
     void VariantUpdate();
     volatile bool m_variant_vin_ready = false;  // set by the CAN RX task when the VIN is complete
+    // Values measured from the car and kept in the config (xvg variant.detected, soh.precise, health.last)
+    // belong to one car: config xvg car.id holds the last 6 VIN characters they belong to. A different VIN clears
+    // them (the module was moved to another car); settings made by the user are kept.
+    void CarIdentityCheck();
     VWeGolfVariantResult m_variant;
     bool m_variant_logged = false;  // first result logged (later ones only on a change)
     OvmsMetricInt* m_variant_metric = nullptr;           // xvg.b.variant
@@ -292,6 +319,54 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdCommandStatus(OvmsWriter* writer);
     void ObdCommandPause(OvmsWriter* writer);
     void ObdCommandResume(OvmsWriter* writer);
+    void ObdCommandHealth(OvmsWriter* writer);
+
+    // Battery health (group A): 74CB + 51E0 from the BMS as one one-off request. ObdHealthTicker (Ticker1,
+    // events task) decides when a read is wanted and applies results; ObdHealthQueue (ObdGateTicker, poller task)
+    // queues the request while the send gate is open and cancels it when the gate closes; the request's callbacks
+    // (poller task) only hand the reply over. Metric and config writes happen in the events task only.
+    enum ObdHealthWant : uint8_t { HEALTH_WANT_NONE, HEALTH_WANT_AUTO, HEALTH_WANT_MANUAL };
+    enum ObdHealthResult : uint8_t { HEALTH_RESULT_NONE, HEALTH_RESULT_OK, HEALTH_RESULT_FAIL };
+    void ObdHealthInit();                // metrics, stored values (ObdInit)
+    void ObdHealthTicker();              // Ticker1, after ObdTicker1
+    void ObdHealthQueue(const char* gate_closed);  // poller task; gate_closed = ObdGateClosedReason()
+    void ObdHealthApply(const std::string& data);
+    void ObdHealthFailed(const char* why);
+    void ObdHealthPublish();             // SOH metrics from the last read, the precise value and the variant
+    void ObdHealthForget();              // drop the stored values of another car (CarIdentityCheck)
+    void VariantCapacityEvidence(float capacity_ah);  // capacity > 80 Ah: stores "300 capacity"
+    volatile uint8_t m_health_want = HEALTH_WANT_NONE;      // events / command task -> poller task
+    volatile bool m_health_inflight = false;                // request queued, no result yet (poller task)
+    volatile uint8_t m_health_result = HEALTH_RESULT_NONE;  // poller task -> events task
+    uint8_t m_health_req_kind = HEALTH_WANT_NONE;  // what the request in flight was for (poller task)
+    std::string m_health_rx;     // reply data, written by the poller task before m_health_result is set
+    int32_t m_health_rx_err = 0;  // error code of a failed request (NRC > 0, POLLSINGLE_* < 0)
+    const char* m_health_cancelled = nullptr;  // the failed request was cancelled: why the gate closed
+    bool m_health_timed_out = false;           // the failed request got no result within the timeout
+    uint32_t m_health_queued_ms = 0;           // when the request in flight was queued (poller task)
+    // Number of the current request (poller task). Its callbacks carry their number and do nothing if it is no
+    // longer the current one: a request given up after the timeout can't hand over a late result.
+    uint32_t m_health_seq = 0;
+    uint16_t m_health_chg_secs = 0;    // seconds in CHARGING without a break
+    uint8_t m_health_attempts = 0;     // automatic attempts in this charge session
+    uint16_t m_health_retry_at = 0;    // m_health_chg_secs when the retry is due (0 = no retry)
+    time_t m_health_last = 0;          // wall clock of the last successful read (config xvg health.last)
+    uint32_t m_health_last_ms = 0;     // uptime of the last successful read (status)
+    // Texts read by `xvg obd status` (another task) while the events task may rewrite them: fixed buffers, so a
+    // concurrent read can at worst see a mixed text, never a freed one.
+    char m_health_error[64] = "";      // why the last read failed, empty after a success
+    bool m_health_valid = false;       // m_health holds a read of this boot
+    VWeGolfBmsHealth m_health;
+    bool m_precise_valid = false;      // a precise SOH was ever read (config xvg soh.precise)
+    float m_precise_soh = 0;
+    char m_precise_date[16] = "";      // YYYY-MM-DD or "unknown"
+    bool m_soh_precise_used = false;   // v.b.soh shows the precise value (ObdHealthPublish), for the status text
+    OvmsMetricFloat* m_soh_vw = nullptr;               // xvg.b.soh.vw
+    OvmsMetricFloat* m_soh_precise = nullptr;          // xvg.b.soh.precise
+    OvmsMetricString* m_soh_precise_date = nullptr;    // xvg.b.soh.precise.date
+    OvmsMetricString* m_soh_source = nullptr;          // xvg.b.soh.source
+    OvmsMetricVector<float>* m_cell_cap = nullptr;     // xvg.b.c.cap
+    OvmsMetricVector<float>* m_cell_soh = nullptr;     // xvg.b.c.soh
 
     bool m_obd_enabled = false;                    // config xvg obd.enable
     bool m_obd_ticker_busy = false;                // PollerStateTicker running (atomic access only)
@@ -344,6 +419,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void test_obd_pause_cmd(OvmsWriter* w = nullptr) { ObdCommandPause(w); }
     void test_obd_resume_cmd(OvmsWriter* w = nullptr) { ObdCommandResume(w); }
     void test_obd_status_cmd(OvmsWriter* w) { ObdCommandStatus(w); }
+    void test_obd_health_cmd(OvmsWriter* w) { ObdCommandHealth(w); }
+    bool test_health_inflight() const { return m_health_inflight; }
+    uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
     int test_fcan_filter_sets() const { return m_test_fcan_filter_sets; }
     int m_test_fcan_filter_sets = 0;  // SetFcanFilter() calls

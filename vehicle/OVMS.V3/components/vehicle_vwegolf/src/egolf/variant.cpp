@@ -56,11 +56,14 @@ VWeGolfVariantResult VWeGolfVariantFromVin(const char* vin) {
 }
 
 VWeGolfVariantResult VWeGolfVariantResolve(const std::string& config, const VWeGolfVariantResult& from_vin,
-                                           int stored_variant) {
+                                           int stored_variant, bool stored_by_capacity) {
     VWeGolfVariantResult r;
     if (config == "190" || config == "300") {
         r.variant = (config == "190") ? VWEGOLF_VARIANT_190 : VWEGOLF_VARIANT_300;
         r.source = VWeGolfVariantSource::Config;
+    } else if (stored_by_capacity && stored_variant == VWEGOLF_VARIANT_300) {
+        r.variant = VWEGOLF_VARIANT_300;
+        r.source = VWeGolfVariantSource::Capacity;
     } else if (from_vin.variant != VWEGOLF_VARIANT_UNKNOWN) {
         r = from_vin;
     } else if (stored_variant == VWEGOLF_VARIANT_190 || stored_variant == VWEGOLF_VARIANT_300) {
@@ -76,6 +79,7 @@ const char* VWeGolfVariantSourceName(VWeGolfVariantSource source) {
         case VWeGolfVariantSource::Vin:          return "VIN";
         case VWeGolfVariantSource::VinModelYear: return "VIN model year";
         case VWeGolfVariantSource::Stored:       return "stored";
+        case VWeGolfVariantSource::Capacity:     return "capacity";
         default:                                 return "unknown";
     }
 }

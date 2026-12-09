@@ -110,6 +110,13 @@ static void test_variant_resolve() {
     CHECK(is(VWeGolfVariantResolve("auto", none, 0), 0, VWeGolfVariantSource::Unknown), "nothing known -> unknown");
     CHECK(is(VWeGolfVariantResolve("auto", none, 250), 0, VWeGolfVariantSource::Unknown),
           "a stored value other than 190 / 300 is ignored");
+    const VWeGolfVariantResult vin190{190, VWeGolfVariantSource::Vin};
+    CHECK(is(VWeGolfVariantResolve("auto", vin190, 300, true), 300, VWeGolfVariantSource::Capacity),
+          "a 300 proven by capacity wins over a VIN that says 190");
+    CHECK(is(VWeGolfVariantResolve("190", vin300, 300, true), 190, VWeGolfVariantSource::Config),
+          "an explicit setting wins over the capacity proof");
+    CHECK(is(VWeGolfVariantResolve("auto", vin190, 190, true), 190, VWeGolfVariantSource::Vin),
+          "a capacity flag on a stored 190 means nothing (capacity only proves a 300)");
 
     CHECK(VWeGolfVariantNominalAh(190) == 75.0f && VWeGolfVariantNominalAh(300) == 111.0f &&
           VWeGolfVariantNominalAh(0) == 0.0f, "nominal Ah 75 / 111 / 0");
@@ -168,8 +175,19 @@ static void test_variant_vehicle() {
         MyConfig.SetParamValue("xvg", "variant.detected", "300 capacity");
         auto* v = new OvmsVehicleVWeGolf();
         feed_vin(v, "WVWZZZAUZHW900001");
-        CHECK(metric_variant() == 300 && metric_source() == "stored", "H VIN keeps the stored 300");
+        CHECK(metric_variant() == 300 && metric_source() == "capacity", "H VIN keeps the 300 proven by capacity");
         CHECK(MyConfig.GetParamValue("xvg", "variant.detected") == "300 capacity", "stored result left untouched");
+        delete v;
+    }
+    {
+        // A VIN that names a 190 does not overwrite a 300 proven by capacity.
+        g_metrics = MetricStore{};
+        MyConfig = OvmsConfig{};
+        MyConfig.SetParamValue("xvg", "variant.detected", "300 capacity");
+        auto* v = new OvmsVehicleVWeGolf();
+        feed_vin(v, "WVWPP7AU0FW900001");
+        CHECK(metric_variant() == 300 && metric_source() == "capacity", "PP7AU VIN: the capacity proof wins");
+        CHECK(MyConfig.GetParamValue("xvg", "variant.detected") == "300 capacity", "capacity proof not overwritten");
         delete v;
     }
     {

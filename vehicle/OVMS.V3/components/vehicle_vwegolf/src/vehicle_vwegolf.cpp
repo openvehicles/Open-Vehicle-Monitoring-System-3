@@ -1013,11 +1013,15 @@ void OvmsVehicleVWeGolf::VariantUpdate() {
     const std::string stored = MyConfig.GetParamValue("xvg", "variant.detected", "");
     const VWeGolfVariantResult from_vin =
         VWeGolfVariantFromVin(m_vin_parts_received == 0x07 ? m_vin_buf : nullptr);
-    const VWeGolfVariantResult r = VWeGolfVariantResolve(config, from_vin, atoi(stored.c_str()));
+    const size_t space = stored.find(' ');
+    const std::string stored_source = space == std::string::npos ? "" : stored.substr(space + 1);
+    const bool stored_by_capacity = stored_source == VWeGolfVariantSourceName(VWeGolfVariantSource::Capacity);
+    const VWeGolfVariantResult r =
+        VWeGolfVariantResolve(config, from_vin, atoi(stored.c_str()), stored_by_capacity);
 
     // Keep what the VIN says for the time after a module restart: 0x6B4 is sent on KCAN only, which may stay
-    // asleep for hours (AC charging). Written only when it changes.
-    if (from_vin.variant != VWEGOLF_VARIANT_UNKNOWN) {
+    // asleep for hours (AC charging). Written only when it changes, and never over a 300 proven by capacity.
+    if (from_vin.variant != VWEGOLF_VARIANT_UNKNOWN && !stored_by_capacity) {
         char detected[32];
         snprintf(detected, sizeof(detected), "%d %s", from_vin.variant, VWeGolfVariantSourceName(from_vin.source));
         if (stored != detected) MyConfig.SetParamValue("xvg", "variant.detected", detected);
@@ -1026,16 +1030,52 @@ void OvmsVehicleVWeGolf::VariantUpdate() {
     m_variant_metric->SetValue(r.variant);
     m_variant_source_metric->SetValue(VWeGolfVariantSourceName(r.source));
     const bool changed = !m_variant_logged || r.variant != m_variant.variant || r.source != m_variant.source;
+    const bool variant_changed = r.variant != m_variant.variant;
     m_variant = r;
     m_variant_logged = true;
     if (!changed) return;
     if (r.variant == VWEGOLF_VARIANT_UNKNOWN)
         ESP_LOGI(TAG, "Battery variant unknown (set it with: config set xvg variant 190|300)");
     else if (r.source == VWeGolfVariantSource::Stored)
-        ESP_LOGI(TAG, "Battery variant %d (stored from an earlier %s)", r.variant,
-                 stored.substr(stored.find(' ') + 1).c_str());
+        ESP_LOGI(TAG, "Battery variant %d (stored from an earlier %s)", r.variant, stored_source.c_str());
     else
         ESP_LOGI(TAG, "Battery variant %d (%s)", r.variant, VWeGolfVariantSourceName(r.source));
+    // The state of health depends on the nominal capacity.
+    if (variant_changed) ObdHealthPublish();
+}
+
+void OvmsVehicleVWeGolf::CarIdentityCheck() {
+    if (m_vin_parts_received != 0x07 || strlen(m_vin_buf) != 17) return;
+    const std::string id(m_vin_buf + 11, 6);  // VIN characters 12-17: the production serial
+    const std::string stored = MyConfig.GetParamValue("xvg", "car.id", "");
+    if (stored == id) return;
+    if (!stored.empty()) {
+        ESP_LOGW(TAG, "Different car (VIN ...%s, values were from ...%s): stored battery values cleared",
+                 id.c_str(), stored.c_str());
+        MyConfig.DeleteInstance("xvg", "variant.detected");
+        MyConfig.DeleteInstance("xvg", "soh.precise");
+        MyConfig.DeleteInstance("xvg", "health.last");
+        ObdHealthForget();
+    }
+    // No car stored yet (first VIN, or values from before this check existed): they are taken as this car's.
+    MyConfig.SetParamValue("xvg", "car.id", id.c_str());
+}
+
+void OvmsVehicleVWeGolf::VariantCapacityEvidence(float capacity_ah) {
+    if (capacity_ah <= VWEGOLF_VARIANT_300_MIN_AH) return;
+    // An explicit setting still wins, but this one contradicts the measurement (the SOH would read above 100 %).
+    if (MyConfig.GetParamValue("xvg", "variant", "auto") == "190")
+        ESP_LOGW(TAG, "xvg variant is set to 190, but the battery reports %.1f Ah: only a 300 has more than %.0f Ah. "
+                      "Check the setting (config set xvg variant auto)",
+                 capacity_ah, VWEGOLF_VARIANT_300_MIN_AH);
+    char proof[32];
+    snprintf(proof, sizeof(proof), "%d %s", VWEGOLF_VARIANT_300, VWeGolfVariantSourceName(VWeGolfVariantSource::Capacity));
+    if (MyConfig.GetParamValue("xvg", "variant.detected", "") != proof) {
+        ESP_LOGI(TAG, "Battery capacity %.1f Ah: only a 300 has more than %.0f Ah", capacity_ah,
+                 VWEGOLF_VARIANT_300_MIN_AH);
+        MyConfig.SetParamValue("xvg", "variant.detected", proof);
+    }
+    VariantUpdate();
 }
 
 void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
@@ -1044,6 +1084,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // VIN completed on the RX task since the last tick (see the 0x6B4 decode).
     if (Atomic_Get(m_variant_vin_ready)) {
         __atomic_store_n(&m_variant_vin_ready, false, __ATOMIC_SEQ_CST);
+        CarIdentityCheck();
         VariantUpdate();
     }
 

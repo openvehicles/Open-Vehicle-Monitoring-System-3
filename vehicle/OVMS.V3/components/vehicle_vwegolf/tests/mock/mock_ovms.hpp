@@ -171,6 +171,7 @@ static constexpr int Minutes = 0;
 static constexpr int Amps    = 0;
 static constexpr int Celcius = 0;  // OVMS spells it 'Celcius'
 static constexpr int Percentage = 0;
+static constexpr int AmpHours = 0;
 
 struct CAN_frame_t {
     canbus*    origin   = nullptr;
@@ -196,7 +197,8 @@ struct MetricStore {
     // "set once at boot, never updated again" regressions like the stuck
     // range_est bug — a static-value check passes but the metric isn't live.
     std::map<std::string, int>         writes;
-    void reset() { numbers.clear(); strings.clear(); writes.clear(); }
+    std::map<std::string, std::vector<double>> vectors;  // vector metrics (e.g. per-cell values)
+    void reset() { numbers.clear(); strings.clear(); writes.clear(); vectors.clear(); }
     int  write_count(const std::string& n) const {
         auto it = writes.find(n);
         return it == writes.end() ? 0 : it->second;
@@ -204,10 +206,19 @@ struct MetricStore {
 };
 extern MetricStore g_metrics;
 
+// Every metric object by name (real: MyMetrics.Find()). Metric objects live for the whole test run.
+inline std::map<std::string, void*>& mock_metric_registry() {
+    static std::map<std::string, void*> registry;
+    return registry;
+}
+
 template<typename T>
 struct OvmsMetric {
     std::string name;
-    explicit OvmsMetric(const char* n) : name(n) {}
+    explicit OvmsMetric(const char* n) : name(n) { mock_metric_registry()[name] = this; }
+    // Real: (name, autostale, units, persist); a metric made this way stays undefined until set.
+    OvmsMetric(const char* n, int /*autostale*/, int /*units*/, bool /*persist*/ = false) : OvmsMetric(n) {}
+    bool IsDefined() const          { return g_metrics.numbers.count(name) != 0; }
     void SetValue(T v)              {
         g_metrics.numbers[name] = static_cast<double>(v);
         g_metrics.writes[name]++;
@@ -231,6 +242,7 @@ struct OvmsMetric<std::string> {
         g_metrics.strings[name] = v ? v : "";
         g_metrics.writes[name]++;
     }
+    void        Clear() { g_metrics.strings.erase(name); }
     std::string AsValue()  const {
         auto it = g_metrics.strings.find(name);
         return it != g_metrics.strings.end() ? it->second : "";
@@ -250,6 +262,19 @@ struct OvmsMetric<bool> {
     bool AsBool()  const  { return AsValue(); }
 };
 
+// Vector metric (subset): values kept in g_metrics.vectors.
+template<typename T>
+struct OvmsMetricVector {
+    std::string name;
+    explicit OvmsMetricVector(const char* n) : name(n) {}
+    bool IsDefined() const { return g_metrics.vectors.count(name) != 0; }
+    void SetValue(const std::vector<T>& v) {
+        g_metrics.vectors[name] = std::vector<double>(v.begin(), v.end());
+        g_metrics.writes[name]++;
+    }
+    void Clear() { g_metrics.vectors.erase(name); }
+};
+
 using OvmsMetricFloat  = OvmsMetric<float>;
 using OvmsMetricInt    = OvmsMetric<int>;
 using OvmsMetricBool   = OvmsMetric<bool>;
@@ -264,6 +289,8 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_bat_power            = new OvmsMetricFloat("ms_v_bat_power");
     OvmsMetricFloat*  ms_v_bat_temp             = new OvmsMetricFloat("ms_v_bat_temp");
     OvmsMetricFloat*  ms_v_bat_capacity         = new OvmsMetricFloat("ms_v_bat_capacity");
+    OvmsMetricFloat*  ms_v_bat_soh              = new OvmsMetricFloat("ms_v_bat_soh");
+    OvmsMetricFloat*  ms_v_bat_cac              = new OvmsMetricFloat("ms_v_bat_cac");
     OvmsMetricFloat*  ms_v_bat_range_est        = new OvmsMetricFloat("ms_v_bat_range_est");
     OvmsMetricFloat*  ms_v_bat_range_ideal      = new OvmsMetricFloat("ms_v_bat_range_ideal");
     OvmsMetricFloat*  ms_v_bat_energy_used      = new OvmsMetricFloat("ms_v_bat_energy_used");
@@ -324,7 +351,22 @@ static constexpr int SM_STALE_NONE = 0;
 static constexpr int SM_STALE_MIN = 60;
 static constexpr int SM_STALE_MID = 120;
 static constexpr int SM_STALE_HIGH = 3600;
+static constexpr int SM_STALE_MAX = 65535;
 struct OvmsMetrics {
+    // Real: any metric by name, nullptr if none. Here: numeric metrics made with the (name, ...) constructors.
+    void* Find(const char* name) {
+        auto it = mock_metric_registry().find(name);
+        return it != mock_metric_registry().end() ? it->second : nullptr;
+    }
+    // Real: created undefined unless a value string is given.
+    template<typename T>
+    OvmsMetricVector<T>* InitVector(const char* name, int /*autostale*/ = 0, const char* /*value*/ = nullptr,
+                                    int /*units*/ = 0, bool /*persist*/ = false) {
+        static std::map<std::string, std::unique_ptr<OvmsMetricVector<T>>> registry;
+        auto& slot = registry[name];
+        if (!slot) slot.reset(new OvmsMetricVector<T>(name));
+        return slot.get();
+    }
     OvmsMetricInt* InitInt(const char* name, int /*autostale*/ = 0, int value = 0, int /*units*/ = 0) {
         // Real OVMS metrics are singletons by name owned by the framework for the process
         // lifetime; mirror that so repeated registrations return the same object and the harness
@@ -379,6 +421,9 @@ struct OvmsConfig {
     }
     void SetParamValue(const char* param, const char* instance, const char* value) {
         store[std::string(param) + "/" + instance] = value;
+    }
+    void DeleteInstance(const std::string& param, const std::string& instance) {
+        store.erase(param + "/" + instance);
     }
 };
 extern OvmsConfig MyConfig;
@@ -449,7 +494,46 @@ struct OvmsPoller {
     // The poll state this bus poller really runs (real: set by the poller task from the queue).
     uint8_t m_state = 0;
     uint8_t PollState() const { return m_state; }
+
+    // One-off requests (real: OvmsPoller::OnceOffPoll, queued with OvmsVehicle::PollRequest). The test plays the
+    // poller: Succeed() / Fail() call the callbacks once, as the real one does when the reply or error arrives.
+    typedef std::function<void(uint16_t type, uint32_t module_sent, uint32_t module_rec, uint16_t pid,
+                               CAN_frame_format_t format, const std::string& data)> poll_success_func;
+    typedef std::function<void(uint16_t type, uint32_t module_sent, uint32_t module_rec, uint16_t pid,
+                               int errorcode)> poll_fail_func;
+    struct PollSeriesEntry {
+        virtual ~PollSeriesEntry() {}
+    };
+    struct OnceOffPoll : PollSeriesEntry {
+        poll_success_func success;
+        poll_fail_func fail;
+        uint32_t txid, rxid;
+        uint8_t type;
+        uint16_t pid;
+        uint8_t protocol;
+        std::string request;  // payload after the first pid
+        uint8_t pollbus, retry_fail;
+        bool done = false;
+        OnceOffPoll(poll_success_func s, poll_fail_func f, uint32_t tx, uint32_t rx, uint8_t polltype, uint16_t p,
+                    uint8_t prot, const std::string& req, uint8_t bus = 0, uint8_t retries = 0)
+            : success(s), fail(f), txid(tx), rxid(rx), type(polltype), pid(p), protocol(prot), request(req),
+              pollbus(bus), retry_fail(retries) {}
+        void Succeed(const std::string& data) {
+            if (done) return;
+            done = true;
+            if (success) success(type, txid, rxid, pid, CAN_frame_std, data);
+        }
+        void Fail(int code) {
+            if (done) return;
+            done = true;
+            if (fail) fail(type, txid, rxid, pid, code);
+        }
+    };
 };
+#define POLLSINGLE_OK          0
+#define POLLSINGLE_TIMEOUT    -1
+#define POLLSINGLE_TXFAILURE  -2
+#define POLLSINGLE_NORESPONSE -3
 #define POLL_LIST_END { 0, 0, 0x00, 0x00, { 0, 0, 0, 0 }, 0, 0 }
 struct OvmsPollers {
     OvmsPoller poller;          // the can1 poller, once created
@@ -521,6 +605,25 @@ struct OvmsVehicle {
         m_test_poll_list = plist;
         m_test_poll_list_sets++;
     }
+    // One-off requests by name. Real: the poller removes a finished one itself; removing one that has no result
+    // yet calls its fail callback with POLLSINGLE_TIMEOUT (OnceOffPoll::Removing).
+    std::map<std::string, std::shared_ptr<OvmsPoller::PollSeriesEntry>> m_test_poll_requests;
+    int m_test_poll_request_count = 0;
+    void PollRequest(canbus*, const std::string& name, const std::shared_ptr<OvmsPoller::PollSeriesEntry>& series) {
+        m_test_poll_requests[name] = series;
+        m_test_poll_request_count++;
+    }
+    bool m_test_remove_fails = false;  // real: RemovePollRequest gives up if it can't lock the poller in 3 s
+    void RemovePollRequest(canbus*, const std::string& name) {
+        if (m_test_remove_fails) return;
+        auto it = m_test_poll_requests.find(name);
+        if (it == m_test_poll_requests.end()) return;
+        auto once = std::dynamic_pointer_cast<OvmsPoller::OnceOffPoll>(it->second);
+        m_test_poll_requests.erase(it);
+        if (once) once->Fail(POLLSINGLE_TIMEOUT);
+    }
+    uint8_t m_test_septime = 25;  // real default: 25 ms
+    void PollSetResponseSeparationTime(uint8_t septime) { m_test_septime = septime; }
     virtual void PollerStateTicker(canbus*) {}
     virtual void ConfigChanged(OvmsConfigParam*) {}
     // Real: ShuttingDown() sets m_is_shutdown and deregisters the poller callbacks, then the factory deletes

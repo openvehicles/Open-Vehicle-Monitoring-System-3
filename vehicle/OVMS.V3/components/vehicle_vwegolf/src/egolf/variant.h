@@ -39,13 +39,14 @@ constexpr int VWEGOLF_VARIANT_UNKNOWN = 0;
 constexpr int VWEGOLF_VARIANT_190 = 190;
 constexpr int VWEGOLF_VARIANT_300 = 300;
 
-// Where a variant came from, in order of trust (VWeGolfVariantResolve).
+// Where a variant came from (order of trust: see VWeGolfVariantResolve).
 enum class VWeGolfVariantSource : uint8_t {
     Unknown,
     Config,        // xvg variant = 190 / 300
     Vin,           // VIN characters 4-8 name the variant
     VinModelYear,  // VIN does not name it: model year (character 10)
     Stored,        // last automatic result, kept in the config until the VIN is seen again
+    Capacity,      // measured pack capacity above 80 Ah: only a 300 has that much (stored, beats the VIN)
 };
 
 struct VWeGolfVariantResult {
@@ -59,10 +60,15 @@ struct VWeGolfVariantResult {
 // packs. Anything else (no VIN, wrong length, not an e-Golf) is unknown.
 VWeGolfVariantResult VWeGolfVariantFromVin(const char* vin);
 
-// Final variant: an explicit setting (config "190" / "300") wins, then a VIN that names the variant or its
-// model year, then the stored automatic result, else unknown. Any other config value means automatic.
+// Final variant: an explicit setting (config "190" / "300") wins, then a 300 proven by the measured capacity,
+// then a VIN that names the variant or its model year, then the stored automatic result, else unknown. Any
+// other config value means automatic. stored_by_capacity: the stored result came from the capacity.
 VWeGolfVariantResult VWeGolfVariantResolve(const std::string& config, const VWeGolfVariantResult& from_vin,
-                                           int stored_variant);
+                                           int stored_variant, bool stored_by_capacity = false);
+
+// A measured pack capacity above this proves a 300 (a 190 has 75 Ah when new). A low capacity proves nothing
+// (a worn 300 can read 75 Ah or less).
+constexpr float VWEGOLF_VARIANT_300_MIN_AH = 80.0f;
 
 const char* VWeGolfVariantSourceName(VWeGolfVariantSource source);
 
