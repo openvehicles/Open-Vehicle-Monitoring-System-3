@@ -253,7 +253,8 @@ const ValueName kChargeStates[] = {
 };
 // ChargeState byte 8 high nibble, DSI numbering.
 const ValueName kChargeStartReasons[] = {
-  {0, "init"},  // [WIRE: every reading with no charge running]
+  {0, "none"},  // [WIRE: no charge started; also briefly while a charge ran, as one start reason
+                 //  replaced another]
   {1, "timer 1"},  // [WIRE: charge for departure timer 1]
   {2, "timer 2"},  // [WIRE: charges for departure timer 2]
   {3, "timer 3"},  // [WIRE: 0x31 while departure timer 3 was set in the car]

@@ -776,7 +776,7 @@ void VWeGolfBatteryControl::InitStatusMetrics() {
     m_ms_charge_mode         = MyMetrics.InitString("xvg.v.c.bcu.mode", SM_STALE_MID, "no data");
     m_ms_charge_state        = MyMetrics.InitString("xvg.v.c.bcu.state", SM_STALE_MID, "no data");
     m_ms_charge_raw          = MyMetrics.InitString("xvg.v.c.bcu.raw", SM_STALE_MID, "");
-    // Remaining charge time by the minute (v.c.duration.full from 0x594 has 5-minute steps). -1 = none.
+    // Remaining charge time from the BCU, in 5-minute steps like v.c.duration.full (0x594). -1 = none.
     m_ms_charge_remaining    = MyMetrics.InitInt("xvg.v.c.bcu.remaining", SM_STALE_MID, -1, Minutes);
     // ChargeState byte 8: what started the charge, and HV battery conditioning (firmware names).
     m_ms_charge_startreason  = MyMetrics.InitString("xvg.v.c.bcu.startreason", SM_STALE_MID, "no data");
