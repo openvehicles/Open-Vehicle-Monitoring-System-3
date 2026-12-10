@@ -1711,6 +1711,8 @@ void test_status_extra_fields() {
     CHECK(strcmp(s, "immediately") == 0, "start reason 5 = immediately (seen on the car)");
     chargeStartReasonName(3, s, sizeof(s));
     CHECK(strcmp(s, "timer 3") == 0, "start reason 3 = timer 3 (seen on the car)");
+    chargeStartReasonName(0, s, sizeof(s));
+    CHECK(strcmp(s, "none") == 0, "start reason 0 = none (no charge started)");
     chargeStartReasonName(6, s, sizeof(s));
     CHECK(strcmp(s, "push button") == 0, "start reason 6 = push button (not seen on a car yet)");
     chargeStateName(CHS_COMPLETED, s, sizeof(s));

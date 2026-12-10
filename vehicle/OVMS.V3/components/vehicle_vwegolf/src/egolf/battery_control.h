@@ -607,7 +607,7 @@ inline bool heaterStateIsAbort(uint8_t s) {
 // ChargeState (func 0x11), 9 bytes [WIRE]:
 //   [0]   chargeMode (high nibble, ChargeModeValue) | chargeState (low nibble, ChargeStateValue)
 //   [1]   SOC % (0xFF = unknown, e.g. right after wake) [WIRE: matched the car at 82 % and 62 %]
-//   [2-3] remaining charge time, minutes, u16le; 0xFFFF = none [WIRE, AC charging: counted
+//   [2-3] remaining charge time, minutes in 5-minute steps, u16le; 0xFFFF = none [WIRE, AC charging: counted
 //         down 190 -> 175, while 0x594's time-to-full read 170 min a few minutes later]
 //   [4-7] not decoded (ff ff 00 ff so far)
 //   [8]   startReason (high nibble) | batteryClimateState (low nibble) [FW: baphandler]. Read 0x01 idle
