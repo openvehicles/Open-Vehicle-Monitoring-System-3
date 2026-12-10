@@ -1198,6 +1198,11 @@ bool OvmsVehicleVWeGolf::PollBatCtrlResult(OvmsWriter* writer) {
         vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
     if (st == VWeGolfBatteryControl::LIST_READY) return true;
+    char rejected[96];
+    if (st == VWeGolfBatteryControl::LIST_FAILED && m_batctrl.RejectionText(rejected, sizeof(rejected))) {
+        writer->printf("The command was %s.\n", rejected);
+        return false;
+    }
     writer->puts(st == VWeGolfBatteryControl::LIST_FAILED
                      ? "The vehicle did not respond (no data / not confirmed)."
                      : "Timed out waiting for the vehicle.");

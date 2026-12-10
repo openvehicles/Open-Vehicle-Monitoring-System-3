@@ -317,6 +317,14 @@ size_t plugSupplyName(uint8_t v, char* out, size_t cap) {
 size_t plugStateName(uint8_t v, char* out, size_t cap) {
   return nameOf(kPlugStates, VWE_N(kPlugStates), v, out, cap);
 }
+size_t bapErrorName(uint8_t v, char* out, size_t cap) {
+  static const ValueName kBapErrors[] = {
+    {ERR_START_REFUSED, "start refused, charge plug not locked"},  // [WIRE]
+  };
+  for (const auto& e : kBapErrors)
+    if (e.value == v) return appendf(out, cap, 0, "%s%s", e.name, "");
+  return appendf(out, cap, 0, "%s%s", "unknown error", "");
+}
 
 #undef VWE_N
 
