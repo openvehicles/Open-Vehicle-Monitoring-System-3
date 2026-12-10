@@ -342,6 +342,7 @@ modem::modem(const char* name, uart_port_t uartnum, int baud, int rxpin, int txp
   m_state1_timeout_goto = None;
   m_state1_timeout_ticks = -1;
   m_state1_userdata = 0;
+  m_netmode_ppp_wait = 0;
   m_line_unfinished = -1;
   m_line_buffer.clear();
   m_netreg = Unknown;
@@ -773,7 +774,7 @@ void modem::State1Enter(modem_state1_t newstate)
         break;
         }
 
-      // Only attempt to detach/stop PPP if PPP is actually running/connected.
+      // Detach/stop PPP if connected or still negotiating:
       if (m_mux != NULL)
         {
         if (m_ppp != NULL && m_ppp->m_connected)
@@ -782,6 +783,11 @@ void modem::State1Enter(modem_state1_t newstate)
           muxtx(m_mux_channel_POLL, "AT+CGATT=0\r\n");
           StopPPP();
           s_netloss_retries = 0;    // reset NetLoss retry counter
+          }
+        else if (m_ppp != NULL && !m_ppp->m_shutdown)
+          {
+          ESP_LOGI(TAG, "NetLoss: PPP negotiating - stopping PPP");
+          StopPPP();
           }
         else
           {
@@ -801,6 +807,7 @@ void modem::State1Enter(modem_state1_t newstate)
       break;
 
     case NetMode:
+      m_netmode_ppp_wait = 0;
       MyEvents.SignalEvent("system.modem.netmode", NULL);
       StartPPP();
       break;
@@ -1119,6 +1126,16 @@ modem::modem_state1_t modem::State1Ticker1()
         {
         // We've lost the network connection
         ESP_LOGW(TAG, "Lost network connection (+PPP disconnect in NetMode)");
+        return NetLoss;
+        }
+      if (m_ppp != NULL && m_ppp->m_connected)
+        {
+        m_netmode_ppp_wait = 0;
+        s_netloss_retries = 0;
+        }
+      else if (++m_netmode_ppp_wait >= 90)
+        {
+        ESP_LOGW(TAG, "PPP failed to connect in NetMode for %ds -> NetLoss", m_netmode_ppp_wait);
         return NetLoss;
         }
       if ((m_mux != NULL)&&(m_state1_ticker>5)&&((m_state1_ticker % 30) == 0))
@@ -2044,8 +2061,8 @@ void modem::ConfigChanged(std::string event, void* data)
   if (event == "config.mounted" || !param || param->GetName() == "network")
     {
     // Network config has been changed, apply:
-    m_good_dbm = MyConfig.GetParamValueFloat("network", "modem.sq.good", -93);
-    m_bad_dbm = MyConfig.GetParamValueFloat("network", "modem.sq.bad", -95);
+    m_good_dbm = MyConfig.GetParamValueFloat("network", "modem.sq.good", -105);
+    m_bad_dbm = MyConfig.GetParamValueFloat("network", "modem.sq.bad", -110);
     }
   }
 
