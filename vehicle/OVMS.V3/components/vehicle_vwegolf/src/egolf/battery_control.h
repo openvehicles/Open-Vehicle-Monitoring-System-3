@@ -689,6 +689,17 @@ size_t plugLockStateName(uint8_t v, char* out, size_t cap);
 size_t plugSupplyName(uint8_t v, char* out, size_t cap);
 size_t plugStateName(uint8_t v, char* out, size_t cap);
 
+// BAP error reply (opcode 7): the BCU rejects a request with an error code in the first body byte.
+// Only codes seen on the e-Golf get a name; any other code is reported as "unknown error" together
+// with its value, so the raw code still reaches the user.
+enum BapErrorCode : uint8_t {
+  ERR_START_REFUSED = 0x42,  // [WIRE] start refused, charge plug not locked: a charge start got 0x42
+                             // with the cable unplugged, and with it plugged in (supply active) but
+                             // unlocked
+};
+// Error code -> text: the name, or "unknown error". Returns the string length (truncated to cap - 1).
+size_t bapErrorName(uint8_t code, char* out, size_t cap);
+
 // GetAll (func 0x01) reply: every property value in function order, concatenated. Values longer than
 // 6 bytes carry a u16le length prefix; shorter ones are fixed-size [WIRE: a 79-byte
 // reply]. Finds `func`'s value (*val / *vlen). Returns false unless the whole body parses
