@@ -357,11 +357,15 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // positive while charging, whereas ms_v_bat_current / ms_v_bat_power are output-
             // positive (negative while charging). Without this the app's charge screen shows 0 A.
             // The charging flag is driven by 0x594; when it clears we zero these there.
+            // While mains readings come in over the OBD diagnostics, v.c.* shows those instead.
             if (StandardMetrics.ms_v_charge_inprogress->AsBool()) {
-                StandardMetrics.ms_v_charge_current->SetValue(
-                    -StandardMetrics.ms_v_bat_current->AsFloat());
-                StandardMetrics.ms_v_charge_power->SetValue(
-                    -StandardMetrics.ms_v_bat_power->AsFloat());
+                if (!ChargeMainsFresh()) {
+                    StandardMetrics.ms_v_charge_current->SetValue(
+                        -StandardMetrics.ms_v_bat_current->AsFloat());
+                    StandardMetrics.ms_v_charge_power->SetValue(
+                        -StandardMetrics.ms_v_bat_power->AsFloat());
+                }
+                ChargePackSide(-StandardMetrics.ms_v_bat_power->AsFloat());
             }
             // ESP_LOGV(TAG, "0x0191 I=%.1fA V=%.2fV", StandardMetrics.ms_v_bat_current->AsFloat(),
                      // StandardMetrics.ms_v_bat_voltage->AsFloat());
@@ -514,10 +518,19 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 bool was_charging = StdMetrics.ms_v_charge_inprogress->AsBool();
                 bool is_charging = (d[3] & 0x20) != 0;  // bit 5 of d[3]
                 StdMetrics.ms_v_charge_inprogress->SetValue(is_charging);
+                // Before the charge state changes, so the charge notifications have the right energy values.
+                // v.c.charging is kept over a module restart, so the first frame after one counts as a start too.
+                if (is_charging && (!was_charging || !m_charge_frame_seen)) ChargeStarted();
+                m_charge_frame_seen = true;
+                if (!is_charging) {
+                    if (was_charging) ChargeEnded();
+                    m_charge_energy_new = true;
+                }
                 if (is_charging) {
                     StdMetrics.ms_v_charge_state->SetValue("charging");
-                    StdMetrics.ms_v_charge_voltage->SetValue(
-                        StandardMetrics.ms_v_bat_voltage->AsFloat());
+                    if (!ChargeMainsFresh())
+                        StdMetrics.ms_v_charge_voltage->SetValue(
+                            StandardMetrics.ms_v_bat_voltage->AsFloat());
                 } else if (was_charging) {
                     // Only flag "stopped" on a genuine charging->not-charging transition, NOT on
                     // every idle frame. Writing "stopped" unconditionally means the first idle

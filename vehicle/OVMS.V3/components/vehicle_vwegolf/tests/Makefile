@@ -14,6 +14,7 @@ SRC := mock/mock_ovms.cpp \
        ../src/egolf/battery_control.cpp \
        ../src/egolf/variant.cpp \
        ../src/egolf/bms.cpp \
+       ../src/egolf/charger.cpp \
        test_can_decode.cpp \
        test_crtd_replay.cpp \
        test_bap.cpp \
@@ -22,7 +23,8 @@ SRC := mock/mock_ovms.cpp \
        test_obd.cpp \
        test_variant.cpp \
        test_health.cpp \
-       test_read.cpp
+       test_read.cpp \
+       test_charge.cpp
 
 all: test
 

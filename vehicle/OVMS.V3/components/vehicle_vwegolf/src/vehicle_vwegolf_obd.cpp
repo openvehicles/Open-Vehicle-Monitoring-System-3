@@ -28,6 +28,8 @@
 // The OBD CAN is reached through the gateway (J533) and is awake only while the car is. Rules:
 //  - Opt-in: config `xvg obd.enable` (default no). Off = can1 is never started by this code.
 //  - Read-only: UDS 0x22 ReadDataByIdentifier only.
+//  - What is read: the BMS mode every 60 s, the battery health once per charge session, and during AC charging the
+//    mains side of the charger every 60 s (see "AC charging values").
 //  - can1 runs only while the car is CHARGING or ON (car-state model, passive evidence) and is stopped
 //    again afterwards. It is never used to wake the car.
 //  - Send gate, checked at the start of every poll round (PollerStateTicker): the poll list is installed
@@ -39,7 +41,8 @@
 
 #include <cstdio>   // snprintf (status output)
 #include <cstdlib>  // strtoul / strtof (stored values)
-#include <cstring>  // strcmp
+#include <cstring>  // strcmp, memset
+#include <initializer_list>
 #include <memory>
 #include <vector>
 #include "vehicle_vwegolf.h"
@@ -60,12 +63,6 @@ time_t VWeGolfWallTime() {
 #endif
     return time(nullptr);
 }
-
-// Poll list. Intervals per poll state: OFF, AWAKE, CHARGING, ON (seconds, 0 = never).
-static const OvmsPoller::poll_pid_t vwegolf_obd_polls[] = {
-    {VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, VWEGOLF_BMS_MODE, {0, 0, 60, 60}, 0, ISOTP_STD},
-    POLL_LIST_END
-};
 
 static const char* BmsModeName(int mode) {
     switch (mode) {
@@ -135,6 +132,7 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
     PollSetResponseSeparationTime(1);
 
     ObdHealthInit();
+    ChargeInit();
 
     // The base class reads the config before this object exists, so read it here once.
     ObdConfigChanged();
@@ -386,6 +384,11 @@ void OvmsVehicleVWeGolf::IncomingFrameCan1(CAN_frame_t* p_frame) {
         return;
     }
     if (!ext && p_frame->MsgID == VWEGOLF_BMS_RX) return;  // reply to OVMS (the poller handles it)
+    // The same for the charge requests, while they are in the poll list (or just were: a reply still under way). At
+    // any other time such a reply belongs to someone else's request.
+    if (!ext && (p_frame->MsgID == VWEGOLF_CHARGER_RX || p_frame->MsgID == VWEGOLF_CHGMGR_RX) &&
+        m_obd_charge_polls_ms != 0 && ObdAge(now, m_obd_charge_polls_ms) <= VWEGOLF_CHARGE_REPLY_MS)
+        return;
 
     if (!ObdIsDiagnosticId(p_frame->MsgID, ext)) {
         // Not diagnostic traffic (e.g. a network frame of the gateway not seen so far): counted and logged
@@ -444,7 +447,10 @@ void OvmsVehicleVWeGolf::PollerStateTicker(canbus* bus) {
 
 void OvmsVehicleVWeGolf::ObdGateTicker(canbus* bus) {
     if (m_can1 == nullptr || bus != m_can1) return;
-    const char* closed = ObdGateClosedReason(VWeGolfNowMs());
+    const uint32_t round_ms = VWeGolfNowMs();
+    ChargeRequestsTicker(round_ms);
+    const uint8_t charge_requests = ChargeRequestsWanted();
+    const char* closed = ObdGateClosedReason(round_ms);
     if (closed) {
         m_obd_gate_open_rounds = 0;
         if (m_obd_list_set) {
@@ -455,6 +461,12 @@ void OvmsVehicleVWeGolf::ObdGateTicker(canbus* bus) {
         }
     } else {
         if (m_obd_gate_open_rounds < 255) m_obd_gate_open_rounds++;
+        // Other requests wanted (charge mode known now, a control unit does not answer): remove the list at once;
+        // the new one follows under the rate limit below, i.e. about when the next requests were due anyway.
+        if (m_obd_list_set && charge_requests != m_obd_polls_charge) {
+            PollSetPidList(m_can1, nullptr);
+            m_obd_list_set = false;
+        }
         // Installing the list restarts the poller's schedule, which sends every entry at once: reinstall only
         // once the shortest poll interval has passed since the last request attempt (or install), so a
         // flapping gate cannot raise the request rate, whether the requests get through or not.
@@ -462,28 +474,81 @@ void OvmsVehicleVWeGolf::ObdGateTicker(canbus* bus) {
         const uint32_t last = m_obd_last_req_ms;
         if (!m_obd_list_set && m_obd_gate_open_rounds >= VWEGOLF_OBD_GATE_REOPEN_ROUNDS &&
             (last == 0 || ObdAge(now, last) >= VWEGOLF_OBD_MIN_INTERVAL_MS)) {
-            PollSetPidList(m_can1, vwegolf_obd_polls);
+            ObdBuildPolls(charge_requests);
+            PollSetPidList(m_can1, m_obd_polls);
             m_obd_list_set = true;
             m_obd_last_req_ms = now ? now : 1;
-            ESP_LOGI(TAG, "OBD: requests started (car %s)", VWeGolfCarStateName(m_car_state));
+            ESP_LOGI(TAG, "OBD: requests started (car %s%s)", VWeGolfCarStateName(m_car_state),
+                     charge_requests ? ", with the AC charging values" : "");
         }
     }
+    if (m_obd_list_set && m_obd_polls_charge != 0) m_obd_charge_polls_ms = round_ms ? round_ms : 1;
     m_obd_gate_reason = closed ? closed : m_obd_list_set ? "open" : "open, waiting to resume";
     ObdHealthQueue(closed);
+}
+
+// Builds the poll list for the next install; only while no list is installed. Intervals per poll state: OFF, AWAKE,
+// CHARGING, ON (seconds, 0 = never). Each request fits one frame.
+void OvmsVehicleVWeGolf::ObdBuildPolls(uint8_t charge_requests) {
+    memset(m_obd_polls, 0, sizeof(m_obd_polls));  // an all-zero entry ends the list
+    int n = 0;
+    auto add = [this, &n](uint32_t tx, uint32_t rx, uint16_t did, uint16_t secs_charging, uint16_t secs_on,
+                          std::initializer_list<uint16_t> more) {
+        OvmsPoller::poll_pid_t& p = m_obd_polls[n++];
+        p.txmoduleid = tx;
+        p.rxmoduleid = rx;
+        p.type = VEHICLE_POLL_TYPE_READDATA;
+        p.args.pid = did;
+        for (uint16_t m : more) {  // further DIDs of the same request
+            p.args.data[p.args.datalen++] = m >> 8;
+            p.args.data[p.args.datalen++] = m & 0xFF;
+        }
+        p.polltime[VWEGOLF_CHARGING] = secs_charging;
+        p.polltime[VWEGOLF_ON] = secs_on;
+        p.protocol = ISOTP_STD;
+    };
+    // The battery side first: the mains reading that follows uses it for the efficiency.
+    if (charge_requests & (1 << CHARGE_REQ_PACK))
+        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_DID_VOLTAGE, 60, 0,
+            {VWEGOLF_BMS_DID_CURRENT, VWEGOLF_BMS_DID_MODE});
+    else
+        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_MODE, 60, 60, {});
+    if (charge_requests & (1 << CHARGE_REQ_CHARGER))
+        add(VWEGOLF_CHARGER_TX, VWEGOLF_CHARGER_RX, VWEGOLF_CHARGER_DID_AC_CURRENT, 60, 0,
+            {VWEGOLF_CHARGER_DID_AC_VOLTAGE, VWEGOLF_CHARGER_DID_COOLANT});
+    if (charge_requests & (1 << CHARGE_REQ_CHGMGR))
+        add(VWEGOLF_CHGMGR_TX, VWEGOLF_CHGMGR_RX, VWEGOLF_CHGMGR_DID_MODE, 60, 0, {VWEGOLF_CHGMGR_DID_SOCKET});
+    m_obd_polls_charge = charge_requests;
 }
 
 // ---------------------------------------------------------------------------
 // Replies
 // ---------------------------------------------------------------------------
 
+void OvmsVehicleVWeGolf::ObdBmsModeReply(int mode) {
+    const uint32_t ms = VWeGolfNowMs();
+    m_obd_last_reply_ms = ms ? ms : 1;
+    if (m_bms_mode->AsInt() != mode) ESP_LOGI(TAG, "OBD: BMS mode %d (%s)", mode, BmsModeName(mode));
+    m_bms_mode->SetValue(mode);
+}
+
 void OvmsVehicleVWeGolf::IncomingPollReply(const OvmsPoller::poll_job_t& job, uint8_t* data, uint8_t length) {
-    if (job.type != VEHICLE_POLL_TYPE_READDATA || job.mlremain != 0) return;
+    if (job.type != VEHICLE_POLL_TYPE_READDATA) return;
+    const int request = ChargeRequestOf(job.pid);
+    if (request >= 0) {
+        // Several frames: collect them (a reply too long for the buffer is cut off).
+        if (job.mlframe == 0) m_charge_rx_len = 0;
+        for (uint8_t i = 0; i < length && m_charge_rx_len < sizeof(m_charge_rx); i++)
+            m_charge_rx[m_charge_rx_len++] = data[i];
+        if (job.mlremain != 0) return;
+        m_obd_replies++;
+        ChargeReply((uint8_t)request, m_charge_rx, m_charge_rx_len);
+        return;
+    }
+    if (job.mlremain != 0) return;
     if (job.pid == VWEGOLF_BMS_MODE && length >= 1) {
         m_obd_replies++;
-        m_obd_last_reply_ms = VWeGolfNowMs();
-        const int mode = data[0];
-        if (m_bms_mode->AsInt() != mode) ESP_LOGI(TAG, "OBD: BMS mode %d (%s)", mode, BmsModeName(mode));
-        m_bms_mode->SetValue(mode);
+        ObdBmsModeReply(data[0]);
     }
 }
 
@@ -493,6 +558,251 @@ void OvmsVehicleVWeGolf::IncomingPollError(const OvmsPoller::poll_job_t& job, in
     if (code <= 0) return;
     m_obd_nrc++;
     ESP_LOGW(TAG, "OBD: negative response 0x%02x to %02x %04x", (unsigned)code, (unsigned)job.type, (unsigned)job.pid);
+}
+
+// ---------------------------------------------------------------------------
+// AC charging values (poller task)
+// ---------------------------------------------------------------------------
+// While the car charges on AC, three control units are read every 60 s: the charger (mains voltage and current), the
+// HV charge manager (charge mode, socket temperatures) and the BMS (pack voltage and current in 0.25 A steps).
+// v.c.voltage / current / power then show the mains side, and v.c.efficiency is battery power / mains power.
+// Whether the car charges on AC comes from the BCU's ChargeState, which needs no request. During DC charging these
+// requests are not sent: the charger is not in use.
+
+void OvmsVehicleVWeGolf::ChargeInit() {
+    m_charge_source_metric = MyMetrics.InitString("xvg.c.source", SM_STALE_NONE, "");
+    m_charge_u1 = MyMetrics.InitFloat("xvg.c.ac.u1", SM_STALE_MID, 0, Volts);
+    m_charge_u2 = MyMetrics.InitFloat("xvg.c.ac.u2", SM_STALE_MID, 0, Volts);
+    m_charge_i1 = MyMetrics.InitFloat("xvg.c.ac.i1", SM_STALE_MID, 0, Amps);
+    m_charge_i2 = MyMetrics.InitFloat("xvg.c.ac.i2", SM_STALE_MID, 0, Amps);
+    m_charge_p = MyMetrics.InitFloat("xvg.c.ac.p", SM_STALE_MID, 0, kW);
+    // Temperatures stay undefined until read (InitFloat would set them to 0).
+    if (!(m_socket_ac = (OvmsMetricFloat*)MyMetrics.Find("xvg.c.temp.socket.ac")))
+        m_socket_ac = new OvmsMetricFloat("xvg.c.temp.socket.ac", SM_STALE_MID, Celcius);
+    if (!(m_socket_dc = (OvmsMetricFloat*)MyMetrics.Find("xvg.c.temp.socket.dc")))
+        m_socket_dc = new OvmsMetricFloat("xvg.c.temp.socket.dc", SM_STALE_MID, Celcius);
+}
+
+int OvmsVehicleVWeGolf::ChargeRequestOf(uint16_t pid) {
+    switch (pid) {
+        case VWEGOLF_BMS_DID_VOLTAGE: return CHARGE_REQ_PACK;
+        case VWEGOLF_CHARGER_DID_AC_CURRENT: return CHARGE_REQ_CHARGER;
+        case VWEGOLF_CHGMGR_DID_MODE: return CHARGE_REQ_CHGMGR;
+        default: return -1;
+    }
+}
+
+uint8_t OvmsVehicleVWeGolf::ChargeRequestsWanted() const {
+    // The BCU also defines "AC + conditioning". Not seen on the car (with the cabin climate running it keeps "AC"), but
+    // it is AC charging all the same. "Conditioning" alone is the climate on battery power: the charger is not in use.
+    const uint8_t mode = m_batctrl.ChargeMode();
+    const bool ac = mode == bap::egolf::CHM_AC || mode == bap::egolf::CHM_AC_CONDITIONING;
+    if (m_car_state != VWEGOLF_CHARGING || !ac || m_charge_dc) return 0;
+    return ((1 << CHARGE_REQS) - 1) & ~m_charge_silent;
+}
+
+void OvmsVehicleVWeGolf::ChargeRequestsTicker(uint32_t now) {
+    if (m_car_state != VWEGOLF_CHARGING) {
+        // The next charge session asks every control unit again.
+        memset(m_charge_unanswered, 0, sizeof(m_charge_unanswered));
+        m_charge_silent = 0;
+        m_charge_dc = false;
+        return;
+    }
+    static const char* const names[CHARGE_REQS] = {"battery management", "charger", "charge manager"};
+    for (uint8_t r = 0; r < CHARGE_REQS; r++) {
+        if ((m_charge_silent & (1 << r)) || m_charge_unanswered[r] < VWEGOLF_CHARGE_SILENT_MAX ||
+            ObdAge(now, m_charge_sent_ms[r]) < VWEGOLF_CHARGE_REPLY_MS)
+            continue;
+        m_charge_silent |= 1 << r;
+        ESP_LOGW(TAG, "OBD: no usable reply from the %s to %u charge requests, not asked again in this charge session",
+                 names[r], (unsigned)m_charge_unanswered[r]);
+    }
+}
+
+void OvmsVehicleVWeGolf::ChargeReply(uint8_t request, const uint8_t* data, size_t len) {
+    const uint32_t ms = VWeGolfNowMs();
+    const uint32_t now = ms ? ms : 1;
+    const bool charging = StdMetrics.ms_v_charge_inprogress->AsBool();  // a reply can come after the charge end
+    bool understood = false;
+    switch (request) {
+        case CHARGE_REQ_PACK: {
+            VWeGolfPackReading r;
+            understood = VWeGolfParsePack(data, len, r);
+            if (r.has_mode) ObdBmsModeReply(r.mode);
+            if (r.valid && charging) {
+                m_charge_pack_ms = now;
+                m_charge_pack_kw = r.power_kw;
+                ChargeEnergyAdd(m_charge_batt, r.power_kw, 0);
+            }
+            break;
+        }
+        case CHARGE_REQ_CHARGER: {
+            VWeGolfChargerReading r;
+            understood = VWeGolfParseCharger(data, len, r);
+            if (r.has_coolant) StdMetrics.ms_v_charge_temp->SetValue(r.coolant);
+            if (r.ac_valid && charging) ChargeMainsReading(r);
+            break;
+        }
+        case CHARGE_REQ_CHGMGR: {
+            VWeGolfChgMgrReading r;
+            understood = VWeGolfParseChgMgr(data, len, r);
+            if (r.has_temp_ac) m_socket_ac->SetValue(r.temp_ac);
+            if (r.has_temp_dc) m_socket_dc->SetValue(r.temp_dc);
+            if (understood && r.mode == VWEGOLF_CHGMGR_MODE_DC && !m_charge_dc) {
+                m_charge_dc = true;
+                ESP_LOGI(TAG, "OBD: DC charging, the AC charging values are not read");
+            }
+            break;
+        }
+        default:
+            return;
+    }
+    if (understood)
+        m_charge_unanswered[request] = 0;
+    else
+        ESP_LOGW(TAG, "OBD: reply to charge request %u not understood (%u bytes)", (unsigned)request, (unsigned)len);
+}
+
+void OvmsVehicleVWeGolf::ChargeMainsReading(const VWeGolfChargerReading& r) {
+    const uint32_t ms = VWeGolfNowMs();
+    const uint32_t now = ms ? ms : 1;
+    m_charge_mains_ms = now;
+    StdMetrics.ms_v_charge_voltage->SetValue(r.voltage);
+    StdMetrics.ms_v_charge_current->SetValue(r.current);
+    StdMetrics.ms_v_charge_power->SetValue(r.power_kw);
+    m_charge_u1->SetValue(r.u1);
+    m_charge_u2->SetValue(r.u2);
+    m_charge_i1->SetValue(r.i1);
+    m_charge_i2->SetValue(r.i2);
+    m_charge_p->SetValue(r.power_kw);
+
+    float efficiency = 0;
+    const bool has_efficiency = m_charge_pack_ms != 0 && ObdAge(now, m_charge_pack_ms) <= VWEGOLF_CHARGE_PAIR_MS &&
+                                VWeGolfChargeEfficiency(m_charge_pack_kw, r.power_kw, efficiency);
+    if (has_efficiency)
+        StdMetrics.ms_v_charge_efficiency->SetValue(efficiency);
+    else
+        StdMetrics.ms_v_charge_efficiency->Clear();
+    if (m_obd_enabled) {
+        ChargeEnergyBegin();
+        m_charge_grid_known = true;
+    }
+    ChargeEnergyAdd(m_charge_grid, r.power_kw, 0);
+
+    if (m_charge_source != CHARGE_SRC_MAINS) {
+        m_charge_source = CHARGE_SRC_MAINS;
+        m_charge_source_metric->SetValue("mains");
+        ESP_LOGI(TAG, "Charge values: mains side, %.0f V %.1f A %.2f kW, efficiency %.1f %%%s", r.voltage, r.current,
+                 r.power_kw, efficiency, has_efficiency ? "" : " (no value)");
+    }
+}
+
+bool OvmsVehicleVWeGolf::ChargeMainsFresh() const {
+    return m_charge_mains_ms != 0 && ObdAge(VWeGolfNowMs(), m_charge_mains_ms) <= VWEGOLF_CHARGE_MAX_AGE_MS;
+}
+
+// 0x191 while charging, 10 times per second.
+void OvmsVehicleVWeGolf::ChargePackSide(float pack_kw) {
+    if (m_charge_source != CHARGE_SRC_PACK && !ChargeMainsFresh()) {
+        if (m_charge_source == CHARGE_SRC_MAINS) {
+            ESP_LOGI(TAG, "Charge values: battery side, no mains reading for %u s",
+                     (unsigned)(VWEGOLF_CHARGE_MAX_AGE_MS / 1000));
+            StdMetrics.ms_v_charge_efficiency->Clear();
+        }
+        m_charge_source = CHARGE_SRC_PACK;
+        m_charge_source_metric->SetValue("pack");
+    }
+    // Energy into the battery: the BMS's finer current is better, this is for the time without it (DC charging, the
+    // start of a charge, another tester).
+    if (m_charge_pack_ms == 0 || ObdAge(VWeGolfNowMs(), m_charge_pack_ms) > VWEGOLF_CHARGE_MAX_AGE_MS)
+        ChargeEnergyAdd(m_charge_batt, pack_kw, VWEGOLF_CHARGE_ENERGY_STEP_MS);
+}
+
+void OvmsVehicleVWeGolf::ChargeStarted() {
+    const uint32_t ms = VWeGolfNowMs();
+    m_charge_mains_ms = 0;
+    m_charge_pack_ms = 0;
+    // The first reading counts back to here.
+    m_charge_grid.ms = m_charge_batt.ms = ms ? ms : 1;
+    m_charge_grid.kw = m_charge_batt.kw = -1;
+    if (m_obd_enabled) {
+        ChargeEnergyBegin();
+    } else if (m_charge_energy_new) {
+        // Diagnostics off: nothing is counted, so don't report an earlier charge's energy for this one. The total
+        // stays, it is still what was measured.
+        if (StdMetrics.ms_v_charge_kwh->IsDefined()) StdMetrics.ms_v_charge_kwh->Clear();
+        if (StdMetrics.ms_v_charge_kwh_grid->IsDefined()) StdMetrics.ms_v_charge_kwh_grid->Clear();
+    }
+}
+
+void OvmsVehicleVWeGolf::ChargeEnded() {
+    // The time since the last reading, at its power.
+    if (m_charge_grid.kw >= 0) ChargeEnergyAdd(m_charge_grid, m_charge_grid.kw, 0);
+    if (m_charge_batt.kw >= 0) ChargeEnergyAdd(m_charge_batt, m_charge_batt.kw, 0);
+    if (m_obd_enabled && m_charge_grid_known)
+        ESP_LOGI(TAG, "Charge ended: %.2f kWh from the mains, %.2f kWh into the battery", m_charge_grid.kwh,
+                 m_charge_batt.kwh);
+    else if (m_obd_enabled && m_charge_energy_loaded)
+        ESP_LOGI(TAG, "Charge ended: %.2f kWh into the battery", m_charge_batt.kwh);
+    m_charge_grid.ms = m_charge_batt.ms = 0;
+    m_charge_mains_ms = 0;
+    m_charge_pack_ms = 0;
+    m_charge_source = CHARGE_SRC_NONE;
+    m_charge_source_metric->SetValue("");
+    StdMetrics.ms_v_charge_efficiency->Clear();
+    for (OvmsMetricFloat* m : {m_charge_u1, m_charge_u2, m_charge_i1, m_charge_i2, m_charge_p}) m->SetValue(0);
+}
+
+// The sums start at zero with a new charge. After a module restart during a charge (the car was not seen idle since)
+// they continue from the values the metrics kept.
+void OvmsVehicleVWeGolf::ChargeEnergyBegin() {
+    if (m_charge_energy_new) {
+        m_charge_total_base = StdMetrics.ms_v_charge_kwh_grid_total->AsFloat();
+        m_charge_grid.kwh = m_charge_batt.kwh = 0;
+        m_charge_grid_known = false;
+        StdMetrics.ms_v_charge_kwh_grid->Clear();
+    } else if (!m_charge_energy_loaded) {
+        m_charge_grid.kwh = StdMetrics.ms_v_charge_kwh_grid->AsFloat();
+        m_charge_batt.kwh = StdMetrics.ms_v_charge_kwh->AsFloat();
+        m_charge_total_base = StdMetrics.ms_v_charge_kwh_grid_total->AsFloat() - m_charge_grid.kwh;
+        if (m_charge_total_base < 0) m_charge_total_base = 0;
+        m_charge_grid_known = m_charge_grid.kwh > 0;
+    } else {
+        return;
+    }
+    m_charge_energy_new = false;
+    m_charge_energy_loaded = true;
+    ChargeEnergyPublish();
+}
+
+// Adds the energy since the last sample (mean of both powers). Nothing is added over a gap longer than
+// VWEGOLF_CHARGE_MAX_AGE_MS (plus one step, so the battery side can take over from the BMS without a hole).
+void OvmsVehicleVWeGolf::ChargeEnergyAdd(ChargeEnergy& sum, float kw, uint32_t min_step_ms) {
+    if (!m_obd_enabled) return;
+    ChargeEnergyBegin();
+    const uint32_t ms = VWeGolfNowMs();
+    const uint32_t now = ms ? ms : 1;
+    const uint32_t step = sum.ms ? ObdAge(now, sum.ms) : UINT32_MAX;
+    if (step < min_step_ms) return;
+    if (kw < 0) kw = 0;  // battery discharging (the car uses more than it gets): no energy into it
+    if (step <= VWEGOLF_CHARGE_MAX_AGE_MS + VWEGOLF_CHARGE_ENERGY_STEP_MS) {
+        const float mean = sum.kw < 0 ? kw : (sum.kw + kw) / 2;
+        sum.kwh += (double)mean * step / 3600000.0;
+        ChargeEnergyPublish();
+    }
+    sum.ms = now;
+    sum.kw = kw;
+}
+
+void OvmsVehicleVWeGolf::ChargeEnergyPublish() {
+    StdMetrics.ms_v_charge_kwh->SetValue((float)m_charge_batt.kwh);
+    // Without a mains reading (DC charging, charger not read) the mains energy is not known: the charge
+    // notifications would show a defined value, also 0.
+    if (!m_charge_grid_known) return;
+    StdMetrics.ms_v_charge_kwh_grid->SetValue((float)m_charge_grid.kwh);
+    // Summed from the session start: adding small steps to a large float would lose precision.
+    StdMetrics.ms_v_charge_kwh_grid_total->SetValue((float)(m_charge_total_base + m_charge_grid.kwh));
 }
 
 // ---------------------------------------------------------------------------
@@ -765,10 +1075,7 @@ void OvmsVehicleVWeGolf::ObdHealthApply(const std::string& data) {
     if (h.has_mode) {
         // The BMS mode comes with this request too (the poll list reads it only while charging or on). It is its
         // own value: also used when the capacity is not.
-        if (m_bms_mode->AsInt() != h.mode) ESP_LOGI(TAG, "OBD: BMS mode %d (%s)", h.mode, BmsModeName(h.mode));
-        m_bms_mode->SetValue(h.mode);
-        const uint32_t ms = VWeGolfNowMs();
-        m_obd_last_reply_ms = ms ? ms : 1;
+        ObdBmsModeReply(h.mode);
     }
     if (!VWeGolfBmsPlausible(h)) {
         // Not used at all: not as a value, and not as proof of the battery variant. The BMS mode may say why
@@ -991,11 +1298,15 @@ void OvmsVehicleVWeGolf::ObdReadEnd(const char* result) {
 }
 
 void OvmsVehicleVWeGolf::IncomingPollTxCallback(const OvmsPoller::poll_job_t& job, bool success) {
-    (void)job;
     const uint32_t now = VWeGolfNowMs();
     m_obd_last_req_ms = now ? now : 1;  // every attempt counts for the reinstall rate limit
     if (success) {
         m_obd_tx++;
+        const int request = ChargeRequestOf(job.pid);
+        if (request >= 0) {  // open until a usable reply arrives
+            m_charge_sent_ms[request] = now;
+            if (m_charge_unanswered[request] < 0xFF) m_charge_unanswered[request]++;
+        }
     } else {
         m_obd_tx_fail++;
     }
@@ -1183,6 +1494,26 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
             writer->printf("BMS mode (7448): %d %s, long ago\n", mode, BmsModeName(mode));
         else
             writer->printf("BMS mode (7448): %d %s, %u s ago\n", mode, BmsModeName(mode), (unsigned)(a / 1000));
+    }
+
+    // Mains side while AC charging.
+    if (!StdMetrics.ms_v_charge_inprogress->AsBool()) {
+        writer->puts("Mains:           not charging");
+    } else if (ChargeMainsFresh()) {
+        char eff[32] = "";
+        if (StdMetrics.ms_v_charge_efficiency->IsDefined())
+            snprintf(eff, sizeof(eff), ", efficiency %.1f %%", StdMetrics.ms_v_charge_efficiency->AsFloat());
+        writer->printf("Mains:           %.0f V, %.1f A, %.2f kW%s, %u s ago\n",
+                       StdMetrics.ms_v_charge_voltage->AsFloat(), StdMetrics.ms_v_charge_current->AsFloat(),
+                       StdMetrics.ms_v_charge_power->AsFloat(), eff,
+                       (unsigned)(ObdAge(now, m_charge_mains_ms) / 1000));
+    } else if (m_charge_silent & (1 << CHARGE_REQ_CHARGER)) {
+        writer->puts("Mains:           no reply from the charger, asked again in the next charge");
+    } else if (m_charge_dc || m_batctrl.ChargeMode() == bap::egolf::CHM_DC ||
+               m_batctrl.ChargeMode() == bap::egolf::CHM_DC_CONDITIONING) {
+        writer->puts("Mains:           not available (DC charging)");
+    } else {
+        writer->puts("Mains:           no current reading");
     }
 
     // Battery health (74CB / 51E0).

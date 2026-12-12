@@ -35,6 +35,7 @@
 #include "vehicle_vwegolf_bat_ctrl.h"  // BatteryControl: remote climate + charge (self-contained)
 #include "egolf/variant.h"             // battery variant 190 / 300
 #include "egolf/bms.h"                 // battery health values (74CB / 51E0)
+#include "egolf/charger.h"             // AC charging values (mains, pack, sockets)
 #include <ctime>
 #include <string>
 
@@ -92,6 +93,23 @@
 #define VWEGOLF_BMS_TX 0x7E5
 #define VWEGOLF_BMS_RX 0x7ED
 #define VWEGOLF_BMS_MODE 0x7448  // 1 byte: 0 standby, 1 HV active, 2 balancing, 3/4 ext. charging, ...
+// AC charging values (egolf/charger.h), read every 60 s while the car charges on AC: charger J1050, HV charge manager
+// J966 (the BCU on KCAN) and the BMS.
+#define VWEGOLF_CHARGER_TX 0x744
+#define VWEGOLF_CHARGER_RX 0x7AE
+#define VWEGOLF_CHGMGR_TX 0x765
+#define VWEGOLF_CHGMGR_RX 0x7CF
+// A control unit that left this many of these requests in a row without a usable reply is not asked again in this
+// charge session. A reply counts as missing this long after its request.
+#define VWEGOLF_CHARGE_SILENT_MAX 3
+#define VWEGOLF_CHARGE_REPLY_MS 5000
+// Longest age of a mains reading for v.c.*, and longest gap the energy sums bridge: two poll intervals plus some
+// margin, so a single missed reading changes nothing. After that v.c.* shows the battery side again.
+#define VWEGOLF_CHARGE_MAX_AGE_MS 150000
+// Battery and mains power count as the same moment (efficiency) if read within this time: one poll round.
+#define VWEGOLF_CHARGE_PAIR_MS 15000
+// Shortest step of the energy sums: the battery side from the CAN bus comes 10 times per second.
+#define VWEGOLF_CHARGE_ENERGY_STEP_MS 10000
 // Battery health (74CB + 51E0, egolf/bms.h): read automatically once the car has been CHARGING this long
 // without a break, at most once per VWEGOLF_HEALTH_INTERVAL_S (wall clock, also across restarts); a failed
 // automatic read is retried once VWEGOLF_HEALTH_RETRY_SECS later in the same charge session.
@@ -331,6 +349,58 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdCommandResume(OvmsWriter* writer);
     void ObdCommandRead(OvmsWriter* writer, bool wake);
 
+    // Charge values. Everything here runs in the poller task (CAN frames, poll replies, PollerStateTicker), so the
+    // decoders of 0x191 / 0x594 and the replies never write v.c.* at the same time.
+    // v.c.voltage / current / power show the mains side while a reading at most VWEGOLF_CHARGE_MAX_AGE_MS old exists
+    // (AC charging with the OBD diagnostics on), else the battery side from 0x191 / 0x594.
+    enum ChargeRequest : uint8_t { CHARGE_REQ_PACK, CHARGE_REQ_CHARGER, CHARGE_REQ_CHGMGR, CHARGE_REQS };
+    enum ChargeSource : uint8_t { CHARGE_SRC_NONE, CHARGE_SRC_PACK, CHARGE_SRC_MAINS };
+    struct ChargeEnergy {     // one energy sum of the charge session
+        double kwh = 0;
+        uint32_t ms = 0;      // last sample (0 = none)
+        float kw = -1;        // its power, < 0 = not known yet (session start)
+    };
+    void ChargeInit();                    // metrics (ObdInit)
+    void ChargeStarted();                 // 0x594 charging flag set, or seen set for the first time after a restart
+    void ChargeEnded();                   // 0x594 charging flag cleared
+    bool ChargeMainsFresh() const;        // v.c.* shows the mains side
+    void ChargePackSide(float pack_kw);   // 0x191 while charging; pack_kw: positive = charging
+    uint8_t ChargeRequestsWanted() const;  // bit mask of ChargeRequest for the poll list
+    void ChargeRequestsTicker(uint32_t now);  // each poll round: silent control units, session end
+    static int ChargeRequestOf(uint16_t pid);  // ChargeRequest of a request's first DID, -1 = none
+    void ChargeReply(uint8_t request, const uint8_t* data, size_t len);
+    void ChargeMainsReading(const VWeGolfChargerReading& r);
+    void ChargeEnergyBegin();             // zero or reload the sums before their first use in a session
+    void ChargeEnergyAdd(ChargeEnergy& sum, float kw, uint32_t min_step_ms);
+    void ChargeEnergyPublish();
+    void ObdBuildPolls(uint8_t charge_requests);
+    void ObdBmsModeReply(int mode);
+    uint8_t m_charge_source = CHARGE_SRC_NONE;
+    uint32_t m_charge_mains_ms = 0;       // last mains reading of this session (0 = none)
+    uint32_t m_charge_pack_ms = 0;        // last battery reading from the BMS of this session (0 = none)
+    float m_charge_pack_kw = 0;
+    uint8_t m_charge_unanswered[CHARGE_REQS] = {};  // requests in a row without a usable reply
+    uint32_t m_charge_sent_ms[CHARGE_REQS] = {};
+    uint8_t m_charge_silent = 0;          // bit mask: not asked again in this session
+    bool m_charge_dc = false;             // 1DD6 says DC: no charger requests in this session
+    uint8_t m_charge_rx[32] = {};         // reply being assembled
+    uint8_t m_charge_rx_len = 0;
+    ChargeEnergy m_charge_grid;           // v.c.kwh.grid
+    ChargeEnergy m_charge_batt;           // v.c.kwh
+    double m_charge_total_base = 0;       // v.c.kwh.grid.total at the session start
+    bool m_charge_grid_known = false;     // a mains reading in this session (else v.c.kwh.grid stays undefined)
+    bool m_charge_frame_seen = false;     // a 0x594 frame was decoded since the module started
+    bool m_charge_energy_new = false;     // the next charge starts the sums at zero (car seen not charging)
+    bool m_charge_energy_loaded = false;  // sums valid (else taken over from the metrics after a restart)
+    OvmsMetricString* m_charge_source_metric = nullptr;  // xvg.c.source
+    OvmsMetricFloat* m_charge_u1 = nullptr;   // xvg.c.ac.u1
+    OvmsMetricFloat* m_charge_u2 = nullptr;   // xvg.c.ac.u2
+    OvmsMetricFloat* m_charge_i1 = nullptr;   // xvg.c.ac.i1
+    OvmsMetricFloat* m_charge_i2 = nullptr;   // xvg.c.ac.i2
+    OvmsMetricFloat* m_charge_p = nullptr;    // xvg.c.ac.p
+    OvmsMetricFloat* m_socket_ac = nullptr;   // xvg.c.temp.socket.ac
+    OvmsMetricFloat* m_socket_dc = nullptr;   // xvg.c.temp.socket.dc
+
     // `xvg obd read [wake]`: a read session reads everything that is built (today: the battery health request)
     // once, now. Without `wake` OVMS sends no wake or hold frame: charging, on or awake, it only sends the read
     // requests on can1 (as the automatic reads do); asleep, the command refuses. With `wake` (not needed while
@@ -446,6 +516,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t m_obd_mode_lost_ticks = 0;  // can1 seen not ACTIVE while owned (2 in a row = changed from outside)
     // Poller task state.
     bool m_obd_list_set = false;             // poll list installed (= gate open)
+    // The installed poll list: the poller keeps the pointer, so it is rebuilt only while no list is installed.
+    OvmsPoller::poll_pid_t m_obd_polls[CHARGE_REQS + 2] = {};  // + BMS mode, + end marker
+    uint8_t m_obd_polls_charge = 0;          // the charge requests in it (bit mask)
+    uint32_t m_obd_charge_polls_ms = 0;      // last round with charge requests in the list
     uint8_t m_obd_gate_open_rounds = 0;
     const char* m_obd_gate_reason = "not started";
     // Counters for `xvg obd status`.
@@ -475,6 +549,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void test_set_read_request(uint8_t r) { m_read_request = r; }
     bool test_wake_session() const { return m_wake_session; }
     bool test_health_inflight() const { return m_health_inflight; }
+    uint8_t test_charge_silent() const { return m_charge_silent; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
     int test_fcan_filter_sets() const { return m_test_fcan_filter_sets; }

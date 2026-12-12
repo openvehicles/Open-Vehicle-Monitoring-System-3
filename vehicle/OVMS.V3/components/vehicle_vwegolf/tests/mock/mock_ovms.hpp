@@ -172,6 +172,8 @@ static constexpr int Amps    = 0;
 static constexpr int Celcius = 0;  // OVMS spells it 'Celcius'
 static constexpr int Percentage = 0;
 static constexpr int AmpHours = 0;
+static constexpr int Volts = 0;
+static constexpr int kW = 0;
 
 struct CAN_frame_t {
     canbus*    origin   = nullptr;
@@ -225,9 +227,13 @@ struct OvmsMetric {
     }
     void SetValue(T v, int /*unit*/) { SetValue(v); }  // unit arg used by real metrics, ignored here
     void Clear()                    { g_metrics.numbers.erase(name); }
-    T    AsValue() const  { return static_cast<T>(g_metrics.numbers[name]); }
-    int  AsInt() const    { return static_cast<int>(g_metrics.numbers[name]); }
-    float AsFloat() const { return static_cast<float>(g_metrics.numbers[name]); }
+    double Number() const {  // 0 while undefined; reading doesn't define it
+        auto it = g_metrics.numbers.find(name);
+        return it != g_metrics.numbers.end() ? it->second : 0;
+    }
+    T    AsValue() const  { return static_cast<T>(Number()); }
+    int  AsInt() const    { return static_cast<int>(Number()); }
+    float AsFloat() const { return static_cast<float>(Number()); }
 };
 
 template<>
@@ -336,6 +342,11 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_charge_voltage       = new OvmsMetricFloat("ms_v_charge_voltage");
     OvmsMetricFloat*  ms_v_charge_current       = new OvmsMetricFloat("ms_v_charge_current");
     OvmsMetricFloat*  ms_v_charge_power         = new OvmsMetricFloat("ms_v_charge_power");
+    OvmsMetricFloat*  ms_v_charge_efficiency    = new OvmsMetricFloat("ms_v_charge_efficiency");
+    OvmsMetricFloat*  ms_v_charge_temp          = new OvmsMetricFloat("ms_v_charge_temp");
+    OvmsMetricFloat*  ms_v_charge_kwh           = new OvmsMetricFloat("ms_v_charge_kwh");
+    OvmsMetricFloat*  ms_v_charge_kwh_grid      = new OvmsMetricFloat("ms_v_charge_kwh_grid");
+    OvmsMetricFloat*  ms_v_charge_kwh_grid_total = new OvmsMetricFloat("ms_v_charge_kwh_grid_total");
     // Identity
     OvmsMetricString* ms_v_vin                  = new OvmsMetricString("ms_v_vin");
     // Monotonic time
@@ -375,6 +386,15 @@ struct OvmsMetrics {
         static std::map<std::string, std::unique_ptr<OvmsMetricInt>> registry;
         auto& slot = registry[name];
         if (!slot) slot.reset(new OvmsMetricInt(name));
+        slot->SetValue(value);
+        return slot.get();
+    }
+    // InitFloat mirrors InitInt for float custom metrics (e.g. xvg.c.ac.p).
+    OvmsMetricFloat* InitFloat(const char* name, int /*autostale*/ = 0, float value = 0, int /*units*/ = 0,
+                               bool /*persist*/ = false) {
+        static std::map<std::string, std::unique_ptr<OvmsMetricFloat>> registry;
+        auto& slot = registry[name];
+        if (!slot) slot.reset(new OvmsMetricFloat(name));
         slot->SetValue(value);
         return slot.get();
     }
@@ -482,7 +502,14 @@ struct OvmsPoller {
         uint32_t txmoduleid;
         uint32_t rxmoduleid;
         uint16_t type;
-        uint16_t pid;
+        union {
+            uint16_t pid;
+            struct {
+                uint16_t pid;
+                uint8_t datalen;
+                uint8_t data[6];
+            } args;  // request with further payload, single frame
+        };
         uint16_t polltime[VEHICLE_POLL_NSTATES];
         uint8_t  pollbus;
         uint8_t  protocol;
@@ -490,6 +517,7 @@ struct OvmsPoller {
     struct poll_job_t {
         uint16_t type = 0;
         uint16_t pid = 0;
+        uint16_t mlframe = 0;   // frame number of a multi-frame reply
         uint16_t mlremain = 0;
     };
     // The poll state this bus poller really runs (real: set by the poller task from the queue).
