@@ -29,7 +29,74 @@
 
 static inline uint16_t U16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
 
+static inline uint32_t U32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
 static inline float Round1(float v) { return roundf(v * 10.0f) / 10.0f; }
+
+// Highest plausible lifetime values, far above what a car reaches (200 MWh are about 1 million km). The fill patterns
+// 0x7FFFFFFF and 0x80000000 are above them too.
+static const float kMaxKwh = 200000.0f, kMaxAh = 600000.0f, kMaxHours = 200000.0f;
+// Highest odometer value on the CAN bus; the raw values above it mean "no value".
+static const float kMaxOdometerKm = 1045873.0f;
+
+// Value lengths of the DIDs that follow 74CB; 0 = unknown DID.
+static size_t DidLength(uint16_t did) {
+    switch (did) {
+        case VWEGOLF_BMS_DID_SOH_PRECISE: return 2;
+        case VWEGOLF_BMS_DID_MODE: return 1;
+        case VWEGOLF_BMS_DID_ENERGY: return 16;
+        case VWEGOLF_BMS_DID_CONTACTORS: return 13;
+        case VWEGOLF_BMS_DID_SHARES: return 33;
+        case VWEGOLF_BMS_DID_HOURS: return 29;
+        default: return 0;
+    }
+}
+
+// One counter of 1E32: steps counted upwards from 0 (raw values FF FF FF FE / FF are fill patterns).
+static float Counter(int64_t steps, double steps_per_unit, float max) {
+    if (steps <= 2) return -1;
+    const float value = (float)(steps / steps_per_unit);
+    return value <= max ? value : -1;
+}
+
+static void ParseContactors(const uint8_t* v, VWeGolfBmsHealth& out) {
+    const uint16_t hv = U16(v + 1), ccs = U16(v + 7);
+    if (hv < 0xFFFE) out.contactor_hv = hv;
+    if (ccs < 0xFFFE) out.contactor_ccs = ccs;
+}
+
+static void ParseShares(const uint8_t* v, VWeGolfBmsHealth& out) {
+    const uint32_t regen = U32(v + 5), ac = U32(v + 21);
+    uint32_t ccs = U32(v + 29);
+    if (regen >= 0xFFFFFFFE || ac >= 0xFFFFFFFE) return;  // without one of these the other shares would be wrong
+    // No CCS value (a car without the socket may have none): no energy from there.
+    const bool has_ccs = ccs < 0xFFFFFFFE;
+    if (!has_ccs) ccs = 0;
+    const double sum = (double)regen + ac + ccs;
+    if (sum <= 0) return;
+    out.share_regen = Round1((float)(regen / sum * 100));
+    out.share_ac = Round1((float)(ac / sum * 100));
+    if (has_ccs) out.share_ccs = Round1((float)(ccs / sum * 100));
+}
+
+static void ParseHours(const uint8_t* v, VWeGolfBmsHealth& out) {
+    const float ac = U32(v + 13) / 360.0f, dc = U32(v + 17) / 360.0f;
+    if (ac <= kMaxHours) out.hours_ac = Round1(ac);
+    if (dc <= kMaxHours) out.hours_dc = Round1(dc);
+}
+
+bool VWeGolfBmsParseEnergy(const uint8_t* data, size_t len, VWeGolfBmsEnergy& out) {
+    out = VWeGolfBmsEnergy{};
+    if (data == nullptr || len < 16) return false;
+    out.ah_in = Counter((int32_t)U32(data), VWEGOLF_BMS_STEPS_PER_AH, kMaxAh);
+    out.ah_out = Counter(-(int64_t)(int32_t)U32(data + 4), VWEGOLF_BMS_STEPS_PER_AH, kMaxAh);
+    out.kwh_in = Counter((int32_t)U32(data + 8), VWEGOLF_BMS_STEPS_PER_KWH, kMaxKwh);
+    out.kwh_out = Counter(-(int64_t)(int32_t)U32(data + 12), VWEGOLF_BMS_STEPS_PER_KWH, kMaxKwh);
+    out.kwh_in_steps = U32(data + 8);
+    return true;
+}
 
 bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& out) {
     out = VWeGolfBmsHealth{};
@@ -48,17 +115,24 @@ bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& ou
     size_t pos = health_len;
     while (pos + 2 <= len) {
         const uint16_t did = U16(data + pos);
-        if (did == VWEGOLF_BMS_DID_SOH_PRECISE && pos + 4 <= len) {
-            out.has_precise = true;
-            out.precise_raw = U16(data + pos + 2);
-            out.precise_valid = VWeGolfBmsPreciseSoh(out.precise_raw, out.precise_soh);
-            pos += 4;
-        } else if (did == VWEGOLF_BMS_DID_MODE && pos + 3 <= len) {
-            out.has_mode = true;
-            out.mode = data[pos + 2];
-            pos += 3;
-        } else {
-            break;
+        const size_t size = DidLength(did);
+        const uint8_t* value = data + pos + 2;
+        pos += 2 + size;
+        if (size == 0 || pos > len) break;
+        switch (did) {
+            case VWEGOLF_BMS_DID_SOH_PRECISE:
+                out.has_precise = true;
+                out.precise_raw = U16(value);
+                out.precise_valid = VWeGolfBmsPreciseSoh(out.precise_raw, out.precise_soh);
+                break;
+            case VWEGOLF_BMS_DID_MODE:
+                out.has_mode = true;
+                out.mode = value[0];
+                break;
+            case VWEGOLF_BMS_DID_ENERGY: VWeGolfBmsParseEnergy(value, size, out.energy); break;
+            case VWEGOLF_BMS_DID_CONTACTORS: ParseContactors(value, out); break;
+            case VWEGOLF_BMS_DID_SHARES: ParseShares(value, out); break;
+            case VWEGOLF_BMS_DID_HOURS: ParseHours(value, out); break;
         }
     }
     return true;
@@ -80,4 +154,15 @@ bool VWeGolfBmsPreciseSoh(uint16_t raw, float& soh) {
 float VWeGolfBmsSoh(float capacity_ah, float nominal_ah) {
     if (nominal_ah <= 0) return 0;
     return Round1(capacity_ah / nominal_ah * 100.0f);
+}
+
+float VWeGolfBmsCycles(float kwh_out, float nominal_kwh) {
+    if (nominal_kwh <= 0) return 0;
+    return Round1(kwh_out / nominal_kwh);
+}
+
+bool VWeGolfBmsConsumption(float kwh_out, float share_regen, float odometer_km, float& kwh_per_100km) {
+    if (kwh_out < 0 || share_regen < 0 || odometer_km <= 0 || odometer_km > kMaxOdometerKm) return false;
+    kwh_per_100km = Round1(kwh_out * (100.0f - share_regen) / odometer_km);
+    return true;
 }

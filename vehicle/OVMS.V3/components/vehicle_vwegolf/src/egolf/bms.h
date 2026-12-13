@@ -23,14 +23,20 @@
 ; THE SOFTWARE.
 */
 
-// Battery health values from the battery management system (UDS ReadDataByIdentifier), one request
-// `22 74 CB 51 E0 74 48`. Pure functions, no OVMS dependencies.
+// Battery health values and lifetime counters from the battery management system (UDS ReadDataByIdentifier), one
+// request `22 74CB 51E0 7448 1E32 74CE 74CF 74D0`. Pure functions, no OVMS dependencies.
 //  - 74CB: pack capacity (U16, 0.01 Ah), cell-group count (U16, 88), then one byte per cell group (x 0.6 Ah).
 //    State of health estimate = capacity / nominal capacity (75 or 111 Ah, from the battery variant).
 //  - 51E0: precise state of health, only after the measurement procedure (discharge below 10 %, rest, charge in
 //    one go to 90 % or more, rest). Raw 14162..14949 = 0..100 % in 0.127 % steps; anything else (0xFFFE seen)
 //    = no value.
 //  - 7448: BMS mode (1 byte), so a read outside the regular poll list also has it.
+//  - 1E32: charge and energy into / out of the battery since new (4 x S32: Ah in, Ah out, kWh in, kWh out; "out" is
+//    negative). "In" is charging and recuperation. The BMS counts continuously, one energy step is about 0.1 Wh.
+//  - 74CE: switching counts of the HV and the CCS contactors (U16 each).
+//  - 74CF: energy into the battery from recuperation, AC and CCS charging (U32 each). The unit is not documented:
+//    only the shares are used.
+//  - 74D0: charging time AC and DC (U32 each, 10 s steps). Its standing-time counters are wrong on the e-Golf.
 
 #ifndef __VWEGOLF_BMS_H__
 #define __VWEGOLF_BMS_H__
@@ -41,7 +47,22 @@
 constexpr uint16_t VWEGOLF_BMS_DID_HEALTH = 0x74CB;
 constexpr uint16_t VWEGOLF_BMS_DID_SOH_PRECISE = 0x51E0;
 constexpr uint16_t VWEGOLF_BMS_DID_MODE = 0x7448;
+constexpr uint16_t VWEGOLF_BMS_DID_ENERGY = 0x1E32;
+constexpr uint16_t VWEGOLF_BMS_DID_CONTACTORS = 0x74CE;
+constexpr uint16_t VWEGOLF_BMS_DID_SHARES = 0x74CF;
+constexpr uint16_t VWEGOLF_BMS_DID_HOURS = 0x74D0;
 constexpr int VWEGOLF_BMS_CELL_GROUPS = 88;
+
+// Counter steps of 1E32.
+constexpr double VWEGOLF_BMS_STEPS_PER_AH = 549.31642;
+constexpr double VWEGOLF_BMS_STEPS_PER_KWH = 8583.072122;
+
+// 1E32. All values positive; < 0 = no value (fill pattern or implausible).
+struct VWeGolfBmsEnergy {
+    float ah_in = -1, ah_out = -1;
+    float kwh_in = -1, kwh_out = -1;
+    uint32_t kwh_in_steps = 0;  // kwh_in as counted: a float is too coarse for the energy of one charge
+};
 
 struct VWeGolfBmsHealth {
     float capacity_ah = 0;                         // pack capacity
@@ -53,12 +74,20 @@ struct VWeGolfBmsHealth {
     float precise_soh = 0;                         // %
     bool has_mode = false;                         // 7448 was in the reply
     uint8_t mode = 0;                              // BMS mode
+    // Lifetime counters; < 0 = not in the reply, fill pattern or implausible.
+    VWeGolfBmsEnergy energy;
+    int contactor_hv = -1, contactor_ccs = -1;                  // switching counts
+    float share_regen = -1, share_ac = -1, share_ccs = -1;      // % of the energy into the battery, one decimal
+    float hours_ac = -1, hours_dc = -1;                         // charging time
 };
 
 // Parses the data after `62 74 CB` (the poller strips the response id and the first DID): 74CB, then the other
-// DIDs as they come (51E0: 2 bytes, 7448: 1 byte; a control unit leaves out DIDs it does not support). False if
-// 74CB is too short or its cell-group count is not 88 (nothing usable then).
+// DIDs as they come (a control unit leaves out DIDs it does not support). False if 74CB is too short or its
+// cell-group count is not 88 (nothing usable then).
 bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& out);
+
+// Parses the 16 value bytes of 1E32. False if they are too short.
+bool VWeGolfBmsParseEnergy(const uint8_t* data, size_t len, VWeGolfBmsEnergy& out);
 
 // Highest plausible capacity of the pack and of one cell group (the 300 has 111 Ah when new). A control unit that
 // has no value may send a fill pattern (e.g. FF FF = 655.35 Ah).
@@ -72,5 +101,13 @@ bool VWeGolfBmsPreciseSoh(uint16_t raw, float& soh);
 
 // capacity / nominal x 100, one decimal; 0 if the nominal capacity is unknown (0).
 float VWeGolfBmsSoh(float capacity_ah, float nominal_ah);
+
+// Full charge cycles: energy out of the battery / nominal capacity, one decimal; 0 if the capacity is unknown (0).
+float VWeGolfBmsCycles(float kwh_out, float nominal_kwh);
+
+// Average consumption since new in kWh/100 km, one decimal: the energy out of the battery without the part that
+// recuperation put back, per distance. It covers everything the battery supplied (driving, heating, standing), but no
+// charging losses. False if a value is missing (< 0) or the odometer has no value.
+bool VWeGolfBmsConsumption(float kwh_out, float share_regen, float odometer_km, float& kwh_per_100km);
 
 #endif  // __VWEGOLF_BMS_H__

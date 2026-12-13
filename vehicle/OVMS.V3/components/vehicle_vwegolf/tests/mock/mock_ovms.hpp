@@ -174,6 +174,10 @@ static constexpr int Percentage = 0;
 static constexpr int AmpHours = 0;
 static constexpr int Volts = 0;
 static constexpr int kW = 0;
+static constexpr int Hours = 0;
+static constexpr int kWhP100K = 0;
+static constexpr int Other = 0;
+using metric_unit_t = int;
 
 struct CAN_frame_t {
     canbus*    origin   = nullptr;
@@ -302,6 +306,10 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_bat_range_ideal      = new OvmsMetricFloat("ms_v_bat_range_ideal");
     OvmsMetricFloat*  ms_v_bat_energy_used      = new OvmsMetricFloat("ms_v_bat_energy_used");
     OvmsMetricFloat*  ms_v_bat_energy_recd      = new OvmsMetricFloat("ms_v_bat_energy_recd");
+    OvmsMetricFloat*  ms_v_bat_energy_used_total  = new OvmsMetricFloat("ms_v_bat_energy_used_total");
+    OvmsMetricFloat*  ms_v_bat_energy_recd_total  = new OvmsMetricFloat("ms_v_bat_energy_recd_total");
+    OvmsMetricFloat*  ms_v_bat_coulomb_used_total = new OvmsMetricFloat("ms_v_bat_coulomb_used_total");
+    OvmsMetricFloat*  ms_v_bat_coulomb_recd_total = new OvmsMetricFloat("ms_v_bat_coulomb_recd_total");
     // Position / speed
     OvmsMetricFloat*  ms_v_pos_speed            = new OvmsMetricFloat("ms_v_pos_speed");
     OvmsMetricFloat*  ms_v_pos_odometer         = new OvmsMetricFloat("ms_v_pos_odometer");

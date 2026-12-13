@@ -59,6 +59,15 @@ static const std::string k74cb = hex(
 static const std::string kNoPrecise = k74cb + hex("51 E0 FF FE");  // as the car answers today
 static const std::string kPrecise   = k74cb + hex("51 E0 3A 34");  // 14900 -> 93.7 %
 
+// Lifetime counters from the same car and day.
+static const std::string k1e32 = hex("1E 32 01 90 66 17 FE 6F 82 C8 08 5D 5F AC F7 DC BF 33");
+static const std::string k74ce = hex("74 CE 06 2C 80 00 00 00 00 00 39 00 02 00 00");
+static const std::string k74cf = hex("74 CF 08 00 70 F6 7E 00 26 8B 7D 02 D6 B4 F3 00 F1 D4 14 02 50 F3 F7 00 CB 05 C6 "
+                                     "00 16 EF B0 00 07 DD A0");
+static const std::string k74d0 = hex("74 D0 07 00 78 A2 D7 00 4C D3 8D 00 09 F8 F0 00 20 32 99 00 00 17 70 00 01 82 83 "
+                                     "00 00 09 CE");
+static const std::string kAll = kNoPrecise + hex("74 48 04") + k1e32 + k74ce + k74cf + k74d0;
+
 static bool near(double a, double b, double eps = 0.05) { return fabs(a - b) < eps; }
 
 namespace {
@@ -179,6 +188,126 @@ static void test_health_decoder() {
           "one cell group 0 Ah: implausible");
 }
 
+static bool parse(const std::string& s, VWeGolfBmsHealth& h) {
+    return VWeGolfBmsParseHealth((const uint8_t*)s.data(), s.size(), h);
+}
+
+static void test_counters_decoder() {
+    printf("\ntest_counters_decoder\n");
+    VWeGolfBmsHealth h;
+    CHECK(kAll.size() == 198 && parse(kAll, h), "full reply: 198 bytes, understood");
+    CHECK(near(h.energy.kwh_in, 16350.45, 0.01) && near(h.energy.kwh_out, 15906.67, 0.01), "16350.45 / 15906.67 kWh");
+    CHECK(near(h.energy.ah_in, 47769.4) && near(h.energy.ah_out, 47780.2), "47769.4 / 47780.2 Ah");
+    CHECK(h.energy.kwh_in_steps == 0x085D5FAC, "raw energy counter");
+    CHECK(h.contactor_hv == 11392 && h.contactor_ccs == 57, "contactors 11392 / 57");
+    CHECK(near(h.share_regen, 15.5, 0.001) && near(h.share_ac, 81.4, 0.001) && near(h.share_ccs, 3.2, 0.001),
+          "energy from recuperation 15.5 %, AC 81.4 %, CCS 3.2 %");
+    CHECK(near(h.hours_ac, 5861.4, 0.001) && near(h.hours_dc, 16.7, 0.001), "charged 5861.4 h AC, 16.7 h DC");
+    CHECK(h.has_mode && h.mode == 4 && h.has_precise, "the other values are still found");
+
+    float c = -1;
+    CHECK(near(VWeGolfBmsCycles(15906.67f, 35.8f), 444.3, 0.001) && VWeGolfBmsCycles(15906.67f, 0) == 0,
+          "444.3 cycles of 35.8 kWh; none without a capacity");
+    CHECK(VWeGolfBmsConsumption(h.energy.kwh_out, h.share_regen, 79595, c) && near(c, 16.9, 0.001),
+          "average 16.9 kWh/100 km at 79595 km");
+    CHECK(!VWeGolfBmsConsumption(-1, 15.5f, 79595, c) && !VWeGolfBmsConsumption(15906, -1, 79595, c) &&
+              !VWeGolfBmsConsumption(15906, 15.5f, 0, c) && !VWeGolfBmsConsumption(15906, 15.5f, 1045874, c),
+          "no average without the energy, the share or the odometer (1045874 = no value)");
+
+    parse(kNoPrecise + k74cf, h);
+    CHECK(near(h.share_ac, 81.4, 0.001) && h.energy.kwh_in < 0 && h.contactor_hv < 0 && h.hours_ac < 0,
+          "DIDs left out of the reply: no value, the rest is used");
+    CHECK(parse(kAll.substr(0, kAll.size() - 1), h) && h.hours_ac < 0 && h.share_regen > 0,
+          "cut off inside 74D0: only that one is missing");
+    CHECK(parse(kNoPrecise + hex("12 34 56") + k1e32, h) && h.energy.kwh_in < 0, "unknown DID: stops there");
+
+    parse(kNoPrecise + hex("1E 32") + std::string(16, (char)0xFF) + hex("74 CE") + std::string(13, (char)0xFF) +
+              hex("74 CF") + std::string(33, (char)0xFF) + hex("74 D0") + std::string(29, (char)0xFF), h);
+    CHECK(h.energy.kwh_in < 0 && h.energy.kwh_out < 0 && h.energy.ah_in < 0 && h.energy.ah_out < 0, "1E32 FF: no values");
+    CHECK(h.contactor_hv < 0 && h.contactor_ccs < 0 && h.share_regen < 0 && h.share_ac < 0 && h.share_ccs < 0 &&
+              h.hours_ac < 0 && h.hours_dc < 0, "74CE / 74CF / 74D0 FF: no values");
+    parse(kNoPrecise + hex("1E 32 7F FF FF FF 80 00 00 00 7F FF FF FF 80 00 00 00"), h);
+    CHECK(h.energy.kwh_in < 0 && h.energy.kwh_out < 0 && h.energy.ah_in < 0 && h.energy.ah_out < 0,
+          "largest / smallest number: no values");
+    parse(kNoPrecise + hex("1E 32 00 00 00 00 01 90 66 17 08 5D 5F AC 00 00 00 00"), h);
+    CHECK(h.energy.ah_in < 0 && h.energy.ah_out < 0 && h.energy.kwh_out < 0 && near(h.energy.kwh_in, 16350.45, 0.01),
+          "zero or wrong sign: dropped one by one");
+    std::string no_ccs = k74cf;
+    for (int i = 0; i < 4; i++) no_ccs[2 + 29 + i] = (char)0xFF;
+    parse(kNoPrecise + no_ccs, h);
+    CHECK(near(h.share_regen, 16.0, 0.001) && near(h.share_ac, 84.0, 0.001) && h.share_ccs < 0,
+          "no CCS counter: the other shares without it");
+    std::string no_ac = k74cf;
+    for (int i = 0; i < 4; i++) no_ac[2 + 21 + i] = (char)0xFF;
+    parse(kNoPrecise + no_ac, h);
+    CHECK(h.share_regen < 0 && h.share_ac < 0 && h.share_ccs < 0, "no AC counter: no shares (they would be wrong)");
+    parse(kNoPrecise + hex("74 CF") + std::string(33, 0), h);
+    CHECK(h.share_regen < 0, "no energy at all: no shares");
+}
+
+static void test_counters_apply() {
+    printf("\ntest_counters_apply\n");
+    auto status = [](Rig& r) {
+        OvmsWriter w;
+        r.v->test_obd_status_cmd(&w);
+        return w.out;
+    };
+    auto num = [](const char* name) { return g_metrics.numbers.count(name) ? g_metrics.numbers[name] : -999; };
+    {
+        Rig r;
+        CHECK(num("xvg.b.cycles") == -999 && num("xvg.b.contactor.hv") == -999 &&
+                  num("xvg.b.energy.share.ac") == -999, "undefined until read");
+        CHECK(status(r).find("Counters:        not read yet") != std::string::npos, "status: not read yet");
+        g_metrics.numbers["ms_v_pos_odometer"] = 79595;
+        r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+        r.answer(kAll);
+        CHECK(near(num("ms_v_bat_energy_recd_total"), 16350.45) && near(num("ms_v_bat_energy_used_total"), 15906.67) &&
+                  near(num("ms_v_bat_coulomb_recd_total"), 47769.4) && near(num("ms_v_bat_coulomb_used_total"), 47780.2),
+              "v.b.energy / coulomb totals, all positive");
+        CHECK(near(num("xvg.b.cycles"), 444.3, 0.01) && near(num("xvg.b.consumption.avg"), 16.9, 0.01),
+              "444.3 cycles, 16.9 kWh/100 km");
+        CHECK(near(num("xvg.b.energy.share.regen"), 15.5, 0.01) && near(num("xvg.b.energy.share.ac"), 81.4, 0.01) &&
+                  near(num("xvg.b.energy.share.ccs"), 3.2, 0.01), "shares");
+        CHECK(near(num("xvg.b.time.charged.ac"), 5861.4, 0.01) && near(num("xvg.b.time.charged.dc"), 16.7, 0.01) &&
+                  num("xvg.b.contactor.hv") == 11392 && num("xvg.b.contactor.ccs") == 57, "hours and contactors");
+        CHECK(near(num("ms_v_bat_cac"), 98.5) && near(num("xvg.b.soh.vw"), 88.7), "battery health as before");
+        CHECK(status(r).find("Counters:        16350 kWh in, 15907 kWh out, 444 cycles") != std::string::npos,
+              "status line");
+
+        // Later read without the counters: the values stay.
+        r.unplug();
+        vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+        r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+        r.answer(kNoPrecise);
+        CHECK(near(num("xvg.b.energy.share.ac"), 81.4, 0.01) && near(num("xvg.b.cycles"), 444.3, 0.01) &&
+                  status(r).find("Last read failed") == std::string::npos,
+              "a reply without the counters is no failure and changes none of them");
+    }
+    {
+        Rig r;  // no odometer yet
+        r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+        r.answer(kAll);
+        CHECK(num("xvg.b.consumption.avg") == -999 && near(num("xvg.b.cycles"), 444.3, 0.01),
+              "odometer not known: no average consumption");
+    }
+    {
+        Rig r("");  // variant unknown and a capacity that proves nothing
+        std::string worn = kAll;
+        worn[0] = 0x1C;  // 72.90 Ah
+        worn[1] = 0x7A;
+        r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+        r.answer(worn);
+        CHECK(num("xvg.b.cycles") == -999 && near(num("ms_v_bat_energy_used_total"), 15906.67),
+              "battery variant unknown: no cycles");
+        CHECK(status(r).find("Counters:        16350 kWh in, 15907 kWh out\n") != std::string::npos, "status without them");
+        MyConfig.SetParamValue("xvg", "variant", "300");
+        OvmsConfigParam p{"xvg"};
+        r.v->ConfigChanged(&p);
+        r.sec(&kChgOn, 2);
+        CHECK(near(num("xvg.b.cycles"), 444.3, 0.01), "variant set later: cycles follow");
+    }
+}
+
 static void test_health_implausible() {
     printf("\ntest_health_implausible\n");
     Rig r("");  // variant unknown: an implausible read must not prove a 300
@@ -270,8 +399,8 @@ static void test_health_auto_read() {
     auto q = r.request();
     CHECK(q != nullptr && r.requests() == 1, "CHARGING 5 min: one request queued");
     CHECK(q && q->txid == 0x7E5 && q->rxid == 0x7ED && q->type == 0x22 && q->pid == 0x74CB &&
-          q->request == hex("51 E0 74 48") && q->pollbus == 1 && q->retry_fail == 0,
-          "request: BMS 0x7E5 -> 0x7ED, 22 74CB 51E0 7448, can1, no poller retries");
+          q->request == hex("51 E0 74 48 1E 32 74 CE 74 CF 74 D0") && q->pollbus == 1 && q->retry_fail == 0,
+          "request: BMS 0x7E5 -> 0x7ED, 22 74CB 51E0 7448 1E32 74CE 74CF 74D0, can1, no poller retries");
     r.sec(&kChgOn, 5);
     CHECK(r.requests() == 1, "nothing more while it is in flight");
 
@@ -724,6 +853,8 @@ static void test_health_status() {
 
 void test_health_all() {
     test_health_decoder();
+    test_counters_decoder();
+    test_counters_apply();
     test_health_auto_read();
     test_health_interval();
     test_health_session_rules();

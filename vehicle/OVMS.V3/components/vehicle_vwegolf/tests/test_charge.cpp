@@ -148,6 +148,10 @@ struct Rig {
     int sets_seen = 0;
     uint32_t next_poll = 0;
     bool gateway = true;
+    // The BMS's energy counter (1E32): runs with the real battery power, whatever the single readings show.
+    double counter_kwh = 16439.5771;
+    double counter_kw = 1.5446;        // kPack
+    bool counter_answers = true;
 
     explicit Rig(bool enable = true, bool keep_metrics = false) {
         if (!keep_metrics) g_metrics = MetricStore{};
@@ -185,6 +189,16 @@ struct Rig {
     void kcan(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan3(&c); }
     void can1_rx(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan1(&c); }
 
+    static std::string counter_data(double kwh_in) {
+        const uint32_t v[4] = {26385423, (uint32_t)-26393811, (uint32_t)(kwh_in * VWEGOLF_BMS_STEPS_PER_KWH),
+                               (uint32_t)-137285192};  // 48033.2 / 48048.5 Ah, 15994.9 kWh out
+        std::string s;
+        for (uint32_t x : v)
+            for (int shift = 24; shift >= 0; shift -= 8) s.push_back((char)(x >> shift));
+        return s;
+    }
+    void counter_reply() { reply(0x1E32, 0x7ED, counter_data(counter_kwh)); }
+
     // The reply data in frames, as the poller hands it over: 3 bytes in the first frame, then 7 per frame.
     void reply(uint16_t pid, uint32_t rx, const std::string& data) {
         size_t pos = 0;
@@ -219,6 +233,7 @@ struct Rig {
             v->IncomingPollTxCallback(job, true);
             if (e.pid == 0x7448) reply(0x7448, 0x7ED, hex("04"));
             if (e.pid == 0x1E3B) reply(0x1E3B, 0x7ED, pack_reply);
+            if (e.pid == 0x1E32 && counter_answers) counter_reply();
             if (e.pid == 0x41FB) reply(0x41FB, 0x7AE, charger_reply);
             if (e.pid == 0x1DD6) reply(0x1DD6, 0x7CF, mgr_reply);
         }
@@ -227,6 +242,7 @@ struct Rig {
     void sec(int n = 1, const CAN_frame_t& chg = kChgOn) {
         for (int i = 0; i < n; i++) {
             g_tick_count += 1000;
+            if (chg.data.u8[1] == 0xF0) counter_kwh += counter_kw / 3600;  // charging
             kcan(kPack5A);
             kcan(chg);
             if (gateway && base()->m_can1 && can1.m_mode == CAN_MODE_ACTIVE) can1_rx(kGateway);
@@ -259,8 +275,8 @@ static void test_charge_mains_values() {
     CHECK(g_metrics.strings["xvg.c.source"] == "pack", "source pack");
     CHECK(r.status().find("Mains:           no current reading") != std::string::npos, "status: no reading yet");
     r.sec(20);
-    CHECK(r.entries() == 3, "three requests in the list");
-    if (r.entries() != 3) return;  // the checks below read it
+    CHECK(r.entries() == 4, "four requests in the list");
+    if (r.entries() != 4) return;  // the checks below read it
     const OvmsPoller::poll_pid_t* p = r.list();
     CHECK(p[0].txmoduleid == 0x7E5 && p[0].pid == 0x1E3B && p[0].args.datalen == 4 && p[0].args.data[0] == 0x1E &&
               p[0].args.data[1] == 0x3D && p[0].args.data[2] == 0x74 && p[0].args.data[3] == 0x48,
@@ -274,6 +290,9 @@ static void test_charge_mains_values() {
           "charge manager: 22 1DD6 1DDA");
     CHECK(p[1].polltime[2] == 60 && p[1].polltime[0] == 0 && p[1].polltime[1] == 0 && p[1].polltime[3] == 0,
           "charger only while charging, every 60 s");
+    CHECK(p[3].txmoduleid == 0x7E5 && p[3].rxmoduleid == 0x7ED && p[3].pid == 0x1E32 && p[3].args.datalen == 0 &&
+              p[3].polltime[2] == 60 && p[3].polltime[3] == 0,
+          "energy counter: 22 1E32, every 60 s while charging");
 
     CHECK(near(num("ms_v_charge_voltage"), 240) && near(num("ms_v_charge_current"), 7.3) &&
               near(num("ms_v_charge_power"), 1.752),
@@ -293,7 +312,7 @@ static void test_charge_mains_values() {
     CHECK(st.find("Pause:           none") != std::string::npos, "the replies are no other tester");
 
     r.sec(120);
-    CHECK(r.count(0x744) == 3 && r.count(0x7E5) == 3 && r.count(0x765) == 3, "one request each per minute");
+    CHECK(r.count(0x744) == 3 && r.count(0x7E5) == 6 && r.count(0x765) == 3, "one request each per minute");
 
     r.kcan(kModeOff);
     r.sec(1, kChgOff);
@@ -371,6 +390,125 @@ static void test_charge_energy() {
     CHECK(near(num("ms_v_charge_kwh") - batt, 1.716 / 6, 0.03), "battery energy goes on with 0x191");
 }
 
+static void test_charge_energy_counter() {
+    printf("\ntest_charge_energy_counter\n");
+    {
+        // The load changes between the readings (climate on): the battery gets less than the readings show.
+        Rig r;
+        r.charge(45);
+        const double start = num("ms_v_charge_kwh"), counter = r.counter_kwh;
+        r.counter_kw = 1.0;
+        r.sec(1800);
+        CHECK(near(num("ms_v_charge_kwh") - start, r.counter_kwh - counter, 0.03),
+              "energy follows the BMS's counter, not the single power readings");
+        CHECK(near(num("ms_v_bat_energy_recd_total"), r.counter_kwh, 0.03) &&
+                  near(num("ms_v_bat_energy_used_total"), 15994.9, 0.1) &&
+                  near(num("ms_v_bat_coulomb_recd_total"), 48033.2, 0.1) &&
+                  near(num("ms_v_bat_coulomb_used_total"), 48048.5, 0.1),
+              "the totals are kept up to date");
+        const double before = num("ms_v_charge_kwh");
+        r.sec(60);
+        CHECK(near(num("ms_v_charge_kwh") - before, 1.0 / 60, 0.0005), "one minute at 1.0 kW");
+        r.counter_kw = 0;  // the car takes more than it gets: the "in" counter stands still
+        r.sec(60);
+        const double still = num("ms_v_charge_kwh");
+        r.sec(120);
+        CHECK(near(num("ms_v_charge_kwh"), still, 0.0001), "counter stands still: nothing added");
+        r.counter_answers = false;
+        r.sec(90);
+        CHECK(near(num("ms_v_charge_kwh"), still, 0.0001),
+              "one counter reading missed: waits for the next one, no power readings added meanwhile");
+    }
+    {
+        // Requests paused for 10 minutes: 0x191 (1.716 kW) stands in, the next reading corrects it.
+        Rig r;
+        r.charge(45);
+        const double start = num("ms_v_charge_kwh"), counter = r.counter_kwh;
+        r.counter_kw = 1.0;
+        r.sec(120);
+        r.v->test_obd_pause_cmd();
+        r.sec(100);
+        const double held = num("ms_v_charge_kwh");
+        r.sec(80);
+        CHECK(num("ms_v_charge_kwh") > held + 0.05, "counter too old: 0x191 takes over, also for the time since it");
+        r.sec(420);
+        CHECK(num("ms_v_charge_kwh") - start > (r.counter_kwh - counter) + 0.08, "0x191 alone is too high here");
+        r.v->test_obd_resume_cmd();
+        r.sec(20);
+        CHECK(near(num("ms_v_charge_kwh") - start, r.counter_kwh - counter, 0.03), "the next reading corrects it");
+    }
+    {
+        // A jump of the counter is no energy.
+        Rig r;
+        r.charge(100);
+        const double before = num("ms_v_charge_kwh");
+        r.counter_kwh = 100;
+        r.sec(60);
+        CHECK(near(num("ms_v_charge_kwh") - before, 1.5446 / 60, 0.005), "counter jumps back: estimate for that minute");
+        r.counter_kwh = 20000;
+        r.sec(60);
+        CHECK(near(num("ms_v_charge_kwh") - before, 1.5446 / 30, 0.005), "counter jumps ahead: the same");
+        r.sec(60);
+        CHECK(near(num("ms_v_charge_kwh") - before, 1.5446 / 20, 0.005), "then it counts again");
+    }
+    {
+        // No usable counter: the BMS's current is the next best.
+        Rig r;
+        r.counter_answers = false;
+        r.charge(3600);
+        r.sec(1, kChgOff);
+        CHECK(near(num("ms_v_charge_kwh"), 1.546, 0.004), "no counter: the BMS's power readings");
+        int asked = 0;
+        for (int i = 0; i < r.entries(); i++) asked += r.list()[i].pid == 0x1E32;
+        CHECK(asked == 0, "... and it is not asked again in this charge");
+    }
+    {
+        // Fast DC charging with a power far from the 0x191 frames of this test.
+        Rig r;
+        r.counter_kw = 38;
+        r.charge(45, kModeDc);
+        const double start = num("ms_v_charge_kwh"), counter = r.counter_kwh;
+        r.sec(1200);
+        CHECK(near(num("ms_v_charge_kwh") - start, r.counter_kwh - counter, 0.7), "DC charging at 38 kW counted");
+    }
+    {
+        // Charge end: the time since the last reading is added, a late reply changes only the totals.
+        Rig r;
+        r.charge(45);
+        const double start = num("ms_v_charge_kwh"), counter = r.counter_kwh;
+        r.counter_kw = 6.6;
+        r.sec(640);
+        r.sec(1, kChgOff);
+        const double end = num("ms_v_charge_kwh");
+        CHECK(near(end - start, r.counter_kwh - counter, 0.02), "up to the end of the charge");
+        r.counter_kwh += 1;
+        r.counter_reply();
+        CHECK(num("ms_v_charge_kwh") == end && near(num("ms_v_bat_energy_recd_total"), r.counter_kwh, 0.01),
+              "late reply: totals only");
+        r.counter_kwh += 0.5;  // recuperation while driving
+        r.sec(900, kChgOff);
+        r.charge(60);
+        CHECK(num("ms_v_charge_kwh") < 0.12, "the next charge starts from zero, not from the last reading");
+    }
+}
+
+static void test_charge_totals_two_readers() {
+    printf("\ntest_charge_totals_two_readers\n");
+    Rig r;
+    r.charge(VWEGOLF_STATE_ENTRY_SECS + VWEGOLF_HEALTH_CHARGING_SECS + 2);
+    auto it = r.base()->m_test_poll_requests.find("!v.xvg.health");
+    CHECK(it != r.base()->m_test_poll_requests.end(), "battery health read during the charge");
+    if (it == r.base()->m_test_poll_requests.end()) return;
+    auto q = std::dynamic_pointer_cast<OvmsPoller::OnceOffPoll>(it->second);
+    r.base()->m_test_poll_requests.erase(it);
+    const double total = num("ms_v_bat_energy_recd_total");
+    const std::string older = hex("26 7A 00 58") + std::string(88, (char)0xA6) + hex("1E 32") + r.counter_data(16000);
+    q->Succeed(older);
+    r.sec();
+    CHECK(near(num("ms_v_bat_cac"), 98.5), "its values are used");
+    CHECK(num("ms_v_bat_energy_recd_total") >= total, "... but the totals never go back to its older reading");
+}
+
 static void test_charge_energy_restart() {
     printf("\ntest_charge_energy_restart\n");
     {
@@ -395,11 +533,12 @@ static void test_charge_dc() {
     {
         Rig r;
         r.charge(600, kModeDc);
-        CHECK(r.entries() == 1 && r.list()[0].pid == 0x7448, "DC charging: only the BMS mode, as before");
+        CHECK(r.entries() == 2 && r.list()[0].pid == 0x7448 && r.list()[1].pid == 0x1E32,
+              "DC charging: only the BMS mode and its energy counter");
         CHECK(r.count(0x744) == 0 && r.count(0x765) == 0, "no request to the charger units");
         CHECK(near(num("ms_v_charge_current"), 5) && g_metrics.strings["xvg.c.source"] == "pack", "battery side");
-        CHECK(near(num("ms_v_charge_kwh"), 1.716 / 6, 0.01) && !defined("ms_v_charge_kwh_grid"),
-              "energy into the battery from 0x191, mains energy undefined (not 0)");
+        CHECK(near(num("ms_v_charge_kwh"), 1.5446 / 6, 0.03) && !defined("ms_v_charge_kwh_grid"),
+              "energy into the battery known, mains energy undefined (not 0)");
         CHECK(r.status().find("not available (DC charging)") != std::string::npos, "status: DC charging");
     }
     {
@@ -409,7 +548,8 @@ static void test_charge_dc() {
         q.sec(2);
         CHECK(q.count(0x744) == 1 && q.list() == nullptr, "charge manager reports DC: list removed at once");
         q.sec(70);
-        CHECK(q.entries() == 1 && q.list()[0].pid == 0x7448, "back to the BMS mode alone");
+        CHECK(q.entries() == 2 && q.list()[0].pid == 0x7448 && q.list()[1].pid == 0x1E32,
+              "back to the BMS mode and its energy counter");
     }
 }
 
@@ -420,19 +560,19 @@ static void test_charge_modes() {
         r.charge(40);
         r.kcan(kModeAcCond);
         r.sec(300);
-        CHECK(r.entries() == 3 && r.count(0x744) == 6, "AC + conditioning: the charger is read on, without a gap");
+        CHECK(r.entries() == 4 && r.count(0x744) == 6, "AC + conditioning: the charger is read on, without a gap");
         CHECK(g_metrics.strings["xvg.c.source"] == "mains" && near(num("ms_v_charge_current"), 7.3), "mains side");
     }
     {
         Rig r;
         r.charge(60, kModeDcCond);
-        CHECK(r.entries() == 1 && r.count(0x744) == 0, "DC + conditioning: as DC");
+        CHECK(r.entries() == 2 && r.count(0x744) == 0, "DC + conditioning: as DC");
         CHECK(r.status().find("not available (DC charging)") != std::string::npos, "status: DC charging");
     }
     {
         Rig r;
         r.charge(60, kModeCond);
-        CHECK(r.entries() == 1 && r.count(0x744) == 0, "conditioning alone (from the battery): charger not read");
+        CHECK(r.entries() == 2 && r.count(0x744) == 0, "conditioning alone (from the battery): charger not read");
     }
 }
 
@@ -462,7 +602,7 @@ static void test_charge_silent_units() {
         CHECK(r.count(0x744) == 3, "charger asked 3 times without a reply");
         r.sec(300);
         CHECK(r.count(0x744) == 3 && !r.polls(0x744), "not asked again");
-        CHECK(r.polls(0x7E5) && r.polls(0x765) && r.entries() == 2, "the others go on");
+        CHECK(r.polls(0x7E5) && r.polls(0x765) && r.entries() == 3, "the others go on");
         CHECK(near(num("ms_v_charge_current"), 5) && g_metrics.strings["xvg.c.source"] == "pack", "battery side");
         CHECK(r.status().find("no reply from the charger") != std::string::npos, "status says why");
         r.kcan(kModeOff);
@@ -476,7 +616,7 @@ static void test_charge_silent_units() {
         q.pack_reply = "";
         q.charge(40);
         q.sec(300);
-        CHECK(q.entries() == 3 && q.list()[0].pid == 0x7448, "BMS silent on the combined request: plain mode request");
+        CHECK(q.entries() == 4 && q.list()[0].pid == 0x7448, "BMS silent on the combined request: plain mode request");
         CHECK(near(num("ms_v_charge_current"), 7.3) && !defined("ms_v_charge_efficiency"), "mains side, no efficiency");
     }
 }
@@ -494,12 +634,12 @@ static void test_charge_gating() {
         Rig r;
         r.sec(2, kChgOff);
         r.sec(60);  // no ChargeState heard yet
-        CHECK(r.entries() == 1 && r.count(0x744) == 0, "charge mode unknown: only the BMS mode");
+        CHECK(r.entries() == 2 && r.count(0x744) == 0, "charge mode unknown: only the BMS mode and energy counter");
         r.kcan(kModeAc);
         r.sec(1);
         CHECK(r.list() == nullptr, "mode AC: old list removed");
         r.sec(60);
-        CHECK(r.entries() == 3 && near(num("ms_v_charge_current"), 7.3), "new list within a minute");
+        CHECK(r.entries() == 4 && near(num("ms_v_charge_current"), 7.3), "new list within a minute");
     }
     {
         Rig r;
@@ -525,6 +665,8 @@ void test_charge_all() {
     test_charge_mains_values();
     test_charge_fallback();
     test_charge_energy();
+    test_charge_energy_counter();
+    test_charge_totals_two_readers();
     test_charge_energy_restart();
     test_charge_dc();
     test_charge_modes();
