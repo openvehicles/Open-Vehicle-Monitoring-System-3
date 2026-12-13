@@ -160,7 +160,10 @@ Furthermore to make it compatible with climate control:
 * Enabling climate control while plugged in will cause the car to start charging again
 * To avoid climate preconditioning from starting when using the charge start command while unplugged the flag "climatise on battery" is cleared
 
-Charge current limit only supports a few set values: 5A, 10A, 13A or 32A (= Max)
+Charge current limit accepts any whole amp value from 2A to 32A (32A = Max). The car's own screen only
+offers 5A, 10A, 13A and Max and shows any other value as 10A (display only); the car charges with the
+value that was set. 2A, 5A, 10A, 13A and Max have been tested on the car. 2A is the lowest value that
+charges steadily: at 1A the car keeps stopping and restarting the charge.
 
 -------------------------
 Climate and Charge Status
@@ -181,7 +184,7 @@ Metric                              Meaning
 ``xvg.v.env.heated_rear_window``    Rear window heating running in a remote session
 ``xvg.v.c.bcu.mode``                Charge mode: ``off``, ``AC``, ``DC``, ``conditioning`` …
 ``xvg.v.c.bcu.state``               Charge state: ``idle``, ``running``, ``completed``, ``aborted: <reason>`` …
-``xvg.v.c.bcu.remaining``           Remaining charge time in minutes, by the minute (-1 = none)
+``xvg.v.c.bcu.remaining``           Remaining charge time in minutes, in 5-minute steps (-1 = none)
 ``xvg.v.c.bcu.startreason``         What started the charge: ``timer 1`` … ``timer 4``, ``immediately`` …
 ``xvg.v.c.bcu.raw``                 The car's charge status bytes, for diagnosis
 ``xvg.v.c.plug.state``              ``plugged`` / ``unplugged``
@@ -201,3 +204,7 @@ Metric                              Meaning
 * Alerts: ``xvg.climate`` when remote climate or seat / window heating stops or does not start for a reason (sent
   only if it does not run again within 15 s, and not when the driver switches the car on or opens it);
   ``xvg.charge`` when charging is aborted or the charge port lock reports an error
+* When the battery control unit rejects a command, the failure alert and the command's output give the car's
+  error code. Codes seen on the car also get a name: "start refused, charge plug not locked (error 0x42)" was
+  sent for a charge start with the charge cable unplugged, and with it plugged in but not locked. Any other code
+  reads "unknown error (error 0xNN)"

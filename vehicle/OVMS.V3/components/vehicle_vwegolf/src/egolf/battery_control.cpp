@@ -253,7 +253,8 @@ const ValueName kChargeStates[] = {
 };
 // ChargeState byte 8 high nibble, DSI numbering.
 const ValueName kChargeStartReasons[] = {
-  {0, "init"},  // [WIRE: every reading with no charge running]
+  {0, "none"},  // [WIRE: no charge started; also briefly while a charge ran, as one start reason
+                 //  replaced another]
   {1, "timer 1"},  // [WIRE: charge for departure timer 1]
   {2, "timer 2"},  // [WIRE: charges for departure timer 2]
   {3, "timer 3"},  // [WIRE: 0x31 while departure timer 3 was set in the car]
@@ -316,6 +317,14 @@ size_t plugSupplyName(uint8_t v, char* out, size_t cap) {
 }
 size_t plugStateName(uint8_t v, char* out, size_t cap) {
   return nameOf(kPlugStates, VWE_N(kPlugStates), v, out, cap);
+}
+size_t bapErrorName(uint8_t v, char* out, size_t cap) {
+  static const ValueName kBapErrors[] = {
+    {ERR_START_REFUSED, "start refused, charge plug not locked"},  // [WIRE]
+  };
+  for (const auto& e : kBapErrors)
+    if (e.value == v) return appendf(out, cap, 0, "%s%s", e.name, "");
+  return appendf(out, cap, 0, "%s%s", "unknown error", "");
 }
 
 #undef VWE_N
