@@ -1,6 +1,11 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- VW e-Golf: remote climate, charge start / stop and charge current commands run one at a time. A
+    command sent while another is still running is refused with an alert on xvg.climate /
+    xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
+    re-arming the car's profile under the running one. A command that times out while the car still
+    reports it as processing says so in its failure alert.
 - VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
     failure alert and the log, e.g. "rejected by the battery control unit: start refused, charge
     plug not locked (error 0x42)" for a charge start with the cable unplugged or not locked; codes
