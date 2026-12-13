@@ -223,7 +223,7 @@ struct OvmsMetric {
     std::string name;
     explicit OvmsMetric(const char* n) : name(n) { mock_metric_registry()[name] = this; }
     // Real: (name, autostale, units, persist); a metric made this way stays undefined until set.
-    OvmsMetric(const char* n, int /*autostale*/, int /*units*/, bool /*persist*/ = false) : OvmsMetric(n) {}
+    OvmsMetric(const char* n, int /*autostale*/, int /*units*/ = 0, bool /*persist*/ = false) : OvmsMetric(n) {}
     bool IsDefined() const          { return g_metrics.numbers.count(name) != 0; }
     void SetValue(T v)              {
         g_metrics.numbers[name] = static_cast<double>(v);
@@ -306,6 +306,10 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_bat_range_ideal      = new OvmsMetricFloat("ms_v_bat_range_ideal");
     OvmsMetricFloat*  ms_v_bat_energy_used      = new OvmsMetricFloat("ms_v_bat_energy_used");
     OvmsMetricFloat*  ms_v_bat_energy_recd      = new OvmsMetricFloat("ms_v_bat_energy_recd");
+    OvmsMetricFloat*  ms_v_bat_pack_vmin          = new OvmsMetricFloat("ms_v_bat_pack_vmin");
+    OvmsMetricFloat*  ms_v_bat_pack_vmax          = new OvmsMetricFloat("ms_v_bat_pack_vmax");
+    OvmsMetricFloat*  ms_v_bat_pack_tmin          = new OvmsMetricFloat("ms_v_bat_pack_tmin");
+    OvmsMetricFloat*  ms_v_bat_pack_tmax          = new OvmsMetricFloat("ms_v_bat_pack_tmax");
     OvmsMetricFloat*  ms_v_bat_energy_used_total  = new OvmsMetricFloat("ms_v_bat_energy_used_total");
     OvmsMetricFloat*  ms_v_bat_energy_recd_total  = new OvmsMetricFloat("ms_v_bat_energy_recd_total");
     OvmsMetricFloat*  ms_v_bat_coulomb_used_total = new OvmsMetricFloat("ms_v_bat_coulomb_used_total");
@@ -646,9 +650,11 @@ struct OvmsVehicle {
     // yet calls its fail callback with POLLSINGLE_TIMEOUT (OnceOffPoll::Removing).
     std::map<std::string, std::shared_ptr<OvmsPoller::PollSeriesEntry>> m_test_poll_requests;
     int m_test_poll_request_count = 0;
+    std::map<std::string, int> m_test_poll_request_names;  // how often each was queued
     void PollRequest(canbus*, const std::string& name, const std::shared_ptr<OvmsPoller::PollSeriesEntry>& series) {
         m_test_poll_requests[name] = series;
         m_test_poll_request_count++;
+        m_test_poll_request_names[name]++;
     }
     bool m_test_remove_fails = false;  // real: RemovePollRequest gives up if it can't lock the poller in 3 s
     void RemovePollRequest(canbus*, const std::string& name) {
@@ -659,6 +665,51 @@ struct OvmsVehicle {
         m_test_poll_requests.erase(it);
         if (once) once->Fail(POLLSINGLE_TIMEOUT);
     }
+    // Battery cell functions (subset): a set is published once every value arrived since the last restart; values
+    // outside the limits are ignored, so such a set never completes.
+    struct BmsSet {
+        std::vector<float> values;
+        std::vector<bool> seen;
+        float low = -1e9f, high = 1e9f;
+        int sets = 0;  // complete sets
+        void Arrange(int n) { values.assign(n, 0); seen.assign(n, false); }
+        void Restart() { seen.assign(seen.size(), false); }
+        void Set(int i, float v, const char* metric, OvmsMetricFloat* min, OvmsMetricFloat* max) {
+            if (i < 0 || i >= (int)values.size() || v < low || v > high) return;
+            values[i] = v;
+            seen[i] = true;
+            for (bool s : seen) if (!s) return;
+            g_metrics.vectors[metric] = std::vector<double>(values.begin(), values.end());
+            // As the framework: 0 means "not set yet" (so a value of exactly 0 is lost).
+            float lo = 0, hi = 0;
+            for (float x : values) {
+                if (lo == 0 || x < lo) lo = x;
+                if (hi == 0 || x > hi) hi = x;
+            }
+            min->SetValue(lo);
+            max->SetValue(hi);
+            sets++;
+            Restart();
+        }
+    };
+    BmsSet m_test_bms_v, m_test_bms_t;
+    void BmsSetCellArrangementVoltage(int readings, int) { m_test_bms_v.Arrange(readings); }
+    void BmsSetCellArrangementTemperature(int readings, int) { m_test_bms_t.Arrange(readings); }
+    void BmsSetCellLimitsVoltage(float min, float max) { m_test_bms_v.low = min; m_test_bms_v.high = max; }
+    void BmsSetCellLimitsTemperature(float min, float max) { m_test_bms_t.low = min; m_test_bms_t.high = max; }
+    void BmsSetCellDefaultThresholdsVoltage(float, float, float = -1, float = -1) {}
+    void BmsSetCellDefaultThresholdsTemperature(float, float) {}
+    void BmsRestartCellVoltages() { m_test_bms_v.Restart(); }
+    void BmsRestartCellTemperatures() { m_test_bms_t.Restart(); }
+    void BmsSetCellVoltage(int i, float v) {
+        m_test_bms_v.Set(i, v, "ms_v_bat_cell_voltage", StandardMetrics.ms_v_bat_pack_vmin,
+                         StandardMetrics.ms_v_bat_pack_vmax);
+    }
+    void BmsSetCellTemperature(int i, float v) {
+        m_test_bms_t.Set(i, v, "ms_v_bat_cell_temp", StandardMetrics.ms_v_bat_pack_tmin,
+                         StandardMetrics.ms_v_bat_pack_tmax);
+    }
+
     uint8_t m_test_septime = 25;  // real default: 25 ms
     void PollSetResponseSeparationTime(uint8_t septime) { m_test_septime = septime; }
     virtual void PollerStateTicker(canbus*) {}

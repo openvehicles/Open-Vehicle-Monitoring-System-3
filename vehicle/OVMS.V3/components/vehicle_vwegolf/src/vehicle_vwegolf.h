@@ -32,6 +32,9 @@
 #include "ovms_log.h"
 #include "ovms_metrics.h"
 #include "vehicle.h"
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+#include "ovms_webserver.h"
+#endif
 #include "vehicle_vwegolf_bat_ctrl.h"  // BatteryControl: remote climate + charge (self-contained)
 #include "egolf/variant.h"             // battery variant 190 / 300
 #include "egolf/bms.h"                 // battery health values, lifetime counters
@@ -63,7 +66,7 @@
 #define VWEGOLF_WAKE_ANSWER_MS 3000
 
 // OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp). Opt-in (config xvg obd.enable, default no), read-only
-// UDS. can1 is started only while the car is CHARGING or ON and stopped again afterwards.
+// UDS. can1 is started only while the car is CHARGING, or for `xvg obd read`, and stopped again afterwards.
 // Send gate: a request is sent only if a KCAN or FCAN frame and a gateway frame on can1 arrived this recently.
 #define VWEGOLF_OBD_GATE_MS 1000
 // After the gate closed, it must be open this many poll rounds (seconds) in a row before requests resume.
@@ -129,7 +132,11 @@
 #define VWEGOLF_READ_SEND_SECS 20
 // Minimum time between two reads that wake (or hold) the car, from the start of the last one.
 #define VWEGOLF_READ_WAKE_GAP_MS (15 * 60 * 1000)
-// A request without a result after this long is given up (the reply takes well under 1 s).
+// All cell voltages and module temperatures while charging: first with the battery health (after
+// VWEGOLF_HEALTH_CHARGING_SECS), then every 10 min. The framework checks the cells for deviations from the sixth set
+// after a module start on.
+#define VWEGOLF_CELLS_SECS 600
+// A request (or a read of all cells) without a result after this long is given up (the reply takes well under 1 s).
 #define VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS 30000
 // Wall-clock times before this (2024-01-01) mean the clock is not set yet (after a power loss, before GPS or the
 // network set it): the automatic read waits.
@@ -316,9 +323,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
 
     // ---- OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp) ----
     // can1 is the ESP32's own controller. It is started (ACTIVE) only while it is wanted: obd.enable, no
-    // pause, car CHARGING or ON. A stopped can1 keeps its old error flags, and the esp32can bus-off check
-    // would then restart it from them: every stop is followed by ClearStatus(), and ObdTicker1 clears
-    // flags again if they show up while can1 is off.
+    // pause, car CHARGING or a read session (ObdReadAllowsCan1). A stopped can1 keeps its old error flags, and the
+    // esp32can bus-off check would then restart it from them: every stop is followed by ClearStatus(), and ObdTicker1
+    // clears flags again if they show up while can1 is off.
     enum ObdCan1 : uint8_t {
         OBD_CAN1_OFF,       // not started by this code (stopped, or never started)
         OBD_CAN1_SETTLING,  // started, waiting VWEGOLF_OBD_SETTLE_MS and a gateway frame
@@ -412,9 +419,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricFloat* m_socket_ac = nullptr;   // xvg.c.temp.socket.ac
     OvmsMetricFloat* m_socket_dc = nullptr;   // xvg.c.temp.socket.dc
 
-    // `xvg obd read [wake]`: a read session reads everything that is built (today: the battery health request)
-    // once, now. Without `wake` OVMS sends no wake or hold frame: charging, on or awake, it only sends the read
-    // requests on can1 (as the automatic reads do); asleep, the command refuses. With `wake` (not needed while
+    // `xvg obd read [wake]`: a read session reads everything that is built (the battery health request, then all cells
+    // and modules) once, now. Without `wake` OVMS sends no wake or hold frame: charging, on or awake, it only sends
+    // the read requests on can1; asleep, the command refuses. With `wake` (not needed while
     // charging or on): KCAN active -> the car is held awake (wake session) until the reads are done; KCAN idle
     // (asleep, or awake on FCAN only) -> full wake, then the hold; release at the end. The command decides and
     // wakes / holds itself (command task, as `wakeup`), with the guards checked right before; the session then runs
@@ -429,9 +436,13 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     };
     void ObdReadTicker();                 // events task, start of ObdTicker1
     void ObdReadStart(uint8_t request);
-    void ObdReadFinished(const char* result);  // health result of the session's read (events task)
     void ObdReadEnd(const char* result);
-    bool ObdReadAllowsAwake() const { return m_read_phase == READ_RUNNING && m_car_state == VWEGOLF_AWAKE; }
+    void ObdReadHealthDone(const char* result);  // health result of the session's read: the cells follow
+    void ObdReadCellsDone(const char* result);   // cells result: a session waiting for it has its read complete
+    // can1 and requests outside CHARGING: only for a read session, with the car awake or on.
+    bool ObdReadAllowsCan1() const {
+        return m_read_phase == READ_RUNNING && (m_car_state == VWEGOLF_AWAKE || m_car_state == VWEGOLF_ON);
+    }
     volatile uint8_t m_read_request = READ_REQ_NONE;  // command task -> events task
     volatile uint8_t m_read_phase = READ_NONE;        // events task; read by the poller task (gate)
     // The current wake session is held for a read (NM frames past the usual 10 s): set by the command right before it
@@ -442,10 +453,12 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint32_t m_read_wake_ms = 0;         // last time a read woke or held the car (15 min gap; command task)
     const char* m_read_how = "";         // "woken", "car awake", ... (log, status; set by the command)
     uint32_t m_read_first_n = 0;         // first health request number that belongs to this session
-    bool m_read_done = false;            // the session's read has a result (m_read_result)
-    char m_read_result[96] = "";
+    bool m_read_wait_cells = false;      // the session has its health result and waits for the cells
+    uint32_t m_read_first_set = 0;       // first cell set number that belongs to this session
+    bool m_read_done = false;            // the session's read is complete (m_read_result)
+    char m_read_result[208] = "";
     // Last finished session, for `xvg obd status` (another task): fixed buffers.
-    char m_read_last[160] = "";
+    char m_read_last[240] = "";
     uint32_t m_read_last_ms = 0;
 
     // Battery health and lifetime counters: one one-off request to the BMS. ObdHealthTicker (Ticker1,
@@ -461,6 +474,34 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdHealthApply(const std::string& data);
     void ObdCountersApply(const VWeGolfBmsHealth& h);         // lifetime counters of a battery health read
     static void ObdEnergyTotals(const VWeGolfBmsEnergy& e);   // v.b.energy / coulomb.*.total
+
+    // All 88 cell voltages and 27 module temperatures: 15 one-off requests queued at once, while charging every
+    // VWEGOLF_CELLS_SECS, and for `xvg obd read` after its battery health. ObdCellsTicker (Ticker1, events task) decides
+    // when a set is wanted and applies it; ObdCellsQueue (ObdGateTicker, poller task) queues the requests, their
+    // callbacks collect the replies, and the next round hands the complete set over. A set with a failed request or an
+    // implausible value is not used.
+    void ObdCellsWant() { __atomic_store_n(&m_cells_want, true, __ATOMIC_SEQ_CST); }
+    void ObdCellsQueue(const char* gate_closed);
+    void ObdCellsTicker();
+    void ObdCellsApply();
+    volatile bool m_cells_want = false;               // events task -> poller task
+    volatile bool m_cells_inflight = false;           // a set is being read (poller task)
+    volatile uint8_t m_cells_result = HEALTH_RESULT_NONE;  // poller task -> events task
+    VWeGolfBmsCells m_cells;                          // the set being read; complete when handed over
+    uint32_t m_cells_seq = 0;                         // current set: callbacks of an older one do nothing
+    volatile uint32_t m_cells_queued_n = 0;           // sets queued so far (poller task)
+    uint32_t m_cells_result_n = 0;                    // number of the set the current result belongs to
+    uint16_t m_cells_due_secs = VWEGOLF_HEALTH_CHARGING_SECS;  // charging time left until the next set (events task)
+    uint32_t m_cells_queued_ms = 0;
+    uint8_t m_cells_open = 0;                         // requests without a result
+    char m_cells_why[96] = "";                        // why the set failed (poller task, before the result)
+    char m_cells_error[96] = "";                      // the same for the status, empty after a success
+    volatile uint32_t m_cells_ms = 0;                 // uptime of the last set (status; 0 = none)
+    OvmsMetricFloat* m_cell_delta = nullptr;          // xvg.b.cell.delta
+    OvmsMetricInt* m_cell_max_num = nullptr;          // xvg.b.cell.max.num
+    OvmsMetricInt* m_cell_min_num = nullptr;          // xvg.b.cell.min.num
+    OvmsMetricInt* m_module_max_num = nullptr;        // xvg.b.module.max.num
+    OvmsMetricInt* m_module_min_num = nullptr;        // xvg.b.module.min.num
     void ObdHealthFailed(const char* why);
     void ObdHealthPublish();             // SOH metrics from the last read, the precise value and the variant
     void ObdHealthForget();              // drop the stored values of another car (CarIdentityCheck)
@@ -572,6 +613,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void test_set_read_request(uint8_t r) { m_read_request = r; }
     bool test_wake_session() const { return m_wake_session; }
     bool test_health_inflight() const { return m_health_inflight; }
+    bool test_cells_inflight() const { return m_cells_inflight; }
     uint8_t test_charge_silent() const { return m_charge_silent; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }

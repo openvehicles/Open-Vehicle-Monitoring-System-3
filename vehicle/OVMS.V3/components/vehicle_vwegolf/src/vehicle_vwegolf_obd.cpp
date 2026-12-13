@@ -28,11 +28,12 @@
 // The OBD CAN is reached through the gateway (J533) and is awake only while the car is. Rules:
 //  - Opt-in: config `xvg obd.enable` (default no). Off = can1 is never started by this code.
 //  - Read-only: UDS 0x22 ReadDataByIdentifier only.
-//  - What is read: the BMS mode every 60 s, the battery health and lifetime counters once per charge session, the
-//    BMS's energy counter every 60 s while charging, and during AC charging also the mains side of the charger (see
-//    "Charging values").
-//  - can1 runs only while the car is CHARGING or ON (car-state model, passive evidence) and is stopped
-//    again afterwards. It is never used to wake the car.
+//  - What is read, only while the car charges: the BMS mode and energy counter every 60 s, during AC charging also the
+//    mains side of the charger (see "Charging values"), all cells and modules every 10 min, and once per charge
+//    session the battery health and the lifetime counters. `xvg obd read` reads the last three on request. Nothing is
+//    read automatically while driving.
+//  - can1 runs only while the car is CHARGING (car-state model, passive evidence) or for `xvg obd read`, and is
+//    stopped again afterwards. It is never used to wake the car.
 //  - Send gate, checked at the start of every poll round (PollerStateTicker): the poll list is installed
 //    only while a KCAN or FCAN frame and a gateway frame arrived within VWEGOLF_OBD_GATE_MS. Removing the
 //    list takes effect at once, so a closed gate stops the very round it is detected in.
@@ -40,6 +41,7 @@
 //    requests until VWEGOLF_OBD_FOREIGN_HOLD_MS after its last frame; can1 error-passive pauses them until
 //    the car was off.
 
+#include <cmath>    // roundf
 #include <cstdio>   // snprintf (status output)
 #include <cstdlib>  // strtoul / strtof (stored values)
 #include <cstring>  // strcmp, memset
@@ -63,6 +65,13 @@ time_t VWeGolfWallTime() {
     if (vwegolf_test_wall_time != 0) return vwegolf_test_wall_time;
 #endif
     return time(nullptr);
+}
+
+// Names of the one-off requests of one read of all cells and modules.
+static std::string CellsRequestName(int batch) {
+    char name[24];
+    snprintf(name, sizeof(name), "!v.xvg.cells.%02d", batch);
+    return name;
 }
 
 static const char* BmsModeName(int mode) {
@@ -102,7 +111,7 @@ static bool ObdIsDiagnosticId(uint32_t id, bool ext) {
 // ---------------------------------------------------------------------------
 
 void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
-    // BMS mode (7448), read every 60 s while CHARGING / ON. -1 = not read yet.
+    // BMS mode (7448), read every 60 s while CHARGING. -1 = not read yet.
     m_bms_mode = MyMetrics.InitInt("xvg.b.bms.mode", SM_STALE_MID, -1);
 
     OvmsCommand* cmd_obd = cmd_xvg->RegisterCommand("obd", "OBD diagnostics on can1 (config xvg obd.enable)");
@@ -135,6 +144,19 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
     ObdHealthInit();
     ChargeInit();
 
+    // Cell voltages and module temperatures: the framework keeps the statistics, checks the deviations (alerts) and
+    // shows them (`bms status`, battery monitor page). The rows (8 cell groups, 3 modules) are only for display.
+    BmsSetCellArrangementVoltage(VWEGOLF_BMS_CELL_GROUPS, 8);
+    BmsSetCellArrangementTemperature(VWEGOLF_BMS_MODULES, 3);
+    BmsSetCellLimitsVoltage(VWEGOLF_BMS_MIN_CELL_V, VWEGOLF_BMS_MAX_CELL_V);
+    BmsSetCellLimitsTemperature(VWEGOLF_BMS_MIN_MODULE_C, VWEGOLF_BMS_MAX_MODULE_C);
+    BmsSetCellDefaultThresholdsVoltage(0.020, 0.030);
+    BmsSetCellDefaultThresholdsTemperature(2.0, 3.0);
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+    MyWebServer.RegisterPage("/xvg/battmon", "Battery Monitor", OvmsWebServer::HandleBmsCellMonitor, PageMenu_Vehicle,
+                             PageAuth_Cookie);
+#endif
+
     // The base class reads the config before this object exists, so read it here once.
     ObdConfigChanged();
 }
@@ -153,6 +175,7 @@ void OvmsVehicleVWeGolf::ObdShutdown() {
     // The same for the battery health request: the framework removes "!v." requests early in the unload, before
     // a PollerStateTicker call that is still running may queue one. Its callbacks point at this object.
     RemovePollRequest(m_can1, VWEGOLF_HEALTH_REQUEST);
+    for (int batch = 0; batch < VWEGOLF_BMS_BATCHES; batch++) RemovePollRequest(m_can1, CellsRequestName(batch));
     if (ObdOwned()) {
         m_can1->Stop();
         m_can1->ClearStatus();
@@ -291,7 +314,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
     }
 
     const bool want = m_obd_enabled && !m_obd_can1_busy && !m_obd_start_failed && m_obd_pause == OBD_PAUSE_NONE &&
-                      (m_car_state == VWEGOLF_CHARGING || m_car_state == VWEGOLF_ON || ObdReadAllowsAwake());
+                      (m_car_state == VWEGOLF_CHARGING || ObdReadAllowsCan1());
 
     switch (m_obd_can1) {
         case OBD_CAN1_OFF:
@@ -301,7 +324,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
         case OBD_CAN1_READY:
             if (!want) {
                 ObdBeginStop(!m_obd_enabled ? "disabled" : m_obd_pause == OBD_PAUSE_MANUAL ? "paused"
-                                                         : "car not charging or on");
+                                                         : "car not charging");
                 break;
             }
             // can1 error-passive or bus-off, outside the start-up window: pause until the car was off.
@@ -349,6 +372,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
     }
 
     ObdHealthTicker();
+    ObdCellsTicker();
 }
 
 // The poll state (= car state, set by UpdateCarState) selects the poll intervals. It is set from Ticker1 only,
@@ -419,8 +443,7 @@ const char* OvmsVehicleVWeGolf::ObdGateClosedReason(uint32_t now) const {
     if (!m_obd_enabled) return "disabled (config xvg obd.enable)";
     if (m_obd_pause == OBD_PAUSE_MANUAL) return "paused (xvg obd pause)";
     if (m_obd_pause == OBD_PAUSE_ERROR) return "paused (can1 errors)";
-    if (m_car_state != VWEGOLF_CHARGING && m_car_state != VWEGOLF_ON && !ObdReadAllowsAwake())
-        return "car not charging or on";
+    if (m_car_state != VWEGOLF_CHARGING && !ObdReadAllowsCan1()) return "car not charging";
     if (m_obd_can1 != OBD_CAN1_READY) return "can1 not ready";
     if (ObdForeignActive(now)) return "another tester on can1";
     const uint32_t kcan = m_obd_kcan_ms, fcan = m_obd_fcan_ms, gw = m_obd_gw_ms;
@@ -487,14 +510,15 @@ void OvmsVehicleVWeGolf::ObdGateTicker(canbus* bus) {
         m_obd_charge_polls_ms = round_ms ? round_ms : 1;
     m_obd_gate_reason = closed ? closed : m_obd_list_set ? "open" : "open, waiting to resume";
     ObdHealthQueue(closed);
+    ObdCellsQueue(closed);
 }
 
-// Builds the poll list for the next install; only while no list is installed. Intervals per poll state: OFF, AWAKE,
-// CHARGING, ON (seconds, 0 = never). Each request fits one frame.
+// Builds the poll list for the next install; only while no list is installed. Everything in it is polled only in the
+// state CHARGING. Each request fits one frame.
 void OvmsVehicleVWeGolf::ObdBuildPolls(uint8_t charge_requests) {
     memset(m_obd_polls, 0, sizeof(m_obd_polls));  // an all-zero entry ends the list
     int n = 0;
-    auto add = [this, &n](uint32_t tx, uint32_t rx, uint16_t did, uint16_t secs_charging, uint16_t secs_on,
+    auto add = [this, &n](uint32_t tx, uint32_t rx, uint16_t did, uint16_t secs,
                           std::initializer_list<uint16_t> more) {
         OvmsPoller::poll_pid_t& p = m_obd_polls[n++];
         p.txmoduleid = tx;
@@ -505,23 +529,22 @@ void OvmsVehicleVWeGolf::ObdBuildPolls(uint8_t charge_requests) {
             p.args.data[p.args.datalen++] = m >> 8;
             p.args.data[p.args.datalen++] = m & 0xFF;
         }
-        p.polltime[VWEGOLF_CHARGING] = secs_charging;
-        p.polltime[VWEGOLF_ON] = secs_on;
+        p.polltime[VWEGOLF_CHARGING] = secs;
         p.protocol = ISOTP_STD;
     };
     // The battery side first: the mains reading that follows uses it for the efficiency.
     if (charge_requests & (1 << CHARGE_REQ_PACK))
-        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_DID_VOLTAGE, 60, 0,
+        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_DID_VOLTAGE, 60,
             {VWEGOLF_BMS_DID_CURRENT, VWEGOLF_BMS_DID_MODE});
     else
-        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_MODE, 60, 60, {});
+        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_MODE, 60, {});
     if (charge_requests & (1 << CHARGE_REQ_CHARGER))
-        add(VWEGOLF_CHARGER_TX, VWEGOLF_CHARGER_RX, VWEGOLF_CHARGER_DID_AC_CURRENT, 60, 0,
+        add(VWEGOLF_CHARGER_TX, VWEGOLF_CHARGER_RX, VWEGOLF_CHARGER_DID_AC_CURRENT, 60,
             {VWEGOLF_CHARGER_DID_AC_VOLTAGE, VWEGOLF_CHARGER_DID_COOLANT});
     if (charge_requests & (1 << CHARGE_REQ_CHGMGR))
-        add(VWEGOLF_CHGMGR_TX, VWEGOLF_CHGMGR_RX, VWEGOLF_CHGMGR_DID_MODE, 60, 0, {VWEGOLF_CHGMGR_DID_SOCKET});
+        add(VWEGOLF_CHGMGR_TX, VWEGOLF_CHGMGR_RX, VWEGOLF_CHGMGR_DID_MODE, 60, {VWEGOLF_CHGMGR_DID_SOCKET});
     if (charge_requests & (1 << CHARGE_REQ_COUNTER))
-        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_DID_ENERGY, 60, 0, {});
+        add(VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VWEGOLF_BMS_DID_ENERGY, 60, {});
     m_obd_polls_charge = charge_requests;
 }
 
@@ -888,6 +911,18 @@ void OvmsVehicleVWeGolf::ObdHealthInit() {
     if (!(m_contactor_ccs = (OvmsMetricInt*)MyMetrics.Find("xvg.b.contactor.ccs")))
         m_contactor_ccs = new OvmsMetricInt("xvg.b.contactor.ccs", SM_STALE_MAX, Other, true);
 
+    // Cells and modules: undefined until read.
+    if (!(m_cell_delta = (OvmsMetricFloat*)MyMetrics.Find("xvg.b.cell.delta")))
+        m_cell_delta = new OvmsMetricFloat("xvg.b.cell.delta", SM_STALE_HIGH, Volts);
+    auto number = [](const char* name) {
+        OvmsMetricInt* m = (OvmsMetricInt*)MyMetrics.Find(name);
+        return m ? m : new OvmsMetricInt(name, SM_STALE_HIGH);
+    };
+    m_cell_max_num = number("xvg.b.cell.max.num");
+    m_cell_min_num = number("xvg.b.cell.min.num");
+    m_module_max_num = number("xvg.b.module.max.num");
+    m_module_min_num = number("xvg.b.module.min.num");
+
     // Kept in the config (flash), so they survive a power loss: the last read for the 12 h rule, and the last
     // precise value ("<percent> <date>"), which the BMS itself may drop later.
     m_health_last = (time_t)strtoul(MyConfig.GetParamValue("xvg", "health.last", "0").c_str(), nullptr, 10);
@@ -1184,7 +1219,7 @@ void OvmsVehicleVWeGolf::ObdHealthApply(const std::string& data) {
         return;
     }
     if (h.has_mode) {
-        // The BMS mode comes with this request too (the poll list reads it only while charging or on). It is its
+        // The BMS mode comes with this request too (the poll list reads it only while charging). It is its
         // own value: also used when the capacity is not.
         ObdBmsModeReply(h.mode);
     }
@@ -1259,7 +1294,7 @@ void OvmsVehicleVWeGolf::ObdHealthApply(const std::string& data) {
     if (m_read_phase != READ_NONE && m_health_result_n >= m_read_first_n) {
         char result[96];
         snprintf(result, sizeof(result), "%.2f Ah, %s", h.capacity_ah, soh);
-        ObdReadFinished(result);
+        ObdReadHealthDone(result);
     }
 }
 
@@ -1280,8 +1315,146 @@ void OvmsVehicleVWeGolf::ObdHealthFailed(const char* why) {
     if (m_read_phase != READ_NONE && m_health_result_n >= m_read_first_n) {
         char result[96];
         snprintf(result, sizeof(result), "battery health failed: %s", why);
-        ObdReadFinished(result);
+        ObdReadHealthDone(result);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cell voltages and module temperatures
+// ---------------------------------------------------------------------------
+
+// Poller task (ObdGateTicker), every round, after ObdHealthQueue.
+void OvmsVehicleVWeGolf::ObdCellsQueue(const char* gate_closed) {
+    if (Atomic_Get(m_cells_inflight)) {
+        // Finished, failed, or to be given up?
+        const bool complete = m_cells_open == 0 && m_cells_why[0] == '\0';
+        if (!complete && m_cells_why[0] == '\0') {
+            if (gate_closed)
+                snprintf(m_cells_why, sizeof(m_cells_why), "interrupted: %s", gate_closed);
+            else if (ObdAge(VWeGolfNowMs(), m_cells_queued_ms) >= VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS)
+                snprintf(m_cells_why, sizeof(m_cells_why), "no result within %u s",
+                         (unsigned)(VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS / 1000));
+            else
+                return;
+        }
+        // The callbacks are disowned first: removing a request calls its fail callback. Callbacks and this code
+        // both run in the poller task.
+        m_cells_seq++;
+        if (m_cells_open > 0)
+            for (int batch = 0; batch < VWEGOLF_BMS_BATCHES; batch++) RemovePollRequest(m_can1, CellsRequestName(batch));
+        m_cells_result_n = m_cells_queued_n;  // the set being read is always the last one queued
+        __atomic_store_n(&m_cells_result, (uint8_t)(complete ? HEALTH_RESULT_OK : HEALTH_RESULT_FAIL), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&m_cells_inflight, false, __ATOMIC_SEQ_CST);
+        return;
+    }
+    // The same conditions as for the battery health request, which goes first; and not before the events task took the
+    // last set.
+    const bool may_send = m_obd_list_set ||
+                          (m_read_phase != READ_NONE && m_obd_gate_open_rounds >= VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
+    if (gate_closed || !may_send || Atomic_Get(m_cells_result) != HEALTH_RESULT_NONE ||
+        Atomic_Get(m_health_inflight) || Atomic_Get(m_health_want) != HEALTH_WANT_NONE)
+        return;
+    if (!__atomic_exchange_n(&m_cells_want, false, __ATOMIC_SEQ_CST)) return;
+
+    const uint32_t queued = VWeGolfNowMs();
+    m_cells_queued_ms = queued ? queued : 1;
+    m_cells_open = VWEGOLF_BMS_BATCHES;
+    m_cells_why[0] = '\0';
+    const uint32_t seq = ++m_cells_seq;
+    m_cells_queued_n = m_cells_queued_n + 1;
+    __atomic_store_n(&m_cells_inflight, true, __ATOMIC_SEQ_CST);
+    ESP_LOGI(TAG, "OBD: reading all cells and modules");
+    // All at once: the poller sends them one after the other, so the set is taken within about 1.5 s.
+    for (int batch = 0; batch < VWEGOLF_BMS_BATCHES; batch++) {
+        std::string more;
+        const uint16_t did = VWeGolfBmsBatchRequest(batch, more);
+        auto request = std::shared_ptr<OvmsPoller::OnceOffPoll>(new OvmsPoller::OnceOffPoll(
+            [this, seq, batch](uint16_t, uint32_t, uint32_t, uint16_t, CAN_frame_format_t, const std::string& data) {
+                if (seq != m_cells_seq) return;  // given up already
+                m_obd_replies++;
+                m_cells_open--;
+                if (!VWeGolfBmsParseBatch(batch, (const uint8_t*)data.data(), data.size(), m_cells) &&
+                    m_cells_why[0] == '\0')
+                    snprintf(m_cells_why, sizeof(m_cells_why), "%s: value missing or implausible",
+                             VWeGolfBmsBatchName(batch).c_str());
+            },
+            [this, seq, batch](uint16_t, uint32_t, uint32_t, uint16_t, int code) {
+                if (seq != m_cells_seq) return;  // given up already
+                if (code > 0) m_obd_nrc++;
+                m_cells_open--;
+                if (m_cells_why[0] != '\0') return;
+                const std::string name = VWeGolfBmsBatchName(batch);
+                if (code > 0)
+                    snprintf(m_cells_why, sizeof(m_cells_why), "%s: negative response 0x%02x", name.c_str(),
+                             (unsigned)code);
+                else
+                    snprintf(m_cells_why, sizeof(m_cells_why), "%s: %s", name.c_str(),
+                             code == POLLSINGLE_TXFAILURE ? "transmit failed" : "no reply");
+            },
+            VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, did, ISOTP_STD, more, 1, 0));
+        PollRequest(m_can1, CellsRequestName(batch), request);
+    }
+}
+
+// Events task, once a second, after ObdHealthTicker.
+void OvmsVehicleVWeGolf::ObdCellsTicker() {
+    const uint8_t result = Atomic_Get(m_cells_result);
+    if (result != HEALTH_RESULT_NONE) {
+        if (result == HEALTH_RESULT_OK) {
+            ObdCellsApply();
+        } else {
+            snprintf(m_cells_error, sizeof(m_cells_error), "%s", m_cells_why);
+            ESP_LOGW(TAG, "OBD: reading all cells and modules failed (%s)", m_cells_error);
+            char text[128];
+            snprintf(text, sizeof(text), "cells failed: %s", m_cells_error);
+            ObdReadCellsDone(text);
+        }
+        __atomic_store_n(&m_cells_result, (uint8_t)HEALTH_RESULT_NONE, __ATOMIC_SEQ_CST);
+    }
+    // While charging: the first set with the battery health (which goes first if it is due), then at the interval.
+    if (m_car_state != VWEGOLF_CHARGING) {
+        m_cells_due_secs = VWEGOLF_HEALTH_CHARGING_SECS;
+    } else if (m_cells_due_secs > 1) {
+        m_cells_due_secs--;
+    } else {
+        m_cells_due_secs = VWEGOLF_CELLS_SECS;
+        if (m_obd_enabled) ObdCellsWant();
+    }
+    // A wish that can't be served any more (charge ended, read session over, disabled) is dropped.
+    if (Atomic_Get(m_cells_want) && (!m_obd_enabled || (m_read_phase == READ_NONE && m_car_state != VWEGOLF_CHARGING)))
+        __atomic_store_n(&m_cells_want, false, __ATOMIC_SEQ_CST);
+}
+
+// Events task: a complete, plausible set.
+void OvmsVehicleVWeGolf::ObdCellsApply() {
+    // The framework publishes and checks the set once its last value is in.
+    BmsRestartCellVoltages();
+    for (int i = 0; i < VWEGOLF_BMS_CELL_GROUPS; i++) BmsSetCellVoltage(i, m_cells.volt[i]);
+    BmsRestartCellTemperatures();
+    for (int i = 0; i < VWEGOLF_BMS_MODULES; i++) BmsSetCellTemperature(i, m_cells.temp[i]);
+
+    const VWeGolfBmsExtremes cells = VWeGolfBmsFindExtremes(m_cells.volt, VWEGOLF_BMS_CELL_GROUPS);
+    const VWeGolfBmsExtremes modules = VWeGolfBmsFindExtremes(m_cells.temp, VWEGOLF_BMS_MODULES);
+    // The framework takes a module at exactly 0.0 °C for "no value" when it looks for the coldest and warmest one.
+    StdMetrics.ms_v_bat_pack_tmin->SetValue(modules.min);
+    StdMetrics.ms_v_bat_pack_tmax->SetValue(modules.max);
+    m_cell_delta->SetValue(roundf((cells.max - cells.min) * 1000) / 1000);
+    m_cell_max_num->SetValue(cells.max_num);
+    m_cell_min_num->SetValue(cells.min_num);
+    m_module_max_num->SetValue(modules.max_num);
+    m_module_min_num->SetValue(modules.min_num);
+    const uint32_t ms = VWeGolfNowMs();
+    m_cells_ms = ms ? ms : 1;
+    m_cells_error[0] = '\0';
+
+    double sum = 0;
+    for (float v : m_cells.volt) sum += v;
+    char text[96];
+    snprintf(text, sizeof(text), "cells %.3f-%.3f V, modules %.1f-%.1f C", cells.min, cells.max, modules.min,
+             modules.max);
+    ESP_LOGI(TAG, "OBD: all %s (spread %.0f mV, lowest cell %d, highest %d, coldest module %d, warmest %d, sum %.1f V)",
+             text, (cells.max - cells.min) * 1000, cells.min_num, cells.max_num, modules.min_num, modules.max_num, sum);
+    ObdReadCellsDone(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -1369,35 +1542,53 @@ void OvmsVehicleVWeGolf::ObdReadStart(uint8_t request) {
     const uint32_t now = VWeGolfNowMs();
     m_read_start_ms = now ? now : 1;
     m_read_done = false;
+    m_read_wait_cells = false;
     m_read_result[0] = '\0';
     m_read_first_n = Atomic_Get(m_health_queued_n) + 1;
     // m_read_hold was set by the command; a wake session that has ended since leaves nothing to hold.
     if (m_read_hold && !m_wake_session) m_read_hold = false;
     m_read_phase = request == READ_REQ_WAKE ? READ_WAKING : READ_RUNNING;
 
-    // The read itself: the battery health request (+ BMS mode); later groups join here. An automatic read already
-    // waiting is fine too: its result counts for this session (queued after its start).
+    // The read itself: the battery health request (+ BMS mode), then the cells (ObdReadHealthDone). An automatic read
+    // already waiting is fine too: its result counts for this session (queued after its start).
     uint8_t expected = HEALTH_WANT_NONE;
     __atomic_compare_exchange_n(&m_health_want, &expected, (uint8_t)HEALTH_WANT_MANUAL, false, __ATOMIC_SEQ_CST,
                                 __ATOMIC_SEQ_CST);
     ESP_LOGI(TAG, "OBD: read started (%s)", m_read_how);
 }
 
-// The session's read has a result (ObdHealthApply / ObdHealthFailed); the session ends at the next tick.
-void OvmsVehicleVWeGolf::ObdReadFinished(const char* result) {
-    if (m_read_phase == READ_NONE) return;
+// The session has its battery health result, also a failed one (ObdHealthApply / ObdHealthFailed): the cells are next. A
+// set already being read is not the session's; one still waiting to be sent is fine.
+void OvmsVehicleVWeGolf::ObdReadHealthDone(const char* result) {
+    if (m_read_phase == READ_NONE || m_read_wait_cells) return;
     snprintf(m_read_result, sizeof(m_read_result), "%s", result);
+    m_read_wait_cells = true;
+    m_read_first_set = Atomic_Get(m_cells_queued_n) + 1;
+    ObdCellsWant();
+}
+
+// A cells result (ObdCellsApply / ObdCellsTicker): a session waiting for it ends at the next tick.
+void OvmsVehicleVWeGolf::ObdReadCellsDone(const char* result) {
+    if (m_read_phase == READ_NONE || !m_read_wait_cells || m_read_done || m_cells_result_n < m_read_first_set) return;
+    const size_t n = strlen(m_read_result);
+    snprintf(m_read_result + n, sizeof(m_read_result) - n, "; %s", result);
     m_read_done = true;
 }
 
 void OvmsVehicleVWeGolf::ObdReadEnd(const char* result) {
+    if (m_read_wait_cells && !m_read_done) {
+        // Cut off between the two parts: keep what the first one gave.
+        const size_t n = strlen(m_read_result);
+        snprintf(m_read_result + n, sizeof(m_read_result) - n, "; cells not read: %s", result);
+        result = m_read_result;
+    }
     const uint32_t now = VWeGolfNowMs();
     const uint32_t age = ObdAge(now, m_read_start_ms);
     ESP_LOGI(TAG, "OBD: read finished (%s): %s, %u s", m_read_how, result, (unsigned)((age + 500) / 1000));
     snprintf(m_read_last, sizeof(m_read_last), "%s: %s", m_read_how, result);
     m_read_last_ms = now ? now : 1;
 
-    // A read not sent yet is dropped; one in flight is cancelled by the gate once AWAKE no longer allows it.
+    // A read not sent yet is dropped; one in flight is cancelled by the gate once the session no longer allows it.
     uint8_t expected = HEALTH_WANT_MANUAL;
     __atomic_compare_exchange_n(&m_health_want, &expected, (uint8_t)HEALTH_WANT_NONE, false, __ATOMIC_SEQ_CST,
                                 __ATOMIC_SEQ_CST);
@@ -1406,6 +1597,7 @@ void OvmsVehicleVWeGolf::ObdReadEnd(const char* result) {
         EndWakeSession("read finished", true);  // release frame (not while a climate / charge command holds)
     }
     m_read_done = false;
+    m_read_wait_cells = false;
     m_read_phase = READ_NONE;
 }
 
@@ -1671,6 +1863,22 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
     } else {
         writer->puts("Counters:        not read yet");
     }
+
+    // Cells and modules.
+    if (Atomic_Get(m_cells_inflight)) {
+        writer->puts("Cells:           reading");
+    } else if (m_cells_ms != 0) {
+        char when[24] = "long ago";
+        const uint32_t a = ObdAge(now, m_cells_ms);
+        if (a != UINT32_MAX) snprintf(when, sizeof(when), "%u min ago", (unsigned)(a / 60000));
+        writer->printf("Cells:           %.3f-%.3f V, spread %.0f mV (lowest %d, highest %d), modules %.1f-%.1f C, %s\n",
+                       StdMetrics.ms_v_bat_pack_vmin->AsFloat(), StdMetrics.ms_v_bat_pack_vmax->AsFloat(),
+                       m_cell_delta->AsFloat() * 1000, m_cell_min_num->AsInt(), m_cell_max_num->AsInt(),
+                       StdMetrics.ms_v_bat_pack_tmin->AsFloat(), StdMetrics.ms_v_bat_pack_tmax->AsFloat(), when);
+    } else {
+        writer->puts("Cells:           not read since the module started");
+    }
+    if (m_cells_error[0] != '\0') writer->printf("Last cell read failed: %s\n", m_cells_error);
 
     const time_t wall = VWeGolfWallTime();
     if (!m_obd_enabled) {

@@ -37,12 +37,16 @@
 //  - 74CF: energy into the battery from recuperation, AC and CCS charging (U32 each). The unit is not documented:
 //    only the shares are used.
 //  - 74D0: charging time AC and DC (U32 each, 10 s steps). Its standing-time counters are wrong on the e-Golf.
+// Cell voltages and module temperatures:
+//  - 1E40-1E97: one cell group each (U16, mV above 1 V); 1EAE-1EBD and 7425-742F: one module temperature each (U8,
+//    0.5 °C steps from -40 °C). Read 8 per request. Which cell group sits in which module is not known.
 
 #ifndef __VWEGOLF_BMS_H__
 #define __VWEGOLF_BMS_H__
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 constexpr uint16_t VWEGOLF_BMS_DID_HEALTH = 0x74CB;
 constexpr uint16_t VWEGOLF_BMS_DID_SOH_PRECISE = 0x51E0;
@@ -52,10 +56,31 @@ constexpr uint16_t VWEGOLF_BMS_DID_CONTACTORS = 0x74CE;
 constexpr uint16_t VWEGOLF_BMS_DID_SHARES = 0x74CF;
 constexpr uint16_t VWEGOLF_BMS_DID_HOURS = 0x74D0;
 constexpr int VWEGOLF_BMS_CELL_GROUPS = 88;
+constexpr int VWEGOLF_BMS_MODULES = 27;
+// One read of all cell groups and modules: 11 requests for the cells, 4 for the modules.
+constexpr int VWEGOLF_BMS_BATCH_SIZE = 8;
+constexpr int VWEGOLF_BMS_CELL_BATCHES = 11;
+constexpr int VWEGOLF_BMS_BATCHES = 15;
+
+// Plausible values (also the limits for the framework's cell functions).
+constexpr float VWEGOLF_BMS_MIN_CELL_V = 2.0f, VWEGOLF_BMS_MAX_CELL_V = 5.0f;
+constexpr float VWEGOLF_BMS_MIN_MODULE_C = -40.0f, VWEGOLF_BMS_MAX_MODULE_C = 100.0f;
 
 // Counter steps of 1E32.
 constexpr double VWEGOLF_BMS_STEPS_PER_AH = 549.31642;
 constexpr double VWEGOLF_BMS_STEPS_PER_KWH = 8583.072122;
+
+// Highest and lowest of the cell groups (V) or modules (°C), with their numbers (1-based).
+struct VWeGolfBmsExtremes {
+    float max = 0, min = 0;
+    int max_num = 0, min_num = 0;
+};
+
+// All cell groups and modules.
+struct VWeGolfBmsCells {
+    float volt[VWEGOLF_BMS_CELL_GROUPS] = {};
+    float temp[VWEGOLF_BMS_MODULES] = {};
+};
 
 // 1E32. All values positive; < 0 = no value (fill pattern or implausible).
 struct VWeGolfBmsEnergy {
@@ -109,5 +134,16 @@ float VWeGolfBmsCycles(float kwh_out, float nominal_kwh);
 // recuperation put back, per distance. It covers everything the battery supplied (driving, heating, standing), but no
 // charging losses. False if a value is missing (< 0) or the odometer has no value.
 bool VWeGolfBmsConsumption(float kwh_out, float share_regen, float odometer_km, float& kwh_per_100km);
+
+// Request `batch` (0 .. VWEGOLF_BMS_BATCHES - 1) of a read of all cells and modules: its first DID; `more` gets the
+// request bytes of the others.
+uint16_t VWeGolfBmsBatchRequest(int batch, std::string& more);
+// Its reply (data after the first DID) into `out`. False if a value is missing or implausible.
+bool VWeGolfBmsParseBatch(int batch, const uint8_t* data, size_t len, VWeGolfBmsCells& out);
+// "cells 9-16", "modules 1-8"
+std::string VWeGolfBmsBatchName(int batch);
+
+// Highest and lowest of `n` > 0 values (the first one on a tie).
+VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n);
 
 #endif  // __VWEGOLF_BMS_H__

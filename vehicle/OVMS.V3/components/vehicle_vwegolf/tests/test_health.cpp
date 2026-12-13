@@ -5,6 +5,7 @@
 
 #include "mock/mock_ovms.hpp"
 #include "../src/vehicle_vwegolf.h"
+#include "bms_sim.hpp"
 #include "../src/egolf/bms.h"
 
 #include <cmath>
@@ -74,6 +75,8 @@ namespace {
 struct Rig {
     canbus can1;
     OvmsVehicleVWeGolf* v = nullptr;
+    BmsSim sim;
+    bool cells_answer = true;
 
     // stored_variant: config xvg variant.detected before the vehicle starts ("" = none).
     explicit Rig(const char* stored_variant = "300 VIN", bool keep_config = false) {
@@ -108,6 +111,7 @@ struct Rig {
             }
             base()->Ticker1(1);
             if (base()->m_can1) v->PollerStateTicker(base()->m_can1);
+            if (cells_answer) sim.answer(base());
         }
     }
     std::shared_ptr<OvmsPoller::OnceOffPoll> request() {
@@ -115,7 +119,7 @@ struct Rig {
         if (it == base()->m_test_poll_requests.end()) return nullptr;
         return std::dynamic_pointer_cast<OvmsPoller::OnceOffPoll>(it->second);
     }
-    int requests() const { return const_cast<Rig*>(this)->base()->m_test_poll_request_count; }
+    int requests() const { return const_cast<Rig*>(this)->base()->m_test_poll_request_names["!v.xvg.health"]; }
     // The poller finishes the request (and removes it), then the next second applies the result.
     void answer(const std::string& data) {
         auto q = request();
@@ -449,7 +453,7 @@ static void test_health_interval() {
     g_metrics = MetricStore{};
     r.v = new OvmsVehicleVWeGolf();
     r.charge(VWEGOLF_HEALTH_CHARGING_SECS + 60);
-    CHECK(r.base()->m_test_poll_request_count == 0, "after a restart within 12 h: no read");
+    CHECK(r.requests() == 0, "after a restart within 12 h: no read");
 }
 
 static void test_health_session_rules() {
@@ -565,11 +569,12 @@ static void test_health_command() {
     }
     {
         Rig r;
-        r.sec(&kKl15On, VWEGOLF_STATE_ENTRY_SECS + 4);  // ON, can1 ready, requests running
+        r.sec(&kKl15On, VWEGOLF_STATE_ENTRY_SECS + 4);
+        CHECK(r.can1.start_count == 0, "car ON: can1 off until a read is asked for");
         OvmsWriter w;
         r.v->test_obd_read_cmd(&w);
         CHECK(w.out.find("Reading") != std::string::npos, "car ON: accepted");
-        r.sec(&kKl15On);
+        r.sec(&kKl15On, 5);  // can1 start, settle, gate
         CHECK(r.requests() == 1, "request queued");
         OvmsWriter w2;
         r.v->test_obd_read_cmd(&w2);
@@ -630,7 +635,7 @@ static void test_health_precise() {
         vwegolf_test_wall_time = 1000;  // no clock: manual read
         r.sec(&kKl15On, VWEGOLF_STATE_ENTRY_SECS + 4);
         r.v->test_obd_read_cmd(nullptr);
-        r.sec(&kKl15On);
+        r.sec(&kKl15On, 5);
         auto q = r.request();
         r.base()->m_test_poll_requests.erase("!v.xvg.health");
         if (q) q->Succeed(kPrecise);

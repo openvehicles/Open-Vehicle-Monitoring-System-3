@@ -1,5 +1,5 @@
 // test_obd.cpp — OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp): opt-in, can1 started only while the car
-// is CHARGING / ON and stopped (+ status cleared) afterwards, settle time after a start, the send gate (poll
+// is CHARGING and stopped (+ status cleared) afterwards, settle time after a start, the send gate (poll
 // list installed only with a KCAN / FCAN frame and a gateway frame within 1 s), pauses (another tester,
 // can1 errors, manual), hands off a can1 someone else runs, and the BMS mode reply.
 
@@ -29,8 +29,8 @@ static CAN_frame_t frame(uint32_t id, std::initializer_list<uint8_t> bytes, bool
 }
 
 static const CAN_frame_t kKl15On  = frame(0x3C0, {0x00, 0x00, 0x03, 0x00});
-static const CAN_frame_t kKl15Off = frame(0x3C0, {0x00, 0x00, 0x00, 0x00});
 static const CAN_frame_t kChgOn   = frame(0x594, {0x00, 0xF0, 0x21, 0xA3, 0x06, 0x34, 0x30, 0x0D});
+static const CAN_frame_t kChgOff  = frame(0x594, {0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x0D});
 static const CAN_frame_t kFcanSoc = frame(0x131, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
 static const CAN_frame_t kGateway = frame(VWEGOLF_OBD_GATEWAY_ID, {0x20, 0x10, 0, 0, 0, 0, 0, 0}, true);
 
@@ -80,10 +80,10 @@ struct Rig {
     bool list() { return base()->m_test_poll_list != nullptr; }
     uint8_t poll_state() { return MyPollers.poller.PollState(); }  // what the can1 poller runs
 
-    // Ignition on until the car state is ON and the requests have started.
+    // Plugged in until the car state is CHARGING and the requests have started.
     void to_requests() {
-        sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS);  // ON reached, can1 started
-        sec(&kKl15On, true, 4);                         // settle 2 s + 3 open rounds
+        sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS);  // CHARGING reached, can1 started
+        sec(&kChgOn, true, 4);                         // settle 2 s + 3 open rounds
     }
 };
 }  // namespace
@@ -91,8 +91,8 @@ struct Rig {
 static void test_obd_disabled_by_default() {
     printf("\ntest_obd_disabled_by_default\n");
     Rig r(false);
-    r.sec(&kKl15On, true, 60);
-    CHECK(r.v->test_car_state() == VWEGOLF_ON, "car on");
+    r.sec(&kChgOn, true, 60);
+    CHECK(r.v->test_car_state() == VWEGOLF_CHARGING, "car charging");
     CHECK(r.can1.start_count == 0 && r.base()->m_can1 == nullptr, "obd.enable not set: can1 never started");
     CHECK(r.base()->m_test_poll_list_sets == 0, "no poll list");
     OvmsWriter w;
@@ -100,33 +100,35 @@ static void test_obd_disabled_by_default() {
     CHECK(w.out.find("disabled") != std::string::npos, "status: disabled");
 }
 
-static void test_obd_ignition_cycle() {
-    printf("\ntest_obd_ignition_cycle\n");
+static void test_obd_charge_cycle() {
+    printf("\ntest_obd_charge_cycle\n");
     Rig r;
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS - 1);
-    CHECK(r.can1.start_count == 0, "ignition on, car not yet ON: can1 stays off");
-    r.sec(&kKl15On);
-    CHECK(r.v->test_car_state() == VWEGOLF_ON, "car ON");
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS - 1);
+    CHECK(r.can1.start_count == 0, "plugged in, car not yet CHARGING: can1 stays off");
+    r.sec(&kChgOn);
+    CHECK(r.v->test_car_state() == VWEGOLF_CHARGING, "car CHARGING");
     CHECK(r.can1.start_count == 1 && r.can1.m_mode == CAN_MODE_ACTIVE, "can1 started ACTIVE");
     CHECK(r.v->test_obd_can1_owned() && r.v->test_obd_can1() == 1 /*SETTLING*/, "owned, settling");
     CHECK(MyPollers.get_poller_count == 1, "can1 poller created");
     CHECK(!r.list(), "no poll list while settling");
 
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.v->test_obd_can1() == 1 && !r.list(), "1 s after the start: still settling");
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.v->test_obd_can1() == 2 /*READY*/, "2 s + gateway frame: ready");
     CHECK(!r.list(), "... requests wait for the gate to be open 3 rounds");
-    r.sec(&kKl15On, true, 2);
+    r.sec(&kChgOn, true, 2);
     CHECK(r.list(), "gate open 3 rounds: poll list installed");
-    CHECK(r.poll_state() == VWEGOLF_ON, "poll state ON");
+    CHECK(r.poll_state() == VWEGOLF_CHARGING, "poll state CHARGING");
 
     const OvmsPoller::poll_pid_t* p = r.base()->m_test_poll_list;
     CHECK(p[0].txmoduleid == 0x7E5 && p[0].rxmoduleid == 0x7ED && p[0].type == 0x22 && p[0].pid == 0x7448,
           "list: BMS 22 7448 (0x7E5 -> 0x7ED)");
-    CHECK(p[0].polltime[0] == 0 && p[0].polltime[1] == 0 && p[0].polltime[2] == 60 && p[0].polltime[3] == 60,
-          "intervals off/awake/charging/on = 0/0/60/60");
-    CHECK(p[1].txmoduleid == 0, "one entry, then the end marker");
+    CHECK(p[0].polltime[0] == 0 && p[0].polltime[1] == 0 && p[0].polltime[2] == 60 && p[0].polltime[3] == 0,
+          "intervals off/awake/charging/on = 0/0/60/0");
+    CHECK(p[1].pid == 0x1E32 && p[2].txmoduleid == 0, "then the energy counter and the end marker");
+    for (int i = 0; i < 2; i++)
+        CHECK(p[i].polltime[0] == 0 && p[i].polltime[1] == 0 && p[i].polltime[3] == 0, "only while charging");
 
     OvmsPoller::poll_job_t job;
     job.type = 0x22;
@@ -138,17 +140,17 @@ static void test_obd_ignition_cycle() {
     r.v->test_obd_status_cmd(&w);
     CHECK(w.out.find("BMS mode (7448): 1 HV active") != std::string::npos, "status shows the BMS mode");
 
-    r.sec(&kKl15Off);
-    CHECK(r.v->test_car_state() == VWEGOLF_AWAKE, "ignition off -> awake");
+    r.sec(&kChgOff);
+    CHECK(r.v->test_car_state() == VWEGOLF_AWAKE, "charge ended -> awake");
     CHECK(!r.list(), "poll list removed in the same second");
     CHECK(r.can1.stop_count == 0, "can1 not stopped yet (stop delay)");
-    r.sec(&kKl15Off, true, VWEGOLF_OBD_STOP_DELAY_SECS);
+    r.sec(&kChgOff, true, VWEGOLF_OBD_STOP_DELAY_SECS);
     CHECK(r.can1.stop_count == 1 && r.can1.m_mode == CAN_MODE_OFF, "can1 stopped after the delay");
     CHECK(r.can1.clear_count >= 1 && !r.v->test_obd_can1_owned(), "status cleared, no longer owned");
     CHECK(r.poll_state() == VWEGOLF_AWAKE, "poll state follows the car state");
 
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS);
-    CHECK(r.can1.start_count == 2 && MyPollers.get_poller_count == 1, "next ignition: can1 restarted, same poller");
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(r.can1.start_count == 2 && MyPollers.get_poller_count == 1, "next charge: can1 restarted, same poller");
 }
 
 static void test_obd_send_gate() {
@@ -156,15 +158,15 @@ static void test_obd_send_gate() {
     Rig r;
     r.to_requests();
     CHECK(r.list(), "requests running");
-    r.sec(&kKl15On, true, 60);  // the list install is 60 s old: a reopen may install it again at once
+    r.sec(&kChgOn, true, 60);  // the list install is 60 s old: a reopen may install it again at once
 
-    r.sec(&kKl15On, false);
+    r.sec(&kChgOn, false);
     CHECK(r.list(), "one missed gateway frame (1 s old): gate still open");
-    r.sec(&kKl15On, false);
+    r.sec(&kChgOn, false);
     CHECK(!r.list(), "no gateway frame for 2 s: poll list removed");
-    r.sec(&kKl15On, true, 2);
+    r.sec(&kChgOn, true, 2);
     CHECK(!r.list(), "gateway back: closed for 2 more rounds");
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.list(), "... reopened on the 3rd round");
 
     r.sec(nullptr, true, 1, &kFcanSoc);
@@ -173,11 +175,11 @@ static void test_obd_send_gate() {
     CHECK(r.list(), "last FCAN frame 1 s old: open");
     r.sec(nullptr, true, 1);
     CHECK(!r.list(), "no KCAN / FCAN frame for 2 s: closed although the gateway runs");
-    CHECK(r.v->test_car_state() == VWEGOLF_ON, "... while the car state is still ON (10 s bus timeout)");
+    CHECK(r.v->test_car_state() == VWEGOLF_CHARGING, "... while the car state is still CHARGING (10 s bus timeout)");
 
     MyConfig.SetParamValue("xvg", "obd.enable", "no");
     r.config_changed();
-    r.sec(&kKl15On, true, 4);
+    r.sec(&kChgOn, true, 4);
     CHECK(!r.list(), "disabled: no requests");
     CHECK(r.can1.stop_count == 1 && r.can1.m_mode == CAN_MODE_OFF, "disabled: can1 stopped");
 }
@@ -187,11 +189,11 @@ static void test_obd_foreign_tester() {
     Rig r;
     r.to_requests();
     r.can1_rx(frame(0x7ED, {0x03, 0x62, 0x74, 0x48, 0x01}));
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.list(), "BMS reply id and gateway frame are not foreign");
 
     r.can1_rx(frame(0x7E0, {0x02, 0x10, 0x03}));
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(!r.list(), "request 0x7E0 from another tester: poll list removed");
     CHECK(r.can1.m_mode == CAN_MODE_ACTIVE, "can1 stays on to see when the tester is gone");
     OvmsWriter w;
@@ -199,44 +201,44 @@ static void test_obd_foreign_tester() {
     CHECK(w.out.find("another tester on can1 (last frame 0x7e0") != std::string::npos, "status names the frame");
 
     r.can1_rx(frame(0x17FC0076, {0x00}, true));
-    r.sec(&kKl15On, true, VWEGOLF_OBD_FOREIGN_HOLD_MS / 1000 - 1);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_FOREIGN_HOLD_MS / 1000 - 1);
     CHECK(!r.list(), "VW 29-bit diagnostic frame too; still paused just under 10 min after the last frame");
-    r.sec(&kKl15On, true, 1 + VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
+    r.sec(&kChgOn, true, 1 + VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
     CHECK(r.list(), "10 min without foreign frames: requests resume");
 
-    r.sec(&kKl15On, true, 60);
+    r.sec(&kChgOn, true, 60);
     r.can1_rx(frame(0x7DF, {0x02, 0x01, 0x00}));
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(!r.list(), "OBD broadcast 0x7DF: paused again");
     r.v->test_obd_resume_cmd();
-    r.sec(&kKl15On, true, VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
     CHECK(r.list(), "xvg obd resume ends the pause for another tester");
 }
 
 static void test_obd_error_pause() {
     printf("\ntest_obd_error_pause\n");
     Rig r;
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS);
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS);
     CHECK(r.can1.start_count == 1, "can1 started");
     r.can1.error_state = CAN_errorstate_passive;  // start into the awake bus: receive errors
-    r.sec(&kKl15On, true, 3);
+    r.sec(&kChgOn, true, 3);
     CHECK(r.v->test_obd_pause() == 0 && r.can1.m_mode == CAN_MODE_ACTIVE, "error-passive within 5 s of the start: ignored");
     r.can1.error_state = CAN_errorstate_active;
-    r.sec(&kKl15On, true, 3);
+    r.sec(&kChgOn, true, 3);
     CHECK(r.list(), "requests running");
 
     r.can1.error_state = CAN_errorstate_passive;
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.v->test_obd_pause() == 2 /*ERROR*/ && !r.list(), "error-passive later: paused, list removed");
-    r.sec(&kKl15On, true, VWEGOLF_OBD_STOP_DELAY_SECS);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_STOP_DELAY_SECS);
     CHECK(r.can1.stop_count == 1 && r.can1.m_mode == CAN_MODE_OFF, "can1 stopped");
-    r.sec(&kKl15On, true, 60);
-    CHECK(r.can1.start_count == 1, "not restarted while the car stays on");
+    r.sec(&kChgOn, true, 60);
+    CHECK(r.can1.start_count == 1, "not restarted while the car keeps charging");
 
     r.sec(nullptr, false, VWEGOLF_BUS_TIMEOUT_SECS + 1);
     CHECK(r.v->test_car_state() == VWEGOLF_OFF && r.v->test_obd_pause() == 0, "car off: error pause ended");
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS);
-    CHECK(r.can1.start_count == 2, "next ignition: can1 started again");
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(r.can1.start_count == 2, "next charge: can1 started again");
 }
 
 static void test_obd_manual_pause() {
@@ -244,12 +246,12 @@ static void test_obd_manual_pause() {
     Rig r;
     r.to_requests();
     r.v->test_obd_pause_cmd();
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(!r.list(), "xvg obd pause: list removed at the next round");
-    r.sec(&kKl15On, true, VWEGOLF_OBD_STOP_DELAY_SECS + 30);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_STOP_DELAY_SECS + 30);
     CHECK(r.can1.stop_count == 1 && r.can1.start_count == 1, "can1 stopped and stays off");
     r.v->test_obd_resume_cmd();
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.can1.start_count == 2, "xvg obd resume: can1 started again");
 }
 
@@ -266,22 +268,22 @@ static void test_obd_can1_in_use() {
     {
         Rig r;
         r.can1.m_mode = CAN_MODE_LISTEN;  // started from the shell
-        r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 10);
+        r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 10);
         CHECK(r.can1.start_count == 0 && r.v->test_obd_can1_busy(), "can1 already running: not touched");
         r.sec(nullptr, false, VWEGOLF_BUS_TIMEOUT_SECS + 1);
         CHECK(r.v->test_obd_can1_busy(), "car off, can1 still running: still hands off");
         r.can1.m_mode = CAN_MODE_OFF;
         r.sec(nullptr, false);
         CHECK(!r.v->test_obd_can1_busy(), "can1 stopped by its user, car off: free again");
-        r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS);
-        CHECK(r.can1.start_count == 1, "next ignition: started by the e-Golf code");
+        r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS);
+        CHECK(r.can1.start_count == 1, "next charge: started by the e-Golf code");
         CHECK(r.can1.stop_count == 0, "never stopped what it did not start");
     }
     {
         Rig r;
         r.to_requests();
         r.can1.m_mode = CAN_MODE_LISTEN;  // `can can1 start listen` while it was ours
-        r.sec(&kKl15On, true, 5);
+        r.sec(&kChgOn, true, 5);
         CHECK(!r.v->test_obd_can1_owned() && r.v->test_obd_can1_busy(), "changed from outside: released");
         CHECK(r.can1.stop_count == 0 && r.can1.m_mode == CAN_MODE_LISTEN && !r.list(), "not stopped, no requests");
     }
@@ -291,11 +293,11 @@ static void test_obd_stopped_can1_flags() {
     printf("\ntest_obd_stopped_can1_flags\n");
     Rig r;
     r.to_requests();
-    r.sec(&kKl15Off, true, 1 + VWEGOLF_OBD_STOP_DELAY_SECS);
+    r.sec(&kChgOff, true, 1 + VWEGOLF_OBD_STOP_DELAY_SECS);
     CHECK(r.can1.m_mode == CAN_MODE_OFF, "can1 stopped");
     int clears = r.can1.clear_count;
     r.can1.m_status.error_flags = 0x40c7b;  // e.g. an error interrupt after the stop
-    r.sec(&kKl15Off);
+    r.sec(&kChgOff);
     CHECK(r.can1.clear_count == clears + 1 && r.can1.m_status.error_flags == 0, "flags on the stopped can1 cleared");
 }
 
@@ -317,11 +319,11 @@ static void test_obd_shutdown() {
 static void test_obd_shutdown_gate() {
     printf("\ntest_obd_shutdown_gate\n");
     Rig r;
-    for (int i = 0; i < 60 && !(r.v->test_obd_can1() == 2 /*READY*/ && !r.list()); i++) r.sec(&kKl15On);
+    for (int i = 0; i < 60 && !(r.v->test_obd_can1() == 2 /*READY*/ && !r.list()); i++) r.sec(&kChgOn);
     CHECK(r.v->test_obd_can1() == 2 && !r.list(), "can1 ready, poll list not installed yet");
     const int sets = r.base()->m_test_poll_list_sets;
     r.base()->ShuttingDown();  // vehicle module unload starts
-    r.sec(&kKl15On, true, VWEGOLF_OBD_GATE_REOPEN_ROUNDS + 5);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_GATE_REOPEN_ROUNDS + 5);
     CHECK(!r.list() && r.base()->m_test_poll_list_sets == sets,
           "after ShuttingDown: a PollerStateTicker call installs no poll list");
     r.v->test_obd_set_ticker_busy(true);
@@ -337,7 +339,7 @@ static void test_obd_other_frames() {
     for (int i = 0; i < 5; i++) {
         r.can1_rx(frame(0x1B000010, {0x10, 0x00}, true));  // e.g. a gateway network frame not seen so far
         r.can1_rx(frame(0x3C0, {0x00}));
-        r.sec(&kKl15On);
+        r.sec(&kChgOn);
     }
     CHECK(r.list(), "non-diagnostic frames on can1: no pause");
     OvmsWriter w;
@@ -349,17 +351,17 @@ static void test_obd_poll_state_retry() {
     printf("\ntest_obd_poll_state_retry\n");
     Rig r;
     r.to_requests();
-    CHECK(r.poll_state() == VWEGOLF_ON, "poll state ON");
+    CHECK(r.poll_state() == VWEGOLF_CHARGING, "poll state CHARGING");
     MyPollers.drop_state = true;  // full poll queue: the change is lost
-    r.sec(&kKl15Off);
-    CHECK(r.base()->m_poll_state == VWEGOLF_AWAKE && r.poll_state() == VWEGOLF_ON, "change to AWAKE lost");
+    r.sec(&kChgOff);
+    CHECK(r.base()->m_poll_state == VWEGOLF_AWAKE && r.poll_state() == VWEGOLF_CHARGING, "change to AWAKE lost");
     MyPollers.drop_state = false;
-    r.sec(&kKl15Off, true, VWEGOLF_OBD_STATE_RETRY_SECS - 2);
-    CHECK(r.poll_state() == VWEGOLF_ON, "not resent before the retry time");
-    r.sec(&kKl15Off);
+    r.sec(&kChgOff, true, VWEGOLF_OBD_STATE_RETRY_SECS - 2);
+    CHECK(r.poll_state() == VWEGOLF_CHARGING, "not resent before the retry time");
+    r.sec(&kChgOff);
     CHECK(r.poll_state() == VWEGOLF_AWAKE, "resent after the retry time: poller runs AWAKE");
     int sets = r.base()->m_test_poll_state_sets;
-    r.sec(&kKl15Off, true, 10);
+    r.sec(&kChgOff, true, 10);
     CHECK(r.base()->m_test_poll_state_sets == sets, "applied: nothing more sent");
 }
 
@@ -368,13 +370,13 @@ static void test_obd_stop_waits_for_list() {
     Rig r;
     r.to_requests();
     r.poll_rounds = false;  // poller task stuck: the list is not removed
-    r.sec(&kKl15Off, true, VWEGOLF_OBD_STOP_DELAY_SECS + 3);
+    r.sec(&kChgOff, true, VWEGOLF_OBD_STOP_DELAY_SECS + 3);
     CHECK(r.list() && r.can1.stop_count == 0, "list still installed: can1 not stopped");
-    r.sec(&kKl15Off, true, VWEGOLF_OBD_STOP_TIMEOUT_SECS);
+    r.sec(&kChgOff, true, VWEGOLF_OBD_STOP_TIMEOUT_SECS);
     CHECK(r.can1.stop_count == 1 && r.can1.m_mode == CAN_MODE_OFF, "timeout: can1 stopped anyway");
     CHECK(r.list(), "... the list is left to the poller task (no poller mutexes from Ticker1)");
     r.poll_rounds = true;
-    r.sec(&kKl15Off);
+    r.sec(&kChgOff);
     CHECK(!r.list(), "poller task back: its next round removes the list");
 }
 
@@ -382,7 +384,7 @@ static void test_obd_start_failure() {
     printf("\ntest_obd_start_failure\n");
     Rig r;
     r.can1.start_result = ESP_FAIL;
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 60);
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 60);
     CHECK(r.can1.start_count == 1 && r.v->test_obd_start_failed(), "start failed: tried once, not every second");
     CHECK(r.can1.m_mode == CAN_MODE_OFF && r.can1.stop_count == 1 && r.can1.clear_count >= 1,
           "failed start left the mode set (as esp32can): can1 put back to off and cleared");
@@ -391,30 +393,30 @@ static void test_obd_start_failure() {
     CHECK(MyPollers.can1_poweroff == OvmsPollers::BusPoweroff::None, "registered without auto power-off");
     r.sec(nullptr, false, VWEGOLF_BUS_TIMEOUT_SECS + 1);
     CHECK(!r.v->test_obd_start_failed(), "car off: may try again");
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 5);
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 5);
     CHECK(r.can1.start_count == 2 && r.v->test_obd_start_failed() && r.can1.m_mode == CAN_MODE_OFF,
           "restart of a registered can1 fails too: detected by the result, can1 off");
     r.sec(nullptr, false, VWEGOLF_BUS_TIMEOUT_SECS + 1);
     r.can1.start_result = ESP_OK;
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS);
-    CHECK(r.can1.start_count == 3 && r.can1.m_mode == CAN_MODE_ACTIVE, "next ignition: started");
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS);
+    CHECK(r.can1.start_count == 3 && r.can1.m_mode == CAN_MODE_ACTIVE, "next charge: started");
 }
 
 static void test_obd_config_changed() {
     printf("\ntest_obd_config_changed\n");
     Rig r(false);
     MyConfig.SetParamValue("xvg", "obd.enable", "yes");
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 2);
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 2);
     CHECK(r.can1.start_count == 0, "config not re-read every second");
     r.config_changed("vehicle");
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.can1.start_count == 0, "change of another config instance: ignored");
     r.config_changed();
-    r.sec(&kKl15On);
+    r.sec(&kChgOn);
     CHECK(r.can1.start_count == 1, "xvg changed: enabled, can1 started");
     MyConfig.SetParamValue("xvg", "obd.enable", "no");
     r.v->ConfigChanged(nullptr);  // config.mounted: all instances
-    r.sec(&kKl15On, true, VWEGOLF_OBD_STOP_DELAY_SECS + 2);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_STOP_DELAY_SECS + 2);
     CHECK(r.can1.m_mode == CAN_MODE_OFF, "config reloaded: disabled, can1 stopped");
 }
 
@@ -447,9 +449,9 @@ static void test_obd_can1_reset_gap() {
     Rig r;
     r.to_requests();
     r.can1.m_mode = CAN_MODE_OFF;  // a bus Reset() (Stop + Start) seen in its gap
-    r.sec(&kKl15On, false);
+    r.sec(&kChgOn, false);
     r.can1.m_mode = CAN_MODE_ACTIVE;
-    r.sec(&kKl15On, true, 5);
+    r.sec(&kChgOn, true, 5);
     CHECK(r.v->test_obd_can1_owned() && !r.v->test_obd_can1_busy() && r.list(), "one tick not ACTIVE: still ours");
 }
 
@@ -465,7 +467,7 @@ static void test_obd_pause_wording() {
     {
         Rig r;
         r.can1.m_mode = CAN_MODE_LISTEN;  // started from the shell
-        r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 2);
+        r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 2);
         OvmsWriter w;
         r.v->test_obd_pause_cmd(&w);
         CHECK(w.out.find("left running") != std::string::npos && w.out.find("can1 stops") == std::string::npos,
@@ -499,9 +501,9 @@ static void test_obd_bms_age_long_ago() {
 static void test_obd_aux12v_refreshed() {
     printf("\ntest_obd_aux12v_refreshed\n");
     Rig r;
-    r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 2);
+    r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 2);
     const int before = g_metrics.writes["ms_v_env_aux12v"];
-    r.sec(&kKl15On, true, 5);
+    r.sec(&kChgOn, true, 5);
     CHECK(StandardMetrics.ms_v_env_aux12v->AsBool() && g_metrics.writes["ms_v_env_aux12v"] - before == 5,
           "state unchanged: v.e.aux12v still set every second (no staleness)");
 }
@@ -511,16 +513,16 @@ static void test_obd_long_uptime() {
     Rig r;
     r.to_requests();
     r.can1_rx(frame(0x7E0, {0x02, 0x10, 0x03}));
-    r.sec(&kKl15On, true, VWEGOLF_OBD_FOREIGN_HOLD_MS / 1000 + 1);
-    r.sec(&kKl15Off, true, 3);
+    r.sec(&kChgOn, true, VWEGOLF_OBD_FOREIGN_HOLD_MS / 1000 + 1);
+    r.sec(&kChgOff, true, 3);
     r.sec(nullptr, false, VWEGOLF_BUS_TIMEOUT_SECS + 1);
     CHECK(r.v->test_car_state() == VWEGOLF_OFF && r.can1.m_mode == CAN_MODE_OFF, "tester gone, car asleep");
     g_tick_count += 30u * 24 * 3600 * 1000;  // 30 days later (old stamps now look "negative")
-    r.sec(&kKl15On, false, VWEGOLF_STATE_ENTRY_SECS + 5);
+    r.sec(&kChgOn, false, VWEGOLF_STATE_ENTRY_SECS + 5);
     CHECK(r.can1.m_mode == CAN_MODE_ACTIVE && r.v->test_obd_can1() == 1 /*SETTLING*/,
           "30 days on, no gateway frame: can1 settling, not ready on an old gateway time");
     CHECK(!r.list(), "no requests");
-    r.sec(&kKl15On, true, 2 + VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
+    r.sec(&kChgOn, true, 2 + VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
     CHECK(r.list(), "gateway frames: requests start, no stale 'another tester' pause");
 }
 
@@ -545,24 +547,24 @@ static void test_obd_resume_clears_blocks() {
     {
         Rig r;
         r.can1.start_result = ESP_FAIL;
-        r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 5);
+        r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 5);
         CHECK(r.v->test_obd_start_failed() && r.can1.start_count == 1, "start failed");
         r.can1.start_result = ESP_OK;
         r.v->test_obd_resume_cmd();
-        r.sec(&kKl15On);
+        r.sec(&kChgOn);
         CHECK(r.can1.start_count == 2 && r.can1.m_mode == CAN_MODE_ACTIVE, "xvg obd resume: started again at once");
     }
     {
         Rig r;
         r.can1.m_mode = CAN_MODE_LISTEN;  // started from the shell
-        r.sec(&kKl15On, true, VWEGOLF_STATE_ENTRY_SECS + 2);
+        r.sec(&kChgOn, true, VWEGOLF_STATE_ENTRY_SECS + 2);
         OvmsWriter w;
         r.v->test_obd_resume_cmd(&w);
         CHECK(r.v->test_obd_can1_busy() && w.out.find("can can1 stop") != std::string::npos,
               "resume with someone else's can1 running: still hands off, says why");
         r.can1.m_mode = CAN_MODE_OFF;  // `can can1 stop`
         r.v->test_obd_resume_cmd();
-        r.sec(&kKl15On);
+        r.sec(&kChgOn);
         CHECK(!r.v->test_obd_can1_busy() && r.can1.start_count == 1, "stopped, resume: started by the e-Golf code");
     }
 }
@@ -577,12 +579,12 @@ static void test_obd_flapping_gate_rate() {
     r.v->IncomingPollTxCallback(job, true);  // 22 7448 sent now
     const int sets = r.base()->m_test_poll_list_sets;
     for (int i = 0; i < 10; i++) {  // gateway frames 2 s apart: the gate closes and opens again
-        r.sec(&kKl15On, false, 2);
-        r.sec(&kKl15On, true, 3);
+        r.sec(&kChgOn, false, 2);
+        r.sec(&kChgOn, true, 3);
     }
     CHECK(!r.list() && r.base()->m_test_poll_list_sets == sets + 1,
           "gate flapping for 50 s after a request: list removed, not installed again (no extra request)");
-    r.sec(&kKl15On, true, 12);
+    r.sec(&kChgOn, true, 12);
     CHECK(r.list(), "60 s after the last request: installed again");
 }
 
@@ -594,8 +596,8 @@ static void test_obd_flapping_gate_failed_tx() {
     OvmsPoller::poll_job_t job;
     for (int i = 0; i < 10; i++) {
         r.v->IncomingPollTxCallback(job, false);  // every request fails
-        r.sec(&kKl15On, false, 2);
-        r.sec(&kKl15On, true, 3);
+        r.sec(&kChgOn, false, 2);
+        r.sec(&kChgOn, true, 3);
     }
     CHECK(r.base()->m_test_poll_list_sets == sets + 1, "failed requests also hold the reinstall back");
 }
@@ -604,21 +606,21 @@ static void test_obd_status_left_for_other_users() {
     printf("\ntest_obd_status_left_for_other_users\n");
     Rig r;
     r.to_requests();
-    r.sec(&kKl15Off, true, 1 + VWEGOLF_OBD_STOP_DELAY_SECS);
+    r.sec(&kChgOff, true, 1 + VWEGOLF_OBD_STOP_DELAY_SECS);
     CHECK(r.can1.m_mode == CAN_MODE_OFF, "can1 stopped by the e-Golf code");
     r.can1.m_mode = CAN_MODE_ACTIVE;  // the user starts it (`can can1 start ...`)
-    r.sec(&kKl15Off);
+    r.sec(&kChgOff);
     r.can1.m_mode = CAN_MODE_OFF;     // ... and stops it again, with errors to inspect
     r.can1.m_status.error_flags = 0x800c11;
     const int clears = r.can1.clear_count;
-    r.sec(&kKl15Off, true, 3);
+    r.sec(&kChgOff, true, 3);
     CHECK(r.can1.clear_count == clears && r.can1.m_status.error_flags == 0x800c11,
           "can1 used by someone else since our stop: its status is left alone");
 }
 
 void test_obd_all() {
     test_obd_disabled_by_default();
-    test_obd_ignition_cycle();
+    test_obd_charge_cycle();
     test_obd_send_gate();
     test_obd_foreign_tester();
     test_obd_error_pause();

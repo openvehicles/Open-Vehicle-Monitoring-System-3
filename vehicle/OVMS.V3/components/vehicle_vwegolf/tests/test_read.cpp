@@ -4,6 +4,7 @@
 
 #include "mock/mock_ovms.hpp"
 #include "../src/vehicle_vwegolf.h"
+#include "bms_sim.hpp"
 #include "../src/egolf/bms.h"
 
 #include <cmath>
@@ -61,6 +62,8 @@ struct Rig {
     OvmsVehicleVWeGolf* v = nullptr;
     bool poll_rounds = true;  // false: the poller task does not run a round
     bool gateway = true;      // false: no gateway frame on can1
+    BmsSim sim;
+    bool cells_answer = true;
 
     Rig() {
         g_metrics = MetricStore{};
@@ -96,6 +99,7 @@ struct Rig {
             }
             base()->Ticker1(1);
             if (poll_rounds && base()->m_can1) v->PollerStateTicker(base()->m_can1);
+            if (cells_answer) sim.answer(base());
         }
     }
     void kcan(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan3(&c); }
@@ -113,8 +117,7 @@ struct Rig {
         auto q = request();
         base()->m_test_poll_requests.erase("!v.xvg.health");
         if (q) q->Succeed(data);
-        sec(&kKcan);  // result applied
-        sec(&kKcan);  // session ends
+        sec(&kKcan, 4);  // result applied, cells read and applied, session ends
     }
     int nm_frames() {
         int n = 0;
@@ -181,7 +184,8 @@ static void test_read_wake() {
           "session over: wake released (release frame)");
     OvmsWriter w;
     r.v->test_obd_status_cmd(&w);
-    CHECK(w.out.find("Read (command):  last 0 min ago, woken: 98.50 Ah, SOH 88.7 % (estimate)") != std::string::npos,
+    CHECK(w.out.find("Read (command):  last 0 min ago, woken: 98.50 Ah, SOH 88.7 % (estimate); cells 3.863-3.870 V, modules "
+                     "10.5-13.5 C") != std::string::npos,
           "status: last read with its result");
     CHECK(w.out.find("Read with wake:  allowed again in 15 min") != std::string::npos, "status: 15 min gap");
     r.sec(&kKcan, 5);
@@ -292,14 +296,18 @@ static void test_read_on() {
     printf("\ntest_read_on\n");
     Rig r;
     r.sec(&kKl15On, VWEGOLF_STATE_ENTRY_SECS + 4);
+    CHECK(r.can1.start_count == 0, "car on: can1 off, nothing read by itself");
     CHECK(r.cmd(true).find("Reading") != std::string::npos, "car on: read wake = plain read");
-    r.sec(&kKl15On);
-    CHECK(r.request() != nullptr && r.nm_frames() == 0 && !r.v->test_wake_session(), "read at once, no wake / hold");
+    r.sec(&kKl15On, 5);
+    CHECK(r.request() != nullptr && r.nm_frames() == 0 && !r.v->test_wake_session(),
+          "can1 started and read, no wake / hold");
     auto q = r.request();
     r.base()->m_test_poll_requests.erase("!v.xvg.health");
     q->Succeed(kReply);
-    r.sec(&kKl15On, 2);
+    r.sec(&kKl15On, 4);
     CHECK(r.v->test_read_phase() == 0, "session over");
+    r.sec(&kKl15On, 5);
+    CHECK(r.can1.m_mode == CAN_MODE_OFF, "car still on: can1 stopped again after the read");
     CHECK(r.cmd(true).find("Reading") != std::string::npos, "no 15 min gap after a read that did not wake");
 }
 
@@ -318,12 +326,12 @@ static void test_read_takes_auto_read() {
     auto q = r.request();
     r.base()->m_test_poll_requests.erase("!v.xvg.health");
     q->Succeed(kReply);
-    r.sec(&kChgOn, 2);
+    r.sec(&kChgOn, 4);
     CHECK(r.v->test_read_phase() == 0, "session finished with that result");
     OvmsWriter w;
     r.v->test_obd_status_cmd(&w);
     CHECK(w.out.find("car charging: 98.50 Ah") != std::string::npos, "status: the session's result (not 60 s)");
-    CHECK(r.base()->m_test_poll_request_count == 1, "no second read");
+    CHECK(r.base()->m_test_poll_request_names["!v.xvg.health"] == 1, "no second read");
 }
 
 // Fix 1, other case: an automatic read already in flight at the session start is not the session's; the session

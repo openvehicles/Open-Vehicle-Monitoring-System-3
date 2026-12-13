@@ -856,6 +856,7 @@ extern void test_variant_all();
 extern void test_health_all();
 extern void test_read_all();
 extern void test_charge_all();
+extern void test_cells_all();
 
 int main() {
     printf("=== vehicle_vwegolf CAN decode tests ===\n");
@@ -887,6 +888,7 @@ int main() {
     test_health_all();
     test_read_all();
     test_charge_all();
+    test_cells_all();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

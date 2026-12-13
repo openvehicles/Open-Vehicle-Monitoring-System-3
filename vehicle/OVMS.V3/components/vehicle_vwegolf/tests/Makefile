@@ -24,7 +24,8 @@ SRC := mock/mock_ovms.cpp \
        test_variant.cpp \
        test_health.cpp \
        test_read.cpp \
-       test_charge.cpp
+       test_charge.cpp \
+       test_cells.cpp
 
 all: test
 

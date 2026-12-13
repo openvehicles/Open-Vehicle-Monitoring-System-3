@@ -26,6 +26,7 @@
 #include "egolf/bms.h"
 
 #include <cmath>
+#include <cstdio>
 
 static inline uint16_t U16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
 
@@ -159,6 +160,77 @@ float VWeGolfBmsSoh(float capacity_ah, float nominal_ah) {
 float VWeGolfBmsCycles(float kwh_out, float nominal_kwh) {
     if (nominal_kwh <= 0) return 0;
     return Round1(kwh_out / nominal_kwh);
+}
+
+// A batch: values first .. first + count - 1 (0-based) of the cells or the modules.
+struct Batch {
+    bool cells;
+    int first, count;
+};
+static Batch BatchOf(int batch) {
+    const bool cells = batch < VWEGOLF_BMS_CELL_BATCHES;
+    const int first = (cells ? batch : batch - VWEGOLF_BMS_CELL_BATCHES) * VWEGOLF_BMS_BATCH_SIZE;
+    const int left = (cells ? VWEGOLF_BMS_CELL_GROUPS : VWEGOLF_BMS_MODULES) - first;
+    return {cells, first, left < VWEGOLF_BMS_BATCH_SIZE ? left : VWEGOLF_BMS_BATCH_SIZE};
+}
+
+static uint16_t ValueDid(const Batch& b, int i) {
+    i += b.first;
+    if (b.cells) return 0x1E40 + i;
+    return i < 16 ? 0x1EAE + i : 0x7425 + i - 16;
+}
+
+uint16_t VWeGolfBmsBatchRequest(int batch, std::string& more) {
+    const Batch b = BatchOf(batch);
+    more.clear();
+    for (int i = 1; i < b.count; i++) {
+        const uint16_t did = ValueDid(b, i);
+        more.push_back((char)(did >> 8));
+        more.push_back((char)(did & 0xFF));
+    }
+    return ValueDid(b, 0);
+}
+
+bool VWeGolfBmsParseBatch(int batch, const uint8_t* data, size_t len, VWeGolfBmsCells& out) {
+    const Batch b = BatchOf(batch);
+    const size_t size = b.cells ? 2 : 1;
+    size_t pos = 0;
+    for (int i = 0; i < b.count; i++) {
+        if (i > 0) {
+            if (pos + 2 > len || U16(data + pos) != ValueDid(b, i)) return false;
+            pos += 2;
+        }
+        if (data == nullptr || pos + size > len) return false;
+        if (b.cells) {
+            const float v = (U16(data + pos) + 1000) / 1000.0f;
+            if (v < VWEGOLF_BMS_MIN_CELL_V || v > VWEGOLF_BMS_MAX_CELL_V) return false;
+            out.volt[b.first + i] = v;
+        } else {
+            const float t = data[pos] / 2.0f - 40.0f;
+            if (data[pos] >= 0xFE || t < VWEGOLF_BMS_MIN_MODULE_C || t > VWEGOLF_BMS_MAX_MODULE_C) return false;
+            out.temp[b.first + i] = t;
+        }
+        pos += size;
+    }
+    return true;
+}
+
+std::string VWeGolfBmsBatchName(int batch) {
+    const Batch b = BatchOf(batch);
+    char name[24];
+    snprintf(name, sizeof(name), "%s %d-%d", b.cells ? "cells" : "modules", b.first + 1, b.first + b.count);
+    return name;
+}
+
+VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n) {
+    VWeGolfBmsExtremes e;
+    for (int i = 0; i < n; i++) {
+        if (i == 0 || values[i] > values[e.max_num - 1]) e.max_num = i + 1;
+        if (i == 0 || values[i] < values[e.min_num - 1]) e.min_num = i + 1;
+    }
+    e.max = values[e.max_num - 1];
+    e.min = values[e.min_num - 1];
+    return e;
 }
 
 bool VWeGolfBmsConsumption(float kwh_out, float share_regen, float odometer_km, float& kwh_per_100km) {

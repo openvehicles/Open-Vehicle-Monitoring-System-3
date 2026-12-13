@@ -147,6 +147,7 @@ struct Rig {
     const OvmsPoller::poll_pid_t* list_seen = nullptr;
     int sets_seen = 0;
     uint32_t next_poll = 0;
+    int round = 0;
     bool gateway = true;
     // The BMS's energy counter (1E32): runs with the real battery power, whatever the single readings show.
     double counter_kwh = 16439.5771;
@@ -215,17 +216,20 @@ struct Rig {
             pos += len;
         }
     }
-    // The poller: a new list sends every entry at once, then every 60 s.
+    // The poller: a new list sends every entry at once, then each at its interval.
     void poll_round() {
         if (base()->m_test_poll_list_sets != sets_seen) {
             sets_seen = base()->m_test_poll_list_sets;
             next_poll = g_tick_count;
+            round = 0;
         }
         if (!list() || (int32_t)(g_tick_count - next_poll) < 0) return;
         next_poll = g_tick_count + 60000;
+        const int secs = 60 * round++;  // since the list was installed
         for (int i = 0; i < entries(); i++) {
             const OvmsPoller::poll_pid_t e = list()[i];
-            if (e.polltime[v->test_car_state()] == 0) continue;
+            const int interval = e.polltime[v->test_car_state()];
+            if (interval == 0 || secs % interval != 0) continue;
             sent.push_back(e.txmoduleid);
             OvmsPoller::poll_job_t job;
             job.type = e.type;
@@ -534,7 +538,7 @@ static void test_charge_dc() {
         Rig r;
         r.charge(600, kModeDc);
         CHECK(r.entries() == 2 && r.list()[0].pid == 0x7448 && r.list()[1].pid == 0x1E32,
-              "DC charging: only the BMS mode and its energy counter");
+              "DC charging: only the BMS (mode, energy counter)");
         CHECK(r.count(0x744) == 0 && r.count(0x765) == 0, "no request to the charger units");
         CHECK(near(num("ms_v_charge_current"), 5) && g_metrics.strings["xvg.c.source"] == "pack", "battery side");
         CHECK(near(num("ms_v_charge_kwh"), 1.5446 / 6, 0.03) && !defined("ms_v_charge_kwh_grid"),
@@ -634,7 +638,7 @@ static void test_charge_gating() {
         Rig r;
         r.sec(2, kChgOff);
         r.sec(60);  // no ChargeState heard yet
-        CHECK(r.entries() == 2 && r.count(0x744) == 0, "charge mode unknown: only the BMS mode and energy counter");
+        CHECK(r.entries() == 2 && r.count(0x744) == 0, "charge mode unknown: only the BMS");
         r.kcan(kModeAc);
         r.sec(1);
         CHECK(r.list() == nullptr, "mode AC: old list removed");

@@ -166,6 +166,9 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 }
 
 OvmsVehicleVWeGolf::~OvmsVehicleVWeGolf() {
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+    MyWebServer.DeregisterPage("/xvg/battmon");
+#endif
     ObdShutdown();
     MyEvents.DeregisterEvent(TAG);
     MyCommandApp.UnregisterCommand("xvg");
@@ -1179,7 +1182,7 @@ const char* VWeGolfCarStateName(uint8_t state) {
 }
 
 // Car-state model, from passive evidence only. It sends nothing: the state only tells later code when
-// the car is awake enough for diagnostic requests (CHARGING / ON) and when nothing may be sent at all.
+// diagnostic requests may be sent (CHARGING; the other states only for `xvg obd read`).
 //   CHARGING  charging flag (0x594, from KCAN or, while KCAN sleeps, FCAN) and a bus still active: the
 //             flag alone stays set after a silent stop by design (CCS keeps KCAN silent while charging)
 //   ON        ignition on (KL15 from 0x3C0; READY not required)
