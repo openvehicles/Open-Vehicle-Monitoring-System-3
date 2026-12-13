@@ -97,8 +97,8 @@ class VWeGolfBatteryControl {
                                            // climate. STOP is op-specific: OFF arms the pure-charge op
                                            // first, so it's blocked while climate is on.)
     bool SetChargeCurrent(uint16_t amps);  // set the charge-current limit (persistent settings edit via
-                                           // profile-0 RMW, NO trigger). Amps are snapped to the car's
-                                           // allowed steps {5,10,13,32} and hard-capped at 0x20 (see .cpp).
+                                           // profile-0 RMW, NO trigger). Amps are clamped to 2-32
+                                           // (0x20 hard cap, see .cpp).
 
     // Read-only: fetch the full charge-profile array (all "charge locations", profiles 0-3) and
     // publish them for the CLI. Runs the same wake -> handshake -> profile-array GET path as the

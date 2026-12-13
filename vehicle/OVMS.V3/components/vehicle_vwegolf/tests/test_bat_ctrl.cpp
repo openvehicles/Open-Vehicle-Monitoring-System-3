@@ -869,12 +869,14 @@ void test_set_charge_current_auto_apply() {
 
 void test_set_charge_current_clamps() {
     printf("\ntest_set_charge_current_clamps\n");
-    // maxCurrent must snap to an allowed BCU step {5,10,13,32} (the car's actual selection; no 16).
-    CHECK(bap::egolf::clampMaxCurrent(13) == 13, "13 A is exact (allowed)");
-    CHECK(bap::egolf::clampMaxCurrent(12) == 13, "12 A snaps to 13");
-    CHECK(bap::egolf::clampMaxCurrent(16) == 13, "16 A snaps to 13 (not an allowed step)");
-    CHECK(bap::egolf::clampMaxCurrent(7)  == 5,  "7 A snaps to 5");
-    CHECK(bap::egolf::clampMaxCurrent(0)  == 5,  "0 A snaps to 5 (min)");
+    // maxCurrent passes through unchanged from 2 to 32 A and is clamped outside that range.
+    CHECK(bap::egolf::clampMaxCurrent(13) == 13, "13 A passes through");
+    CHECK(bap::egolf::clampMaxCurrent(7)  == 7,  "7 A passes through (not a car-UI step)");
+    CHECK(bap::egolf::clampMaxCurrent(16) == 16, "16 A passes through");
+    CHECK(bap::egolf::clampMaxCurrent(4)  == 4,  "4 A passes through");
+    CHECK(bap::egolf::clampMaxCurrent(2)  == 2,  "2 A is the minimum");
+    CHECK(bap::egolf::clampMaxCurrent(1)  == 2,  "1 A raised to the 2 A minimum");
+    CHECK(bap::egolf::clampMaxCurrent(0)  == 2,  "0 A raised to the 2 A minimum");
     // SAFETY: never above the 0x20 hard limit (a higher value bricks the car's charging).
     CHECK(bap::egolf::clampMaxCurrent(32)  == 0x20, "32 A = 'Max' = the hard ceiling 0x20");
     CHECK(bap::egolf::clampMaxCurrent(40)  == 0x20, "40 A capped to 0x20 (hard limit)");
