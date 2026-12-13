@@ -147,13 +147,13 @@ class esp32wifi : public pcp, public InternalRamAllocated
     bool m_good_signal;
     bool m_sta_bad_signal;
     bool m_manual_disconnect;
-    int m_flap_timeout;                          //!< Wifi flapping reconnect pause timeout in minutes (0 = disabled, default 5)
-    static constexpr size_t WIFI_FLAP_MAX_ENTRIES = 8;
+    int m_flap_timeout;                          //!< Wifi flapping reconnect pause timeout in minutes (0 = disabled, default 0)
+    static constexpr size_t WIFI_FLAP_MAX_ENTRIES = 3;  //!< Maximum number of flapping stations to track
     struct wifi_flap_entry_t
       {
-      uint8_t bssid[6];                          //!< BSSID of flapping station
-      char ssid[33];                             //!< SSID of flapping station
       uint32_t cooldown_until;                   //!< Monotonic timestamp until reconnect is paused (0 = unused)
+      uint32_t ssid_crc;                         //!< CRC32 of flapping station SSID (0 = none)
+      uint8_t bssid[6];                          //!< BSSID of flapping station
       };
     wifi_flap_entry_t m_flap_entries[WIFI_FLAP_MAX_ENTRIES];
     int m_ap2client_timeout;                     //!< Wifi Mode APClient to client timeout in minutes
