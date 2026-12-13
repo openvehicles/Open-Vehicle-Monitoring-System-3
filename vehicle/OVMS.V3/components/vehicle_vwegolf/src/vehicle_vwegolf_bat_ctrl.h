@@ -176,6 +176,10 @@ class VWeGolfBatteryControl {
     // Whether the TimerState enable mask was actually read this command. If false, enabledMask is the
     // reset default (0) and must NOT be shown as "all disabled" — the enable state is simply unknown.
     bool TimerMaskSeen() const { return m_timer_mask_seen; }
+    // After a failed command: if the BCU rejected it with a BAP error, write "rejected by the battery
+    // control unit: <name> (error 0xNN)" into out and return true. Used for the failure notification
+    // and by the CLI commands.
+    bool RejectionText(char* out, size_t cap) const;
 
     // Per-second tick, forwarded from OvmsVehicleVWeGolf::Ticker1. Holds the NM-wake bridge
     // and backstops lost replies. bus_alive = KCAN has had live traffic within the timeout.
@@ -389,6 +393,7 @@ class VWeGolfBatteryControl {
                                       // so the RUNNING charge picks up the new current (else it ignores it)
     bool    m_confirmed     = false;  // BCU echoed "49 58 <flag>" matching the request
     bool    m_error         = false;  // BCU returned a BAP ERROR response to the request
+    int16_t m_error_code    = -1;     // that error's code (first body byte), -1 = none sent
     bool    m_tx_fail       = false;  // a CAN write failed and the BCU was never heard
     uint8_t m_wake_hold     = 0;      // Ticker1 countdown for the NM-wake bridge (seconds)
     uint8_t m_phase_secs    = 0;      // seconds in the current phase (lost-reply backstop timer)

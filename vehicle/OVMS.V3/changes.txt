@@ -1,6 +1,11 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
+    failure alert and the log, e.g. "rejected by the battery control unit: start refused, charge
+    plug not locked (error 0x42)" for a charge start with the cable unplugged or not locked; codes
+    not seen on a car yet read "unknown error (error 0xNN)". Console commands (charge profile / timer) rejected by the car say so instead of
+    "The vehicle did not respond".
 - Nissan Leaf, model year set to 2013 or later (not ZE1):
     - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
       set when shifting to D or R and the trip counters were not reset.
