@@ -67,10 +67,9 @@ bool VWeGolfBatteryControl::Charge(bool enable) {
 }
 
 bool VWeGolfBatteryControl::SetChargeCurrent(uint16_t amps) {
-    // Snap to an allowed BCU step {5,10,13,32} — the car turns any out-of-set value into 10 A (it
-    // echoes the requested value but charges at 10 A), so snapping to the nearest valid step is what
-    // the user actually gets. clampMaxCurrent also enforces the 0x20 hard cap (again capped in
-    // SendArm) — a maxCurrent above 0x20 bricks the car's charging until a factory reset.
+    // Any whole amp value from 2 to 32 is written as requested — the car charges with values outside the
+    // steps its own UI offers. clampMaxCurrent keeps the value in that range and enforces the 0x20 hard cap
+    // (again capped in SendArm) — a maxCurrent above 0x20 bricks the car's charging until a factory reset.
     return Begin(BC_SET_CURRENT, /*enable=*/true, bap::egolf::clampMaxCurrent(amps));
 }
 
@@ -197,6 +196,7 @@ bool VWeGolfBatteryControl::Begin(BcOp op, bool enable, uint16_t param) {
     m_apply         = (op == BC_SET_CURRENT) && StandardMetrics.ms_v_charge_inprogress->AsBool();
     m_confirmed     = false;
     m_error         = false;
+    m_error_code    = -1;
     m_tx_fail       = false;
     m_have_profile0 = false;
     m_arm_skipped   = false;
@@ -377,11 +377,11 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
             m_list_state = LIST_FAILED;
             ESP_LOGW(TAG, "%s FAILED — releasing NM (no response / not confirmed)", what);
         } else {
-            char reason[96];
+            char reason[160], rejected[96];
             // Every command (ON, OFF, SET_CURRENT) reads profile 0 first to arm the matching op, so a
             // missing read is always a valid failure cause.
             const char* cause =
-                m_error     ? "rejected by the battery control unit"
+                RejectionText(rejected, sizeof(rejected)) ? rejected
                 : m_tx_fail ? "CAN transmit error (try 'can can3 reset')"
                 : !m_have_profile0
                             ? "could not read the vehicle's profile (no response)"
@@ -493,10 +493,18 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
         // past a rejection would keep hammering the BCU and could then falsely confirm on a stray
         // later echo. Ticker1's terminal outcome notifies the failure and releases the wake bridge.
         m_error = true;
+        m_error_code = (el.bodyLen >= 1 && el.body != nullptr) ? el.body[0] : -1;
         m_phase = CP_DONE;
         if (m_wake_hold > 1) m_wake_hold = 1;  // release + notify on the next tick
-        ESP_LOGW(TAG, "BatteryControl BAP ERROR (func 0x%02X) — rejected; aborting (no retry)",
-                 el.func);
+        if (m_error_code >= 0) {
+            char name[48];
+            bap::egolf::bapErrorName((uint8_t)m_error_code, name, sizeof(name));
+            ESP_LOGW(TAG, "BatteryControl BAP ERROR (func 0x%02X) code 0x%02X (%s) — rejected; aborting (no retry)",
+                     el.func, (unsigned)m_error_code, name);
+        } else {
+            ESP_LOGW(TAG, "BatteryControl BAP ERROR (func 0x%02X), no code — rejected; aborting (no retry)",
+                     el.func);
+        }
         return;
     }
 
@@ -776,7 +784,7 @@ void VWeGolfBatteryControl::InitStatusMetrics() {
     m_ms_charge_mode         = MyMetrics.InitString("xvg.v.c.bcu.mode", SM_STALE_MID, "no data");
     m_ms_charge_state        = MyMetrics.InitString("xvg.v.c.bcu.state", SM_STALE_MID, "no data");
     m_ms_charge_raw          = MyMetrics.InitString("xvg.v.c.bcu.raw", SM_STALE_MID, "");
-    // Remaining charge time by the minute (v.c.duration.full from 0x594 has 5-minute steps). -1 = none.
+    // Remaining charge time from the BCU, in 5-minute steps like v.c.duration.full (0x594). -1 = none.
     m_ms_charge_remaining    = MyMetrics.InitInt("xvg.v.c.bcu.remaining", SM_STALE_MID, -1, Minutes);
     // ChargeState byte 8: what started the charge, and HV battery conditioning (firmware names).
     m_ms_charge_startreason  = MyMetrics.InitString("xvg.v.c.bcu.startreason", SM_STALE_MID, "no data");
@@ -1036,6 +1044,19 @@ void VWeGolfBatteryControl::ClearStatus() {
 bool VWeGolfBatteryControl::BapClimateAuthoritative() const {
     return m_cs_state != 0xFF && m_cs_age <= kClimateFreshSecs &&
            m_cs_state != bap::egolf::CS_ABORT_IGNITION_ON && m_cs_state != bap::egolf::CS_INIT;
+}
+
+bool VWeGolfBatteryControl::RejectionText(char* out, size_t cap) const {
+    if (!m_error || cap == 0) return false;
+    if (m_error_code < 0) {
+        snprintf(out, cap, "rejected by the battery control unit");
+    } else {
+        char name[48];
+        bap::egolf::bapErrorName((uint8_t)m_error_code, name, sizeof(name));
+        snprintf(out, cap, "rejected by the battery control unit: %s (error 0x%02x)", name,
+                 (unsigned)m_error_code);
+    }
+    return true;
 }
 
 void VWeGolfBatteryControl::UpdateTimerCache(const bap::Element& el) {

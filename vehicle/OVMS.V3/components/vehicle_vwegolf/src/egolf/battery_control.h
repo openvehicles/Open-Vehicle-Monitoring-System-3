@@ -92,26 +92,20 @@ enum ProfileOperation : uint8_t {
 
 // ⚠⚠ HARD SAFETY LIMIT — the BCU must NEVER be written a maxCurrent above 0x20 (32 A). A higher
 // value BREAKS the car's charging and requires a dealer/factory reset to recover (confirmed on-car).
-// 0x20 is the top of the allowed set; EVERY profile-write path must clamp to this ceiling, and the
-// value is capped again in the arm encoder (SendArm) so even a preserved/garbled read-back can't
-// exceed it. Do not raise this constant.
+// 0x20 is the car's own "Max" setting; EVERY profile-write path must clamp to
+// this ceiling, and the value is capped again in the arm encoder (SendArm) so even a preserved/garbled
+// read-back can't exceed it. Do not raise this constant.
 constexpr uint8_t kMaxCurrentHardLimit = 0x20;  // 32 A — absolute ceiling, do not exceed, ever
 
-// Allowed BCU charge-current settings, raw amps PER PHASE (profile record byte [2]). The car's UI
-// only offers 5, 10, 13, and "Max" = 0x20 (32; the hardware itself caps around 16 A) — any other
-// value is rejected/overturned by the car, so snap a requested amp value to the nearest allowed one
-// before writing. [ON-CAR observed; note the firmware-RE CarE_TractionProfileListTransformer set
-// also listed 16, but the car does NOT expose/accept it.]
-constexpr uint8_t kMaxCurrentSteps[] = {5, 10, 13, 32};
+// Charge-current setting, raw amps PER PHASE (profile record byte [2]). Any whole amp value from 2 to 32
+// is written as requested, not snapped to the steps the car's UI offers (5, 10, 13, "Max" = 32): the car
+// charges with values outside those steps (2 A tested). The floor is 2 A, the lowest value that charges
+// steadily on the car: at 1 A the car keeps stopping and restarting the charge.
+constexpr uint8_t kMaxCurrentMin = 2;
 inline uint8_t clampMaxCurrent(uint16_t amps) {
-  if (amps > kMaxCurrentHardLimit) amps = kMaxCurrentHardLimit;  // never snap above the hard ceiling
-  uint8_t best = kMaxCurrentSteps[0];
-  uint16_t bestDist = 0xFFFF;
-  for (uint8_t v : kMaxCurrentSteps) {
-    uint16_t dist = amps > v ? (uint16_t)(amps - v) : (uint16_t)(v - amps);
-    if (dist < bestDist) { bestDist = dist; best = v; }
-  }
-  return best;
+  if (amps > kMaxCurrentHardLimit) return kMaxCurrentHardLimit;
+  if (amps < kMaxCurrentMin) return kMaxCurrentMin;
+  return (uint8_t)amps;
 }
 
 // ProfileOperation2 bitfield (profile record byte [1]). [RE]
@@ -607,7 +601,7 @@ inline bool heaterStateIsAbort(uint8_t s) {
 // ChargeState (func 0x11), 9 bytes [WIRE]:
 //   [0]   chargeMode (high nibble, ChargeModeValue) | chargeState (low nibble, ChargeStateValue)
 //   [1]   SOC % (0xFF = unknown, e.g. right after wake) [WIRE: matched the car at 82 % and 62 %]
-//   [2-3] remaining charge time, minutes, u16le; 0xFFFF = none [WIRE, AC charging: counted
+//   [2-3] remaining charge time, minutes in 5-minute steps, u16le; 0xFFFF = none [WIRE, AC charging: counted
 //         down 190 -> 175, while 0x594's time-to-full read 170 min a few minutes later]
 //   [4-7] not decoded (ff ff 00 ff so far)
 //   [8]   startReason (high nibble) | batteryClimateState (low nibble) [FW: baphandler]. Read 0x01 idle
@@ -688,6 +682,17 @@ size_t plugLockSetupName(uint8_t v, char* out, size_t cap);
 size_t plugLockStateName(uint8_t v, char* out, size_t cap);
 size_t plugSupplyName(uint8_t v, char* out, size_t cap);
 size_t plugStateName(uint8_t v, char* out, size_t cap);
+
+// BAP error reply (opcode 7): the BCU rejects a request with an error code in the first body byte.
+// Only codes seen on the e-Golf get a name; any other code is reported as "unknown error" together
+// with its value, so the raw code still reaches the user.
+enum BapErrorCode : uint8_t {
+  ERR_START_REFUSED = 0x42,  // [WIRE] start refused, charge plug not locked: a charge start got 0x42
+                             // with the cable unplugged, and with it plugged in (supply active) but
+                             // unlocked
+};
+// Error code -> text: the name, or "unknown error". Returns the string length (truncated to cap - 1).
+size_t bapErrorName(uint8_t code, char* out, size_t cap);
 
 // GetAll (func 0x01) reply: every property value in function order, concatenated. Values longer than
 // 6 bytes carry a u16le length prefix; shorter ones are fixed-size [WIRE: a 79-byte

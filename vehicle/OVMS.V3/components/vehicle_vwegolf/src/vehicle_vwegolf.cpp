@@ -778,11 +778,15 @@ void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
 
             // Park time: 17-bit field at bit offset 20, factor 1 s.
             // d[2] bits [7:4] → result bits [3:0], d[3] → [11:4], d[4] bits [4:0] → [16:12].
-            // The field saturates at its 17-bit max (0x1FFFF ≈ 36.5 h); ignore that
-            // clamped value so v.e.parktime falls back to OVMS's native (uncapped) counter.
+            // The car's counter pins just below the 17-bit max (~36.4 h; seen on-car at 0x1FFFC,
+            // not 0x1FFFF), and every KCAN wake (e.g. a departure timer) re-sends that pinned value.
+            // A reading in the top band that is below the current metric is the clamp, not a real
+            // reset -- skip it so OVMS's native (uncapped) counter keeps running. A higher one is
+            // still taken (e.g. after an OVMS reboot mid-park); a real reset restarts near 0.
             tmp_u32 = ((uint32_t)(d[2] & 0xf0) >> 4) | ((uint32_t)(d[3]) << 4) |
                       ((uint32_t)(d[4] & 0x1f) << 12);
-            if (tmp_u32 != 0x1FFFF) {
+            if (tmp_u32 < 0x1FF00 ||
+                tmp_u32 > (uint32_t)StandardMetrics.ms_v_env_parktime->AsInt()) {
                 StandardMetrics.ms_v_env_parktime->SetValue(tmp_u32);
                 // ESP_LOGV(TAG, "0x06B7 parktime=%u", tmp_u32);
             }
@@ -1165,9 +1169,9 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandSetChargeCurrent(uint16_t limit) {
-    // Persistent charge-current-limit edit: RMW profile 0's maxCurrent (snapped to an allowed BCU
-    // step). This is a settings change the car honors on its next charge — it does NOT start a
-    // charge. Shares the BatteryControl command path with climate (one command in flight at a time).
+    // Persistent charge-current-limit edit: RMW profile 0's maxCurrent (clamped to 2-32 A). This is a
+    // settings change the car honors on its next charge — it does NOT start a charge. Shares the
+    // BatteryControl command path with climate (one command in flight at a time).
     return m_batctrl.SetChargeCurrent(limit) ? Success : Fail;
 }
 
@@ -1198,6 +1202,11 @@ bool OvmsVehicleVWeGolf::PollBatCtrlResult(OvmsWriter* writer) {
         vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
     if (st == VWeGolfBatteryControl::LIST_READY) return true;
+    char rejected[96];
+    if (st == VWeGolfBatteryControl::LIST_FAILED && m_batctrl.RejectionText(rejected, sizeof(rejected))) {
+        writer->printf("The command was %s.\n", rejected);
+        return false;
+    }
     writer->puts(st == VWeGolfBatteryControl::LIST_FAILED
                      ? "The vehicle did not respond (no data / not confirmed)."
                      : "Timed out waiting for the vehicle.");
@@ -1383,11 +1392,11 @@ void OvmsVehicleVWeGolf::CommandSetProfile(OvmsWriter* writer, int argc, const c
         if (vwe_ciequal(f, "current") || vwe_ciequal(f, "cur") || vwe_ciequal(f, "amps")) {
             int a = atoi(v);
             if (a <= 0) { writer->puts("current: expected a positive amp value."); return; }
-            uint8_t snapped = bap::egolf::clampMaxCurrent((uint16_t)a);  // snap to 5/10/13/32, cap 0x20
-            edit.maxCurrent = snapped;
+            uint8_t clamped = bap::egolf::clampMaxCurrent((uint16_t)a);  // 2-32 A, hard cap 0x20
+            edit.maxCurrent = clamped;
             edit.fields |= PE::F_CURRENT;
-            if ((int)snapped != a)
-                writer->printf("Note: current %dA snapped to %uA (allowed: 5/10/13/32).\n", a, snapped);
+            if ((int)clamped != a)
+                writer->printf("Note: current %dA clamped to %uA (range: 2-32).\n", a, clamped);
         } else if (vwe_ciequal(f, "minsoc") || vwe_ciequal(f, "min")) {
             if (!isGlobal) { writer->puts("minsoc applies only to profile 0 (Optionen)."); return; }
             int s = atoi(v);

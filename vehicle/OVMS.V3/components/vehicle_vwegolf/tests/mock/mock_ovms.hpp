@@ -163,6 +163,7 @@ struct OvmsMetric {
     void Clear()                    { g_metrics.numbers.erase(name); }
     T    AsValue() const  { return static_cast<T>(g_metrics.numbers[name]); }
     float AsFloat() const { return static_cast<float>(g_metrics.numbers[name]); }
+    int   AsInt() const   { return static_cast<int>(g_metrics.numbers[name]); }
 };
 
 template<>
