@@ -626,6 +626,66 @@ void test_window_heat_0x594() {
 }
 
 // ---------------------------------------------------------------------------
+// Park time (0x6B7) and its ~36.4 h clamp
+// ---------------------------------------------------------------------------
+
+// 17-bit park time P at bit offset 20: d[2] high nibble = P[3:0], d[3] = P[11:4], d[4] low 5 = P[16:12].
+static CAN_frame_t make_parktime_frame(uint32_t p) {
+    return make_frame(0x6B7, {0x00, 0x00, (uint8_t)((p & 0xf) << 4), (uint8_t)(p >> 4),
+                              (uint8_t)((p >> 12) & 0x1f), 0x00, 0x00, 0x00});
+}
+
+void test_parktime_0x6B7() {
+    printf("\ntest_parktime_0x6B7\n");
+
+    // Below the clamp the car's value is taken as-is.
+    {
+        auto* v = make_vehicle();
+        auto f = make_parktime_frame(3600);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 3600, "parktime 3600 s decoded");
+        delete v;
+    }
+
+    // Parked past the clamp: OVMS's native counter is at 108 h. A departure-timer wake re-sends the
+    // pinned value (on-car: 0x1FFFC) -- it must not knock the metric back to ~36.4 h.
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(390216);  // 108.39 h
+        auto f = make_parktime_frame(0x1FFFC);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 390216,
+              "pinned 0x1FFFC does not lower the native counter");
+        f = make_parktime_frame(0x1FFFF);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 390216,
+              "saturated 0x1FFFF does not lower the native counter");
+        delete v;
+    }
+
+    // OVMS rebooted mid-park (metric restarted low): the pinned value is still taken.
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(120);
+        auto f = make_parktime_frame(0x1FFFC);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 0x1FFFC,
+              "pinned value raises a low metric (OVMS reboot mid-park)");
+        delete v;
+    }
+
+    // A real reset of the car's counter (restarts near 0) still lowers the metric.
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_env_parktime->SetValue(390216);
+        auto f = make_parktime_frame(81);
+        v->IncomingFrameCan3(&f);
+        CHECK(StandardMetrics.ms_v_env_parktime->AsInt() == 81, "car counter reset is taken");
+        delete v;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 
@@ -651,6 +711,7 @@ int main() {
     test_charge_current_0x191();
     test_charge_state_no_spurious_stop();
     test_window_heat_0x594();
+    test_parktime_0x6B7();
     test_crtd_replay();
     test_bat_ctrl_all();
     test_bap_all();
