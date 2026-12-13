@@ -72,7 +72,10 @@ class GsmPPPOS : public InternalRamAllocated
     bool         m_connected;
     int          m_connectcount;
     int          m_lasterrcode;
-    bool         m_shutdown;  // Flag to prevent data processing during shutdown
+    bool         m_shutdown;      // Flag to prevent data processing & reconnect during shutdown
+    bool         m_connect_retry; // Reconnect immediately once previous close reaches DEAD phase
+    std::string  m_apn_user;      // Persistent storage for lwIP ppp_set_auth() pointer
+    std::string  m_apn_password;  // Persistent storage for lwIP ppp_set_auth() pointer
   };
 
 #endif //#ifndef __GSM_PPPOS__

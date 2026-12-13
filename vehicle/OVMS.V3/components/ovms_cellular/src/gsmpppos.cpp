@@ -88,6 +88,7 @@ static void GsmPPPOS_StatusCallback(ppp_pcb *pcb, int err_code, void *ctx)
       ESP_LOGI(TAG, "   our6_ipaddr = %s", ip6addr_ntoa(netif_ip6_addr(pppif, 0)));
 #endif /* PPP_IPV6_SUPPORT */
       me->m_connected = true;
+      me->m_connect_retry = false;
       me->m_connectcount++;
       MyEvents.SignalEvent("network.interface.up", NULL);
       MyEvents.SignalEvent("system.modem.gotip",NULL);
@@ -121,7 +122,13 @@ static void GsmPPPOS_StatusCallback(ppp_pcb *pcb, int err_code, void *ctx)
         me->m_connected = false;
         MyEvents.SignalEvent("system.modem.down",NULL);
         }
-      return;
+      if (me->m_shutdown)
+        {
+        me->m_connect_retry = false;
+        return;
+        }
+      ESP_LOGW(TAG, "status_cb: PPP closed while active - scheduling reconnect");
+      break;
       }
     case PPPERR_CONNECT:
       {
@@ -172,11 +179,20 @@ static void GsmPPPOS_StatusCallback(ppp_pcb *pcb, int err_code, void *ctx)
     MyEvents.SignalEvent("system.modem.down",NULL);
     }
 
-  // Try to reconnect in 30 seconds. This is assuming the modem level
-  // data channel is still open.
-  ESP_LOGI(TAG, "Attempting PPP reconnecting in 30 seconds...");
+  if (me->m_shutdown || !me->m_mux)
+    {
+    me->m_connect_retry = false;
+    return;
+    }
+
+  // Try to reconnect (immediately if Startup() was deferred while old session was terminating,
+  // otherwise in 30 seconds assuming the modem level data channel is still open).
+  u16_t holdoff = me->m_connect_retry ? 1 : 30;
+  me->m_connect_retry = false;
+  pcb->err_code = PPPERR_NONE;
+  ESP_LOGI(TAG, "Attempting PPP reconnecting in %u seconds...", (unsigned)holdoff);
   // Note: We are in tiT task context here so use ppp_connect not pppapi_connect.
-  ppp_connect(pcb, 30);
+  ppp_connect(pcb, holdoff);
   }
 
 GsmPPPOS::GsmPPPOS(modem* modem)
@@ -189,6 +205,7 @@ GsmPPPOS::GsmPPPOS(modem* modem)
   m_connectcount = 0;
   m_lasterrcode = -1;
   m_shutdown = true;
+  m_connect_retry = false;
   }
 
 GsmPPPOS::~GsmPPPOS()
@@ -238,11 +255,31 @@ void GsmPPPOS::Startup()
   if (!m_mux || !m_ppp) return;
 
   m_shutdown = false;  // Reset shutdown flag
-  ppp_set_auth(m_ppp, PPPAUTHTYPE_PAP,
-    MyConfig.GetParamValue("modem", "apn.user").c_str(),
-    MyConfig.GetParamValue("modem", "apn.password").c_str());
+  m_connect_retry = false;
+  m_apn_user = MyConfig.GetParamValue("modem", "apn.user");
+  m_apn_password = MyConfig.GetParamValue("modem", "apn.password");
+  ppp_set_auth(m_ppp, PPPAUTHTYPE_PAP, m_apn_user.c_str(), m_apn_password.c_str());
   ppp_set_usepeerdns(m_ppp, 1); // Ask the peer for up to 2 DNS server addresses
-  pppapi_connect(m_ppp, 0);
+
+  if (m_ppp->phase == PPP_PHASE_HOLDOFF)
+    {
+    // Cancel pending 30s holdoff timer so we can connect immediately:
+    pppapi_close(m_ppp, 1);
+    }
+
+  m_ppp->err_code = PPPERR_NONE; // Clear stale PPPERR_USER from any previous close
+  err_t err = pppapi_connect(m_ppp, 0);
+  if (err == ERR_ALREADY)
+    {
+    ESP_LOGW(TAG, "Startup: PPP still active/terminating (phase=%u), deferring connect",
+      (unsigned)m_ppp->phase);
+    m_connect_retry = true;
+    }
+  else if (err != ERR_OK)
+    {
+    ESP_LOGE(TAG, "Startup: pppapi_connect failed (%d, phase=%u)",
+      (int)err, (unsigned)m_ppp->phase);
+    }
   }
 
 void GsmPPPOS::Shutdown(bool hard)
@@ -259,6 +296,7 @@ void GsmPPPOS::Shutdown(bool hard)
       ESP_LOGI(TAG, "Shutting down (soft)...");
       }
     m_shutdown = true;  // Prevent new data from being processed
+    m_connect_retry = false;
     m_connected = false;
     MyEvents.SignalEvent("system.modem.down",NULL);
     vTaskDelay(pdMS_TO_TICKS(100));  // Allow pending data to drain
@@ -269,6 +307,7 @@ void GsmPPPOS::Shutdown(bool hard)
     {
     ESP_LOGI(TAG, "Shutdown (direct)");
     m_shutdown = true;
+    m_connect_retry = false;
     m_connected = false;
     }
   }
