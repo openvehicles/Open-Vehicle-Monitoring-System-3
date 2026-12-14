@@ -1,6 +1,7 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Nissan Leaf: car on is detected from the ready lamp (0x50d byte 2 bits 7-6) for every model year.
 - Nissan Leaf ZE1: car on is detected from the ready lamp (0x50d byte 2 bits 7-6). The ZE1 CAN2
     filter also admits 0x50d.
 - VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
