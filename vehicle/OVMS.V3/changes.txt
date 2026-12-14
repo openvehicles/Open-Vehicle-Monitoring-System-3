@@ -1,6 +1,11 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
+    with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
+    in the ADC (`/xsq/adc`) and Trickle Charge (`/xsq/trickle`) web UI pages.
+  New config:
+    [xsq] 12v.chg.threshold           -- 12V charging detection & ADC calibration voltage threshold (12.70–14.30 V, default: 13.10 V)
 - VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
     failure alert and the log, e.g. "rejected by the battery control unit: start refused, charge
     plug not locked (error 0x42)" for a charge start with the cable unplugged or not locked; codes
