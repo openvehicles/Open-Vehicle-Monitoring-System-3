@@ -13,6 +13,7 @@ Open Vehicle Monitor System v3 - Change log
   New events:
     server.v2.app.connected          -- one or more remote V2 apps have connected
     server.v2.app.disconnected       -- no remote V2 apps are currently connected
+- Nissan Leaf: car on is detected from the ready lamp (0x50d byte 2 bits 7-6) for every model year.
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders

@@ -2086,16 +2086,15 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         }
       break;
     case 0x50d:
-      // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars and ZE1.
-      if (cfg_ze1 || MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+      {
+      // Ready lamp: 2 while the car is ready to drive.
+      bool ready = (d[2] >> 6) == 2;
+      if (ready != m_ready)
         {
-        bool ready = (d[2] >> 6) == 2;
-        if (ready != m_ready)
-          {
-          m_ready = ready;
-          vehicle_nissanleaf_car_on(ready);
-          }
+        m_ready = ready;
+        vehicle_nissanleaf_car_on(ready);
         }
+      }
       break;
     case 0x510:
       // Position of the charge connector lock switch. Only used on 2013+ cars.
@@ -2206,6 +2205,12 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       switch ((d[1]>>1) & 3)
         {
         case 0: // off
+          // Before 2013 the ready lamp stops when the car is off, so clear the flag here.
+          // Not on later cars: a late ready lamp frame would turn the car on again.
+          if (m_ready && !cfg_ze1 && MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+            {
+            m_ready = false;
+            }
           vehicle_nissanleaf_car_on(false);
           break;
         case 1: // accessory
