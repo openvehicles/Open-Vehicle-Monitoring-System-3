@@ -277,6 +277,10 @@ template<typename T>
 struct OvmsMetricVector {
     std::string name;
     explicit OvmsMetricVector(const char* n) : name(n) {}
+    // Real: (name, autostale, units, persist); undefined until set. Found by MyMetrics.Find().
+    OvmsMetricVector(const char* n, int /*autostale*/, int /*units*/ = 0, bool /*persist*/ = false) : name(n) {
+        mock_metric_registry()[name] = this;
+    }
     bool IsDefined() const { return g_metrics.vectors.count(name) != 0; }
     void SetValue(const std::vector<T>& v) {
         g_metrics.vectors[name] = std::vector<double>(v.begin(), v.end());
@@ -651,10 +655,12 @@ struct OvmsVehicle {
     std::map<std::string, std::shared_ptr<OvmsPoller::PollSeriesEntry>> m_test_poll_requests;
     int m_test_poll_request_count = 0;
     std::map<std::string, int> m_test_poll_request_names;  // how often each was queued
+    std::vector<std::string> m_test_poll_request_order;    // names in the order they were queued (real: sent so)
     void PollRequest(canbus*, const std::string& name, const std::shared_ptr<OvmsPoller::PollSeriesEntry>& series) {
         m_test_poll_requests[name] = series;
         m_test_poll_request_count++;
         m_test_poll_request_names[name]++;
+        m_test_poll_request_order.push_back(name);
     }
     bool m_test_remove_fails = false;  // real: RemovePollRequest gives up if it can't lock the poller in 3 s
     void RemovePollRequest(canbus*, const std::string& name) {

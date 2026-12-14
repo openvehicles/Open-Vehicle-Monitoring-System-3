@@ -99,7 +99,7 @@ struct Rig {
             }
             base()->Ticker1(1);
             if (poll_rounds && base()->m_can1) v->PollerStateTicker(base()->m_can1);
-            if (cells_answer) sim.answer(base());
+            sim.answer(base(), cells_answer);
         }
     }
     void kcan(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan3(&c); }

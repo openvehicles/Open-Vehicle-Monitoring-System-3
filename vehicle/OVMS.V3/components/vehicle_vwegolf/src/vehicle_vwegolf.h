@@ -419,13 +419,13 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricFloat* m_socket_ac = nullptr;   // xvg.c.temp.socket.ac
     OvmsMetricFloat* m_socket_dc = nullptr;   // xvg.c.temp.socket.dc
 
-    // `xvg obd read [wake]`: a read session reads everything that is built (the battery health request, then all cells
-    // and modules) once, now. Without `wake` OVMS sends no wake or hold frame: charging, on or awake, it only sends
-    // the read requests on can1; asleep, the command refuses. With `wake` (not needed while
-    // charging or on): KCAN active -> the car is held awake (wake session) until the reads are done; KCAN idle
-    // (asleep, or awake on FCAN only) -> full wake, then the hold; release at the end. The command decides and
-    // wakes / holds itself (command task, as `wakeup`), with the guards checked right before; the session then runs
-    // in the events task (ObdReadTicker), the reads use the battery health request machinery.
+    // `xvg obd read [wake]`: a read session reads everything that is built (the battery health request, then the
+    // capacity history and all cells and modules) once, now. Without `wake` OVMS sends no wake or hold frame:
+    // charging, on or awake, it only sends the read requests on can1; asleep, the command refuses. With `wake` (not
+    // needed while charging or on): KCAN active -> the car is held awake (wake session) until the reads are done;
+    // KCAN idle (asleep, or awake on FCAN only) -> full wake, then the hold; release at the end. The command decides
+    // and wakes / holds itself (command task, as `wakeup`), with the guards checked right before; the session then
+    // runs in the events task (ObdReadTicker), the reads use the battery health request machinery.
     enum ObdReadPhase : uint8_t { READ_NONE, READ_WAKING, READ_RUNNING };
     enum ObdReadRequest : uint8_t {
         READ_REQ_NONE,
@@ -437,8 +437,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdReadTicker();                 // events task, start of ObdTicker1
     void ObdReadStart(uint8_t request);
     void ObdReadEnd(const char* result);
-    void ObdReadHealthDone(const char* result);  // health result of the session's read: the cells follow
-    void ObdReadCellsDone(const char* result);   // cells result: a session waiting for it has its read complete
+    void ObdReadHealthDone(const char* result);  // health result of the session's read: history and cells follow
+    void ObdReadCellsDone(const char* result);   // cells result of the session's read
+    void ObdReadHistDone(const char* result);    // capacity history result of the session's read
+    void ObdReadAddParts(const char* why);       // history and cells into the result; why = reason for missing ones
     // can1 and requests outside CHARGING: only for a read session, with the car awake or on.
     bool ObdReadAllowsCan1() const {
         return m_read_phase == READ_RUNNING && (m_car_state == VWEGOLF_AWAKE || m_car_state == VWEGOLF_ON);
@@ -453,12 +455,15 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint32_t m_read_wake_ms = 0;         // last time a read woke or held the car (15 min gap; command task)
     const char* m_read_how = "";         // "woken", "car awake", ... (log, status; set by the command)
     uint32_t m_read_first_n = 0;         // first health request number that belongs to this session
-    bool m_read_wait_cells = false;      // the session has its health result and waits for the cells
+    bool m_read_wait_parts = false;      // the session has its health result and waits for the cells and the history
     uint32_t m_read_first_set = 0;       // first cell set number that belongs to this session
+    uint32_t m_read_first_hist = 0;      // first history request number that belongs to this session
+    char m_read_cells[128] = "";         // the session's cells result, empty until it is in
+    char m_read_hist[112] = "";          // the same for the capacity history
     bool m_read_done = false;            // the session's read is complete (m_read_result)
-    char m_read_result[208] = "";
+    char m_read_result[320] = "";
     // Last finished session, for `xvg obd status` (another task): fixed buffers.
-    char m_read_last[240] = "";
+    char m_read_last[352] = "";
     uint32_t m_read_last_ms = 0;
 
     // Battery health and lifetime counters: one one-off request to the BMS. ObdHealthTicker (Ticker1,
@@ -502,6 +507,38 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricInt* m_cell_min_num = nullptr;          // xvg.b.cell.min.num
     OvmsMetricInt* m_module_max_num = nullptr;        // xvg.b.module.max.num
     OvmsMetricInt* m_module_min_num = nullptr;        // xvg.b.module.min.num
+
+    // Capacity history (74CC): one one-off request to the BMS, queued right after the battery health request (also
+    // when that fails) and before the cells. Read with each automatic battery health read, once in a charge session
+    // while no history was read since the module started, and for `xvg obd read`. Not kept over a restart.
+    // ObdHistTicker (Ticker1, events task) decides when it is wanted and applies the result; ObdHistQueue
+    // (ObdGateTicker, poller task) queues the request and gives it up; its callbacks hand the reply over.
+    void ObdHistInit();                  // metrics (ObdInit)
+    void ObdHistWant() { __atomic_store_n(&m_hist_want, true, __ATOMIC_SEQ_CST); }
+    void ObdHistQueue(const char* gate_closed);
+    void ObdHistTicker();
+    void ObdHistApply(const std::string& data);
+    void ObdHistFailed(const char* why);
+    void ObdHistPublish();               // the % lists from the last read and the battery variant
+    volatile bool m_hist_want = false;                     // events task -> poller task
+    volatile bool m_hist_inflight = false;                 // request queued, no result yet (poller task)
+    volatile uint8_t m_hist_result = HEALTH_RESULT_NONE;   // poller task -> events task
+    std::string m_hist_rx;               // reply data, written by the poller task before m_hist_result is set
+    char m_hist_why[64] = "";            // why the request failed, the same
+    uint32_t m_hist_seq = 0;             // current request: callbacks of an older one do nothing
+    volatile uint32_t m_hist_queued_n = 0;  // requests queued so far (poller task)
+    uint32_t m_hist_result_n = 0;        // number of the request the current result belongs to
+    uint32_t m_hist_queued_ms = 0;
+    bool m_hist_session = false;         // this charge session had its automatic read (events task)
+    VWeGolfBmsHistory m_hist;            // last read (events task; the status reads only its numbers)
+    volatile uint32_t m_hist_ms = 0;     // uptime of the last read (status; 0 = none since the module started)
+    char m_hist_error[96] = "";          // why the last read failed, empty after a success
+    OvmsMetricVector<float>* m_hist_cap[VWEGOLF_BMS_MODULES] = {};  // xvg.b.hist.cap.mod.01 ... .27
+    OvmsMetricVector<float>* m_hist_soh[VWEGOLF_BMS_MODULES] = {};  // xvg.b.hist.soh.mod.01 ... .27
+    OvmsMetricVector<float>* m_hist_min = nullptr;   // xvg.b.hist.cap.min
+    OvmsMetricVector<float>* m_hist_max = nullptr;   // xvg.b.hist.cap.max
+    OvmsMetricInt* m_hist_steps = nullptr;           // xvg.b.hist.steps
+    OvmsMetricInt* m_hist_first = nullptr;           // xvg.b.hist.first
     void ObdHealthFailed(const char* why);
     void ObdHealthPublish();             // SOH metrics from the last read, the precise value and the variant
     void ObdHealthForget();              // drop the stored values of another car (CarIdentityCheck)
@@ -614,6 +651,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool test_wake_session() const { return m_wake_session; }
     bool test_health_inflight() const { return m_health_inflight; }
     bool test_cells_inflight() const { return m_cells_inflight; }
+    bool test_hist_inflight() const { return m_hist_inflight; }
     uint8_t test_charge_silent() const { return m_charge_silent; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }

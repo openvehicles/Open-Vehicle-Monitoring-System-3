@@ -1057,7 +1057,10 @@ void OvmsVehicleVWeGolf::VariantUpdate() {
     else
         ESP_LOGI(TAG, "Battery variant %d (%s)", r.variant, VWeGolfVariantSourceName(r.source));
     // The state of health depends on the nominal capacity.
-    if (variant_changed) ObdHealthPublish();
+    if (variant_changed) {
+        ObdHealthPublish();
+        ObdHistPublish();
+    }
 }
 
 void OvmsVehicleVWeGolf::CarIdentityCheck() {

@@ -233,6 +233,51 @@ VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n) {
     return e;
 }
 
+bool VWeGolfBmsParseHistory(const uint8_t* data, size_t len, VWeGolfBmsHistory& out, std::string& why) {
+    out = VWeGolfBmsHistory{};
+    char text[64] = "";
+    const bool header = data != nullptr && len >= 4;
+    const int modules = header ? data[0] : 0, size = header ? data[1] : 0, total = header ? U16(data + 2) : 0;
+    if (!header)
+        snprintf(text, sizeof(text), "too short (%u bytes)", (unsigned)len);
+    else if (modules != VWEGOLF_BMS_MODULES)
+        snprintf(text, sizeof(text), "%d modules, %d expected", modules, VWEGOLF_BMS_MODULES);
+    else if (total != modules * size)
+        snprintf(text, sizeof(text), "total %d, %d x %d expected", total, modules, size);
+    else if (len < 4 + (size_t)total)
+        snprintf(text, sizeof(text), "cut off (%u of %u bytes)", (unsigned)len, (unsigned)(4 + total));
+    if (text[0] != '\0') {
+        why = text;
+        return false;
+    }
+
+    out.size = size;
+    for (int m = 0; m < modules; m++) {
+        const uint8_t* block = data + 4 + m * size;
+        out.cap[m].reserve(size);
+        for (int s = 0; s < size && block[s] != 0xFF; s++) out.cap[m].push_back(Round1(block[s] * 0.6f));
+        if ((int)out.cap[m].size() > out.steps) out.steps = (int)out.cap[m].size();
+    }
+    out.min.reserve(out.steps);
+    out.max.reserve(out.steps);
+    for (int s = 0; s < out.steps; s++) {
+        int lo = 0, hi = 0;  // module numbers (1-based), among the modules that have this step
+        for (int m = 0; m < modules; m++) {
+            if (s >= (int)out.cap[m].size()) continue;
+            if (lo == 0 || out.cap[m][s] < out.cap[lo - 1][s]) lo = m + 1;
+            if (hi == 0 || out.cap[m][s] > out.cap[hi - 1][s]) hi = m + 1;
+        }
+        out.min.push_back(out.cap[lo - 1][s]);
+        out.max.push_back(out.cap[hi - 1][s]);
+        if (out.first < 0 && out.min[s] != out.max[s]) out.first = s;
+        out.last.max = out.max[s];
+        out.last.min = out.min[s];
+        out.last.max_num = hi;
+        out.last.min_num = lo;
+    }
+    return true;
+}
+
 bool VWeGolfBmsConsumption(float kwh_out, float share_regen, float odometer_km, float& kwh_per_100km) {
     if (kwh_out < 0 || share_regen < 0 || odometer_km <= 0 || odometer_km > kMaxOdometerKm) return false;
     kwh_per_100km = Round1(kwh_out * (100.0f - share_regen) / odometer_km);

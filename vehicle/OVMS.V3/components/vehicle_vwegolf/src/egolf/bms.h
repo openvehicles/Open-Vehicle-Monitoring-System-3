@@ -40,6 +40,10 @@
 // Cell voltages and module temperatures:
 //  - 1E40-1E97: one cell group each (U16, mV above 1 V); 1EAE-1EBD and 7425-742F: one module temperature each (U8,
 //    0.5 °C steps from -40 °C). Read 8 per request. Which cell group sits in which module is not known.
+// Capacity history, its own request `22 74CC`:
+//  - 74CC: one capacity value per module and quarter (91 days) since the battery was built: module count (U8, 27),
+//    steps per module (U8), total (U16 = modules x steps), then one block of steps per module, oldest first; value
+//    x 0.6 Ah, 0xFF = not filled yet.
 
 #ifndef __VWEGOLF_BMS_H__
 #define __VWEGOLF_BMS_H__
@@ -47,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 constexpr uint16_t VWEGOLF_BMS_DID_HEALTH = 0x74CB;
 constexpr uint16_t VWEGOLF_BMS_DID_SOH_PRECISE = 0x51E0;
@@ -55,6 +60,7 @@ constexpr uint16_t VWEGOLF_BMS_DID_ENERGY = 0x1E32;
 constexpr uint16_t VWEGOLF_BMS_DID_CONTACTORS = 0x74CE;
 constexpr uint16_t VWEGOLF_BMS_DID_SHARES = 0x74CF;
 constexpr uint16_t VWEGOLF_BMS_DID_HOURS = 0x74D0;
+constexpr uint16_t VWEGOLF_BMS_DID_HISTORY = 0x74CC;
 constexpr int VWEGOLF_BMS_CELL_GROUPS = 88;
 constexpr int VWEGOLF_BMS_MODULES = 27;
 // One read of all cell groups and modules: 11 requests for the cells, 4 for the modules.
@@ -145,5 +151,19 @@ std::string VWeGolfBmsBatchName(int batch);
 
 // Highest and lowest of `n` > 0 values (the first one on a tie).
 VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n);
+
+// 74CC, all values as read (a 0 stays 0). Steps are counted from 0.
+struct VWeGolfBmsHistory {
+    int size = 0;                                  // steps per module the BMS has room for
+    std::vector<float> cap[VWEGOLF_BMS_MODULES];   // per module: Ah per step, up to the first step not filled yet
+    int steps = 0;                                 // filled steps (the longest list)
+    std::vector<float> min, max;                   // per step: lowest and highest module (Ah)
+    int first = -1;                                // first step where the modules differ; -1 = none
+    VWeGolfBmsExtremes last;                       // last step: highest and lowest module (Ah, module numbers)
+};
+
+// Parses the data after `62 74 CC`. Checks the structure only (27 modules, total = modules x steps, reply long
+// enough): false with the reason in `why` if it does not fit.
+bool VWeGolfBmsParseHistory(const uint8_t* data, size_t len, VWeGolfBmsHistory& out, std::string& why);
 
 #endif  // __VWEGOLF_BMS_H__

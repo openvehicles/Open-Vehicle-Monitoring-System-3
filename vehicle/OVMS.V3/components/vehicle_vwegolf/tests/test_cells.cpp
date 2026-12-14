@@ -133,7 +133,7 @@ struct Rig {
                 base()->m_test_poll_requests.erase(it);
                 q->Succeed(kHealth);
             }
-            if (cells_answer) sim.answer(base());
+            sim.answer(base(), cells_answer);
         }
     }
     // Charging up to the battery health read, then `more` seconds.
