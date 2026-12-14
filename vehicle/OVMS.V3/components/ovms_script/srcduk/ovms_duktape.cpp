@@ -1710,32 +1710,34 @@ void OvmsDuktape::DukTapeTask()
 
   while(1)
     {
-    bool queue_was_empty = (uxQueueMessagesWaiting(m_duktaskqueue) == 0);
     if (xQueueReceive(m_duktaskqueue, &msg, pdMS_TO_TICKS(5000)) == pdTRUE)
       {
-      if (queue_was_empty)
-        {
-        last_yield = xTaskGetTickCount();
-        }
+      esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
       ProcessJob(msg);
       if (msg.waitcompletion)
         {
         // Signal the completion...
         xSemaphoreGive(msg.waitcompletion);
         }
-      esp_task_wdt_reset(); // Reset WATCHDOG timer after completing job
-      if ((xTaskGetTickCount() - last_yield) >= pdMS_TO_TICKS(100))
+      if (uxQueueMessagesWaiting(m_duktaskqueue) > 0)
         {
-        // Yield briefly during sustained queue backlogs so IDLE1 can feed TWDT
-        vTaskDelay(1);
+        if ((xTaskGetTickCount() - last_yield) >= pdMS_TO_TICKS(5000))
+          {
+          // Yield briefly during sustained queue backlogs so IDLE1 can feed TWDT
+          vTaskDelay(1);
+          last_yield = xTaskGetTickCount();
+          }
+        }
+      else
+        {
         last_yield = xTaskGetTickCount();
         }
       }
     else
       {
-      esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
       last_yield = xTaskGetTickCount();
       }
+    esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
     }
   }
 
