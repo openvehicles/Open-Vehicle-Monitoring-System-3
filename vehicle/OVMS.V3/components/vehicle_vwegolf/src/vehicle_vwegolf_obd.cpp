@@ -917,6 +917,14 @@ void OvmsVehicleVWeGolf::ObdHealthInit() {
         m_contactor_hv = new OvmsMetricInt("xvg.b.contactor.hv", SM_STALE_MAX, Other, true);
     if (!(m_contactor_ccs = (OvmsMetricInt*)MyMetrics.Find("xvg.b.contactor.ccs")))
         m_contactor_ccs = new OvmsMetricInt("xvg.b.contactor.ccs", SM_STALE_MAX, Other, true);
+    // Parked time (74BE): the total, the time full and its share are kept over a restart.
+    m_parked = counter("xvg.b.time.parked", Days, true);
+    m_parked_full = counter("xvg.b.time.parked.full", Days, true);
+    m_parked_share = counter("xvg.b.time.parked.full.share", Percentage, true);
+    m_parked_empty = counter("xvg.b.time.parked.empty", Days, false);
+    m_parked_cold = counter("xvg.b.time.parked.cold", Days, false);
+    m_parked_hot = counter("xvg.b.time.parked.hot", Days, false);
+    m_parked_state = MyMetrics.InitVector<float>("xvg.b.time.parked.state", SM_STALE_MAX, nullptr, Days);
 
     // Cells and modules: undefined until read.
     if (!(m_cell_delta = (OvmsMetricFloat*)MyMetrics.Find("xvg.b.cell.delta")))
@@ -1174,8 +1182,9 @@ void OvmsVehicleVWeGolf::ObdHealthQueue(const char* gate_closed) {
             __atomic_store_n(&m_health_inflight, false, __ATOMIC_SEQ_CST);
         },
         VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, VWEGOLF_BMS_DID_HEALTH, ISOTP_STD,
-        // + 51E0 precise SOH, 7448 BMS mode, 1E32 / 74CE / 74CF / 74D0 lifetime counters
-        std::string("\x51\xE0\x74\x48\x1E\x32\x74\xCE\x74\xCF\x74\xD0", 12), 1, 0));
+        // + 51E0 precise SOH, 7448 BMS mode, 1E32 / 74CE / 74CF / 74D0 lifetime counters, 74BE parked time (last:
+        // the reply parser takes the rest of the reply as its value)
+        std::string("\x51\xE0\x74\x48\x1E\x32\x74\xCE\x74\xCF\x74\xD0\x74\xBE", 14), 1, 0));
     ESP_LOGI(TAG, "OBD: reading the battery health (%s)", want == HEALTH_WANT_MANUAL ? "command" : "charging");
     PollRequest(m_can1, VWEGOLF_HEALTH_REQUEST, request);
 }
@@ -1206,6 +1215,8 @@ void OvmsVehicleVWeGolf::ObdCountersApply(const VWeGolfBmsHealth& h) {
         h.energy.kwh_out, h.share_regen, StdMetrics.ms_v_pos_odometer->AsFloat(), consumption);
     if (has_consumption) m_consumption->SetValue(consumption);
 
+    ObdParkedApply(h.parked);
+
     if (h.energy.kwh_in < 0 && h.energy.kwh_out < 0 && h.share_regen < 0 && h.hours_ac < 0 && h.contactor_hv < 0)
         ESP_LOGI(TAG, "OBD: battery counters: not in the reply");
     else
@@ -1214,6 +1225,50 @@ void OvmsVehicleVWeGolf::ObdCountersApply(const VWeGolfBmsHealth& h) {
                       "CCS %d (-1 = no value)",
                  h.energy.kwh_in, h.energy.kwh_out, has_consumption ? consumption : -1.0f, h.share_regen, h.share_ac,
                  h.share_ccs, h.hours_ac, h.hours_dc, h.contactor_hv, h.contactor_ccs);
+}
+
+// Events task. A reply without 74BE changes nothing; one that can't be used leaves the values as they were.
+void OvmsVehicleVWeGolf::ObdParkedApply(const VWeGolfBmsParked& p) {
+    if (!p.has) return;
+    if (!p.valid) {
+        snprintf(m_parked_error, sizeof(m_parked_error), "%s", p.why);
+        ESP_LOGW(TAG, "OBD: parked time not used (%s)", m_parked_error);
+        return;
+    }
+    // A lifetime counter: lower than before means a reset or replaced BMS (or a module moved to another car). Used,
+    // but logged.
+    if (m_parked->IsDefined() && p.total < m_parked->AsFloat() - 0.01f)
+        ESP_LOGW(TAG, "OBD: parked time went down from %.1f to %.1f days (BMS reset or replaced?)", m_parked->AsFloat(),
+                 p.total);
+    m_parked->SetValue(p.total);
+    m_parked_full->SetValue(p.full);
+    m_parked_share->SetValue(p.full_share);
+    m_parked_empty->SetValue(p.empty);
+    m_parked_cold->SetValue(p.cold);
+    m_parked_hot->SetValue(p.hot);
+    std::vector<float> days(VWEGOLF_BMS_PARKED_COUNTERS);
+    for (int i = 0; i < VWEGOLF_BMS_PARKED_COUNTERS; i++) days[i] = roundf(p.days[i] * 100) / 100;
+    m_parked_state->SetValue(days);
+    const uint32_t ms = VWeGolfNowMs();
+    m_parked_ms = ms ? ms : 1;
+    m_parked_error[0] = '\0';
+
+    // All counters in hours, with the charge level and battery temperature of this moment: comparing two of these
+    // lines shows which bands the time in between went to (the band limits are not documented).
+    std::string hours;
+    char buf[16];
+    for (int i = 0; i < VWEGOLF_BMS_PARKED_COUNTERS; i++) {
+        snprintf(buf, sizeof(buf), "%s%.1f", i == 0 ? "" : i % VWEGOLF_BMS_PARKED_LEVELS == 0 ? " | " : " ",
+                 p.days[i] * 24);
+        hours += buf;
+    }
+    char now[48] = "charge level and battery temperature unknown";
+    if (StdMetrics.ms_v_bat_soc->IsDefined() && StdMetrics.ms_v_bat_temp->IsDefined())
+        snprintf(now, sizeof(now), "charge level %.0f %%, battery %.1f C", StdMetrics.ms_v_bat_soc->AsFloat(),
+                 StdMetrics.ms_v_bat_temp->AsFloat());
+    ESP_LOGI(TAG, "OBD: parked time: %.1f days, full %.1f (%.1f %%), empty %.1f, cold %.1f, hot %.1f (cold / hot: "
+                  "assumed band limits); %s; hours per band (temperature bands 0-7, each charge-level bands 0-5): %s",
+             p.total, p.full, p.full_share, p.empty, p.cold, p.hot, now, hours.c_str());
 }
 
 // Events task.
@@ -2113,6 +2168,19 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
         writer->puts("History:         not read since the module started");
     }
     if (m_hist_error[0] != '\0') writer->printf("Last history read failed: %s\n", m_hist_error);
+
+    // Parked time (74BE, with the battery health).
+    if (m_parked_ms != 0) {
+        char when[24] = "long ago";
+        const uint32_t a = ObdAge(now, m_parked_ms);
+        if (a != UINT32_MAX) snprintf(when, sizeof(when), "%u min ago", (unsigned)(a / 60000));
+        writer->printf("Parked:          %.1f days, full %.1f (%.1f %%), empty %.1f, cold %.1f, hot %.1f, read %s\n",
+                       m_parked->AsFloat(), m_parked_full->AsFloat(), m_parked_share->AsFloat(),
+                       m_parked_empty->AsFloat(), m_parked_cold->AsFloat(), m_parked_hot->AsFloat(), when);
+    } else {
+        writer->puts("Parked:          not read since the module started");
+    }
+    if (m_parked_error[0] != '\0') writer->printf("Last parked-time read failed: %s\n", m_parked_error);
 
     // Cells and modules.
     if (Atomic_Get(m_cells_inflight)) {

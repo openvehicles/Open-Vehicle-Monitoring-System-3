@@ -24,7 +24,7 @@
 */
 
 // Battery health values and lifetime counters from the battery management system (UDS ReadDataByIdentifier), one
-// request `22 74CB 51E0 7448 1E32 74CE 74CF 74D0`. Pure functions, no OVMS dependencies.
+// request `22 74CB 51E0 7448 1E32 74CE 74CF 74D0 74BE`. Pure functions, no OVMS dependencies.
 //  - 74CB: pack capacity (U16, 0.01 Ah), cell-group count (U16, 88), then one byte per cell group (x 0.6 Ah).
 //    State of health estimate = capacity / nominal capacity (75 or 111 Ah, from the battery variant).
 //  - 51E0: precise state of health, only after the measurement procedure (discharge below 10 %, rest, charge in
@@ -37,6 +37,11 @@
 //  - 74CF: energy into the battery from recuperation, AC and CCS charging (U32 each). The unit is not documented:
 //    only the shares are used.
 //  - 74D0: charging time AC and DC (U32 each, 10 s steps). Its standing-time counters are wrong on the e-Golf.
+//  - 74BE: time the car stood parked, split into 6 charge-level bands x 8 temperature
+//    bands: 6, 8, 48, then 48 x U32 seconds; counter i = charge-level band i % 6 (0 lowest) and temperature band i / 6
+//    (0 coldest). The band limits are not documented: "full" = the highest charge-level band (VW's "idle time fully
+//    charged"), "empty" = the lowest; "cold" = temperature bands 0-2 and "hot" = 5-7 are the e-Up's assumption
+//    (below 0 / above 30 °C).
 // Cell voltages and module temperatures:
 //  - 1E40-1E97: one cell group each (U16, mV above 1 V); 1EAE-1EBD and 7425-742F: one module temperature each (U8,
 //    0.5 °C steps from -40 °C). Read 8 per request. Which cell group sits in which module is not known.
@@ -61,6 +66,9 @@ constexpr uint16_t VWEGOLF_BMS_DID_CONTACTORS = 0x74CE;
 constexpr uint16_t VWEGOLF_BMS_DID_SHARES = 0x74CF;
 constexpr uint16_t VWEGOLF_BMS_DID_HOURS = 0x74D0;
 constexpr uint16_t VWEGOLF_BMS_DID_HISTORY = 0x74CC;
+constexpr uint16_t VWEGOLF_BMS_DID_PARKED = 0x74BE;
+constexpr int VWEGOLF_BMS_PARKED_LEVELS = 6, VWEGOLF_BMS_PARKED_TEMPS = 8;
+constexpr int VWEGOLF_BMS_PARKED_COUNTERS = VWEGOLF_BMS_PARKED_LEVELS * VWEGOLF_BMS_PARKED_TEMPS;
 constexpr int VWEGOLF_BMS_CELL_GROUPS = 88;
 constexpr int VWEGOLF_BMS_MODULES = 27;
 // One read of all cell groups and modules: 11 requests for the cells, 4 for the modules.
@@ -95,6 +103,16 @@ struct VWeGolfBmsEnergy {
     uint32_t kwh_in_steps = 0;  // kwh_in as counted: a float is too coarse for the energy of one charge
 };
 
+// 74BE, in days.
+struct VWeGolfBmsParked {
+    bool has = false;                                // 74BE was in the reply
+    bool valid = false;                              // and usable; else `why`
+    char why[64] = "";
+    float days[VWEGOLF_BMS_PARKED_COUNTERS] = {};    // as read (not rounded)
+    float total = 0, full = 0, empty = 0, cold = 0, hot = 0;  // 2 decimals
+    float full_share = 0;                            // full in % of the total, one decimal
+};
+
 struct VWeGolfBmsHealth {
     float capacity_ah = 0;                         // pack capacity
     float cell_ah[VWEGOLF_BMS_CELL_GROUPS] = {};   // per cell group, 0.1 Ah resolution
@@ -110,12 +128,18 @@ struct VWeGolfBmsHealth {
     int contactor_hv = -1, contactor_ccs = -1;                  // switching counts
     float share_regen = -1, share_ac = -1, share_ccs = -1;      // % of the energy into the battery, one decimal
     float hours_ac = -1, hours_dc = -1;                         // charging time
+    VWeGolfBmsParked parked;
 };
 
 // Parses the data after `62 74 CB` (the poller strips the response id and the first DID): 74CB, then the other
 // DIDs as they come (a control unit leaves out DIDs it does not support). False if 74CB is too short or its
 // cell-group count is not 88 (nothing usable then).
 bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& out);
+
+// Parses the value of 74BE (from the byte after the DID). False with the reason in `out.why` if the structure does
+// not fit (6 x 8 bands, 195 bytes), a counter holds a fill pattern, a counter or the total is above 30 years, or all
+// counters are 0 (not a real reading: the car has always stood somewhere).
+bool VWeGolfBmsParseParked(const uint8_t* data, size_t len, VWeGolfBmsParked& out);
 
 // Parses the 16 value bytes of 1E32. False if they are too short.
 bool VWeGolfBmsParseEnergy(const uint8_t* data, size_t len, VWeGolfBmsEnergy& out);

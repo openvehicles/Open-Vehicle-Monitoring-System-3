@@ -175,6 +175,7 @@ static constexpr int AmpHours = 0;
 static constexpr int Volts = 0;
 static constexpr int kW = 0;
 static constexpr int Hours = 0;
+static constexpr int Days = 0;
 static constexpr int kWhP100K = 0;
 static constexpr int Other = 0;
 using metric_unit_t = int;

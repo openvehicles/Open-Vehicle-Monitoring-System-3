@@ -35,10 +35,14 @@ static inline uint32_t U32(const uint8_t* p) {
 }
 
 static inline float Round1(float v) { return roundf(v * 10.0f) / 10.0f; }
+static inline float Round2(double v) { return (float)(round(v * 100.0) / 100.0); }
 
 // Highest plausible lifetime values, far above what a car reaches (200 MWh are about 1 million km). The fill patterns
 // 0x7FFFFFFF and 0x80000000 are above them too.
 static const float kMaxKwh = 200000.0f, kMaxAh = 600000.0f, kMaxHours = 200000.0f;
+// Longest plausible parked time (30 years in seconds), for one counter of 74BE and their sum. Rejects the fill patterns
+// 0x7FFFFFFF and 0x80000000 too.
+static const uint32_t kMaxParkedS = 30u * 365 * 86400;
 // Highest odometer value on the CAN bus; the raw values above it mean "no value".
 static const float kMaxOdometerKm = 1045873.0f;
 
@@ -88,6 +92,57 @@ static void ParseHours(const uint8_t* v, VWeGolfBmsHealth& out) {
     if (dc <= kMaxHours) out.hours_dc = Round1(dc);
 }
 
+bool VWeGolfBmsParseParked(const uint8_t* data, size_t len, VWeGolfBmsParked& out) {
+    out = VWeGolfBmsParked{};
+    out.has = true;
+    const size_t size = 3 + 4 * VWEGOLF_BMS_PARKED_COUNTERS;
+    if (len < size) {
+        snprintf(out.why, sizeof(out.why), "cut off (%u of %u bytes)", (unsigned)len, (unsigned)size);
+        return false;
+    }
+    if (data[0] != VWEGOLF_BMS_PARKED_LEVELS || data[1] != VWEGOLF_BMS_PARKED_TEMPS ||
+        data[2] != VWEGOLF_BMS_PARKED_COUNTERS) {
+        snprintf(out.why, sizeof(out.why), "%u x %u bands, %u counters; %d x %d / %d expected", data[0], data[1],
+                 data[2], VWEGOLF_BMS_PARKED_LEVELS, VWEGOLF_BMS_PARKED_TEMPS, VWEGOLF_BMS_PARKED_COUNTERS);
+        return false;
+    }
+    double total = 0, full = 0, empty = 0, cold = 0, hot = 0;  // seconds
+    for (int i = 0; i < VWEGOLF_BMS_PARKED_COUNTERS; i++) {
+        const uint32_t s = U32(data + 3 + 4 * i);
+        if (s >= 0xFFFFFFFE) {
+            snprintf(out.why, sizeof(out.why), "fill pattern in counter %d", i + 1);
+            return false;
+        }
+        if (s > kMaxParkedS) {
+            snprintf(out.why, sizeof(out.why), "implausible counter %d (%u days)", i + 1, (unsigned)(s / 86400));
+            return false;
+        }
+        out.days[i] = (float)(s / 86400.0);
+        const int level = i % VWEGOLF_BMS_PARKED_LEVELS, temp = i / VWEGOLF_BMS_PARKED_LEVELS;
+        total += s;
+        if (level == VWEGOLF_BMS_PARKED_LEVELS - 1) full += s;
+        if (level == 0) empty += s;
+        if (temp <= 2) cold += s;
+        if (temp >= VWEGOLF_BMS_PARKED_TEMPS - 3) hot += s;
+    }
+    if (total == 0) {
+        snprintf(out.why, sizeof(out.why), "all counters 0");
+        return false;
+    }
+    if (total > kMaxParkedS) {
+        snprintf(out.why, sizeof(out.why), "implausible total (%u days)", (unsigned)(total / 86400));
+        return false;
+    }
+    out.total = Round2(total / 86400);
+    out.full = Round2(full / 86400);
+    out.empty = Round2(empty / 86400);
+    out.cold = Round2(cold / 86400);
+    out.hot = Round2(hot / 86400);
+    out.full_share = Round1((float)(full / total * 100));
+    out.valid = true;
+    return true;
+}
+
 bool VWeGolfBmsParseEnergy(const uint8_t* data, size_t len, VWeGolfBmsEnergy& out) {
     out = VWeGolfBmsEnergy{};
     if (data == nullptr || len < 16) return false;
@@ -118,6 +173,11 @@ bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& ou
         const uint16_t did = U16(data + pos);
         const size_t size = DidLength(did);
         const uint8_t* value = data + pos + 2;
+        if (did == VWEGOLF_BMS_DID_PARKED) {
+            // Always the last DID: the rest of the reply is its value (the decoder checks its length).
+            VWeGolfBmsParseParked(value, len - (value - data), out.parked);
+            break;
+        }
         pos += 2 + size;
         if (size == 0 || pos > len) break;
         switch (did) {

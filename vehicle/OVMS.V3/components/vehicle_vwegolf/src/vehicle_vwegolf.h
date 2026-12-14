@@ -478,6 +478,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdHealthQueue(const char* gate_closed);  // poller task; gate_closed = ObdGateClosedReason()
     void ObdHealthApply(const std::string& data);
     void ObdCountersApply(const VWeGolfBmsHealth& h);         // lifetime counters of a battery health read
+    void ObdParkedApply(const VWeGolfBmsParked& p);           // parked time (74BE) of a battery health read
     static void ObdEnergyTotals(const VWeGolfBmsEnergy& e);   // v.b.energy / coulomb.*.total
 
     // All 88 cell voltages and 27 module temperatures: 15 one-off requests queued at once, while charging every
@@ -588,6 +589,15 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricFloat* m_hours_dc = nullptr;             // xvg.b.time.charged.dc
     OvmsMetricInt* m_contactor_hv = nullptr;           // xvg.b.contactor.hv
     OvmsMetricInt* m_contactor_ccs = nullptr;          // xvg.b.contactor.ccs
+    OvmsMetricFloat* m_parked = nullptr;               // xvg.b.time.parked
+    OvmsMetricFloat* m_parked_full = nullptr;          // xvg.b.time.parked.full
+    OvmsMetricFloat* m_parked_share = nullptr;         // xvg.b.time.parked.full.share
+    OvmsMetricFloat* m_parked_empty = nullptr;         // xvg.b.time.parked.empty
+    OvmsMetricFloat* m_parked_cold = nullptr;          // xvg.b.time.parked.cold
+    OvmsMetricFloat* m_parked_hot = nullptr;           // xvg.b.time.parked.hot
+    OvmsMetricVector<float>* m_parked_state = nullptr;  // xvg.b.time.parked.state
+    volatile uint32_t m_parked_ms = 0;  // uptime of the last usable 74BE (status; 0 = none since the module started)
+    char m_parked_error[64] = "";       // why the last 74BE was not used, empty after a usable one
 
     bool m_obd_enabled = false;                    // config xvg obd.enable
     bool m_obd_ticker_busy = false;                // PollerStateTicker running (atomic access only)

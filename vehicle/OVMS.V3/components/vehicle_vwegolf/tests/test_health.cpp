@@ -403,8 +403,8 @@ static void test_health_auto_read() {
     auto q = r.request();
     CHECK(q != nullptr && r.requests() == 1, "CHARGING 5 min: one request queued");
     CHECK(q && q->txid == 0x7E5 && q->rxid == 0x7ED && q->type == 0x22 && q->pid == 0x74CB &&
-          q->request == hex("51 E0 74 48 1E 32 74 CE 74 CF 74 D0") && q->pollbus == 1 && q->retry_fail == 0,
-          "request: BMS 0x7E5 -> 0x7ED, 22 74CB 51E0 7448 1E32 74CE 74CF 74D0, can1, no poller retries");
+          q->request == hex("51 E0 74 48 1E 32 74 CE 74 CF 74 D0 74 BE") && q->pollbus == 1 && q->retry_fail == 0,
+          "request: BMS 0x7E5 -> 0x7ED, 22 74CB 51E0 7448 1E32 74CE 74CF 74D0 74BE, can1, no poller retries");
     r.sec(&kChgOn, 5);
     CHECK(r.requests() == 1, "nothing more while it is in flight");
 
@@ -838,6 +838,151 @@ static void test_health_variant() {
     MyConfig = OvmsConfig{};
 }
 
+// 74BE reply of a real 300: parked 2282.97 days, 543.53 full (23.8 %), 0 empty, cold 396.27, hot 26.28.
+static const std::string k74be = hex(
+    "74 BE 06 08 30 "
+    "00 00 00 00 00 00 00 00 00 00 28 F0 00 00 00 00 00 00 00 00 00 00 00 00 "
+    "00 00 00 00 00 00 00 00 00 08 33 3D 00 02 04 52 00 02 09 A8 00 14 E9 72 "
+    "00 00 00 00 00 01 3C 1C 00 38 E9 FF 00 54 4B DD 00 6C E0 80 00 ED C7 E3 "
+    "00 00 00 00 00 00 6C 59 00 2C 48 F1 00 D4 89 C8 02 B8 4D DB 00 F8 A8 53 "
+    "00 00 00 00 00 02 9A 3C 00 54 71 4D 01 06 63 88 02 B8 5A F0 00 CC B5 26 "
+    "00 00 00 00 00 00 38 07 00 02 B3 40 00 05 F6 FC 00 15 3E E6 00 04 84 1F "
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ");
+
+static void test_parked_decoder() {
+    printf("\ntest_parked_decoder\n");
+    VWeGolfBmsHealth h;
+    CHECK(k74be.size() == 197 && parse(kAll + k74be, h) && h.parked.has && h.parked.valid, "reply with 74BE last");
+    const VWeGolfBmsParked& p = h.parked;
+    CHECK(near(p.total, 2282.97, 0.001) && near(p.full, 543.53, 0.001) && near(p.full_share, 23.8, 0.001) &&
+              p.empty == 0 && near(p.cold, 396.27, 0.001) && near(p.hot, 26.28, 0.001),
+          "2282.97 days, full 543.53 (23.8 %), empty 0, cold 396.27, hot 26.28");
+    CHECK(near(p.days[2], 10480 / 86400.0, 0.0001) && near(p.days[22], 528.16, 0.001) && p.days[47] == 0,
+          "counters in days: temperature band 0 / charge level 2, band 3 / level 4");
+    CHECK(near(h.energy.kwh_in, 16350.45, 0.01) && near(h.hours_ac, 5861.4, 0.001), "the other DIDs as before");
+
+    CHECK(parse(kAll, h) && !h.parked.has, "without 74BE: nothing");
+    std::string s = kAll + k74be;
+    s[kAll.size() + 2] = 5;
+    CHECK(parse(s, h) && h.parked.has && !h.parked.valid &&
+              std::string(h.parked.why) == "5 x 8 bands, 48 counters; 6 x 8 / 48 expected" &&
+              near(h.energy.kwh_in, 16350.45, 0.01), "other band count: not used, the rest is");
+    s = kAll + k74be;
+    s[kAll.size() + 4] = 0x2F;
+    CHECK(parse(s, h) && !h.parked.valid &&
+              std::string(h.parked.why) == "6 x 8 bands, 47 counters; 6 x 8 / 48 expected",
+          "other counter count: not used, named");
+    CHECK(parse(kAll + k74be.substr(0, 100), h) && !h.parked.valid &&
+              std::string(h.parked.why) == "cut off (98 of 195 bytes)" && near(h.hours_ac, 5861.4, 0.001), "cut off");
+    s = kAll + k74be;
+    for (int i = 0; i < 4; i++) s[kAll.size() + 5 + 16 * 4 + i] = (char)0xFF;
+    CHECK(parse(s, h) && !h.parked.valid && std::string(h.parked.why) == "fill pattern in counter 17",
+          "fill pattern in one counter: not used");
+    s = kAll + k74be;
+    for (int i = 0; i < 4; i++) s[kAll.size() + 5 + 16 * 4 + i] = (char)(i < 3 ? 0xFF : 0xFE);
+    CHECK(parse(s, h) && !h.parked.valid && std::string(h.parked.why) == "fill pattern in counter 17",
+          "FF FF FF FE: fill pattern too");
+    s[kAll.size() + 5 + 16 * 4 + 3] = (char)0xFD;
+    CHECK(parse(s, h) && !h.parked.valid && std::string(h.parked.why) == "implausible counter 17 (49710 days)",
+          "FF FF FF FD: implausible (over 30 years)");
+    for (const char* fill : {"7F FF FF FF", "80 00 00 00"}) {
+        const std::string f = hex(fill);
+        s = kAll + k74be;
+        s.replace(kAll.size() + 5 + 16 * 4, 4, f);
+        CHECK(parse(s, h) && !h.parked.valid && std::string(h.parked.why).rfind("implausible counter 17", 0) == 0,
+              "fill pattern 7F FF FF FF / 80 00 00 00: not used");
+    }
+    s = kAll + hex("74 BE 06 08 30") + std::string(192, '\0');
+    s.replace(kAll.size() + 5 + 16 * 4, 4, hex("38 64 09 00"));  // 946080000 s = 30 years: still a value
+    CHECK(parse(s, h) && h.parked.valid && near(h.parked.total, 10950, 0.001), "one counter of 30 years: a value");
+    s.replace(kAll.size() + 5 + 15 * 4, 4, hex("00 00 00 01"));  // + 1 s elsewhere: the total is over 30 years
+    CHECK(parse(s, h) && !h.parked.valid && std::string(h.parked.why) == "implausible total (10950 days)",
+          "total over 30 years: not used");
+    VWeGolfBmsParked z;
+    const std::string zero = hex("06 08 30") + std::string(192, '\0');
+    CHECK(!VWeGolfBmsParseParked((const uint8_t*)zero.data(), zero.size(), z) && std::string(z.why) == "all counters 0",
+          "all zero: not used");
+}
+
+static void test_parked_apply() {
+    printf("\ntest_parked_apply\n");
+    Rig r;
+    auto status = [](Rig& rig) {
+        OvmsWriter w;
+        rig.v->test_obd_status_cmd(&w);
+        return w.out;
+    };
+    auto num = [](const char* n) { return g_metrics.numbers.count(n) ? g_metrics.numbers[n] : -999.0; };
+    CHECK(num("xvg.b.time.parked") == -999 && status(r).find("Parked:          not read since the module started") !=
+                                                  std::string::npos, "undefined until read");
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    auto q = r.request();
+    CHECK(q && q->request == hex("51 E0 74 48 1E 32 74 CE 74 CF 74 D0 74 BE"),
+          "74BE last in the battery health request");
+    r.answer(kAll + k74be);
+    CHECK(near(num("xvg.b.time.parked"), 2282.97, 0.001) && near(num("xvg.b.time.parked.full"), 543.53, 0.001) &&
+              near(num("xvg.b.time.parked.full.share"), 23.8, 0.001) && num("xvg.b.time.parked.empty") == 0 &&
+              near(num("xvg.b.time.parked.cold"), 396.27, 0.001) && near(num("xvg.b.time.parked.hot"), 26.28, 0.001),
+          "metrics");
+    const auto& state = g_metrics.vectors["xvg.b.time.parked.state"];
+    CHECK(state.size() == 48 && near(state[22], 528.16, 0.001) && state[2] == 0.12f, "48 counters in days, 2 decimals");
+    CHECK(status(r).find("Parked:          2283.0 days, full 543.5 (23.8 %), empty 0.0, cold 396.3, hot 26.3, read 0 "
+                         "min ago\n") != std::string::npos, "status line");
+
+    // A 74BE that can't be used: the parked values stay, the battery health is still used.
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    std::string bad = kAll + k74be;
+    bad[kAll.size() + 3] = 9;
+    std::string worn = bad;
+    worn[0] = 0x26;
+    worn[1] = 0x66;  // 98.30 Ah
+    r.answer(worn);
+    CHECK(near(num("ms_v_bat_cac"), 98.30, 0.001) && near(num("xvg.b.time.parked"), 2282.97, 0.001) &&
+              status(r).find("Last parked-time read failed: 6 x 9 bands, 48 counters; 6 x 8 / 48 expected") !=
+                  std::string::npos,
+          "bad 74BE: battery health used, parked values kept, status says why");
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    r.answer(kAll);
+    CHECK(near(num("xvg.b.time.parked"), 2282.97, 0.001) &&
+              status(r).find("Last parked-time read failed") != std::string::npos, "reply without 74BE: no change");
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    r.answer(kAll + hex("74 BE 06 08 30") + std::string(192, '\0'));
+    CHECK(status(r).find("Last parked-time read failed: all counters 0") != std::string::npos &&
+              near(num("xvg.b.time.parked"), 2282.97, 0.001), "all zero (BMS not ready?): not used, values kept");
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    std::string reset = kAll + hex("74 BE 06 08 30") + std::string(192, '\0');
+    reset.replace(kAll.size() + 5 + 22 * 4, 4, hex("00 01 51 80"));  // one day, charge-level band 4
+    r.answer(reset);
+    CHECK(near(num("xvg.b.time.parked"), 1.0, 0.001) && num("xvg.b.time.parked.full.share") == 0 &&
+              status(r).find("Last parked-time read failed") == std::string::npos,
+          "lower total (reset BMS): used (logged), error gone");
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    r.answer(kAll + k74be);
+    CHECK(near(num("xvg.b.time.parked.full.share"), 23.8, 0.001), "share back");
+
+    // Implausible battery health: nothing of the reply is used, the parked time neither.
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(VWEGOLF_HEALTH_CHARGING_SECS);
+    std::string zero = kAll + k74be;
+    zero[0] = 0;
+    zero[1] = 0;
+    zero[kAll.size() + 5 + 22 * 4] = 0x7F;  // band 3 / level 4 much larger
+    r.answer(zero);
+    CHECK(near(num("xvg.b.time.parked"), 2282.97, 0.001), "implausible battery health: parked time not used either");
+}
+
 static void test_health_status() {
     printf("\ntest_health_status\n");
     Rig r;
@@ -877,4 +1022,6 @@ void test_health_all() {
     test_health_restart_variant();
     test_health_variant();
     test_health_status();
+    test_parked_decoder();
+    test_parked_apply();
 }
