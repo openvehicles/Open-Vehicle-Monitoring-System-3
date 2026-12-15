@@ -136,6 +136,17 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
                                  ObdCommandRead(writer, argc > 0);
                              },
                              "[wake]", 0, 1);
+    cmd_obd->RegisterCommand("ident",
+                             "Read the control units' software and hardware part numbers; 'wake' also wakes a "
+                             "sleeping car",
+                             [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
+                                 if (argc > 0 && strcmp(argv[0], "wake") != 0) {
+                                     writer->puts("Usage: xvg obd ident [wake]");
+                                     return;
+                                 }
+                                 ObdCommandRead(writer, argc > 0, READ_KIND_IDENT);
+                             },
+                             "[wake]", 0, 1);
 
     // Multi-frame replies (battery health: 29 frames): 1 ms between the control unit's frames instead of the
     // framework's default 25 ms, as the e-Up does.
@@ -144,6 +155,7 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
     ObdHealthInit();
     ObdHistInit();
     ObdExtrasInit();
+    ObdIdentInit();
     ChargeInit();
 
     // Cell voltages and module temperatures: the framework keeps the statistics, checks the deviations (alerts) and
@@ -179,6 +191,7 @@ void OvmsVehicleVWeGolf::ObdShutdown() {
     RemovePollRequest(m_can1, VWEGOLF_HEALTH_REQUEST);
     RemovePollRequest(m_can1, m_hist_req.name);
     RemovePollRequest(m_can1, m_extras_req.name);
+    for (ObdOneOff& r : m_ident_req) RemovePollRequest(m_can1, r.name);
     for (int batch = 0; batch < VWEGOLF_BMS_BATCHES; batch++) RemovePollRequest(m_can1, CellsRequestName(batch));
     if (ObdOwned()) {
         m_can1->Stop();
@@ -378,6 +391,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
     ObdHealthTicker();
     ObdHistTicker();
     ObdExtrasTicker();
+    ObdIdentTicker();
     ObdCellsTicker();
 }
 
@@ -415,6 +429,7 @@ void OvmsVehicleVWeGolf::IncomingFrameCan1(CAN_frame_t* p_frame) {
         return;
     }
     if (!ext && p_frame->MsgID == VWEGOLF_BMS_RX) return;  // reply to OVMS (the poller handles it)
+    if (!ext && ObdIdentReplyExpected(p_frame->MsgID, now)) return;  // reply to `xvg obd ident`
     // The same for the requests to the charger units, while they are in the poll list (or just were: a reply still
     // under way). At any other time such a reply belongs to someone else's request.
     if (!ext && (p_frame->MsgID == VWEGOLF_CHARGER_RX || p_frame->MsgID == VWEGOLF_CHGMGR_RX) &&
@@ -520,6 +535,7 @@ void OvmsVehicleVWeGolf::ObdGateTicker(canbus* bus) {
     ObdHealthQueue(closed);
     ObdOneOffQueue(m_hist_req, closed);
     ObdOneOffQueue(m_extras_req, closed);
+    for (ObdOneOff& r : m_ident_req) ObdOneOffQueue(r, closed);
     ObdCellsQueue(closed);
 }
 
@@ -1495,7 +1511,7 @@ void OvmsVehicleVWeGolf::ObdOneOffQueue(ObdOneOff& r, const char* gate_closed) {
             __atomic_store_n(&req->result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
             __atomic_store_n(&req->inflight, false, __ATOMIC_SEQ_CST);
         },
-        VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, r.pid, ISOTP_STD, r.more, 1, 0));
+        r.tx_id, r.rx_id, VEHICLE_POLL_TYPE_READDATA, r.pid, ISOTP_STD, r.more, 1, 0));
     ESP_LOGI(TAG, "OBD: reading the %s", r.what);
     PollRequest(m_can1, r.name, request);
 }
@@ -1646,6 +1662,73 @@ void OvmsVehicleVWeGolf::ObdExtrasFailed(const char* why) {
     char text[128];
     snprintf(text, sizeof(text), "insulation / limits failed: %s", m_extras_error);
     ObdReadExtrasDone(text);
+}
+
+// ---------------------------------------------------------------------------
+// Control unit identification (`xvg obd ident`)
+// ---------------------------------------------------------------------------
+
+// The control units, in the order of m_ident_req.
+static const char* const kIdentUnits[] = {"BMS (J840)", "charge manager (J966)", "charger (J1050)", "gateway (J533)"};
+
+void OvmsVehicleVWeGolf::ObdIdentInit() {
+    for (ObdOneOff& r : m_ident_req) r.pid = VWeGolfIdentRequest(r.more);
+}
+
+// Events task, once a second, after ObdExtrasTicker.
+void OvmsVehicleVWeGolf::ObdIdentTicker() {
+    for (int i = 0; i < VWEGOLF_IDENT_UNITS; i++) {
+        ObdOneOff& r = m_ident_req[i];
+        const uint8_t result = ObdOneOffTake(r);
+        if (result == HEALTH_RESULT_NONE) continue;
+        std::string text;
+        const bool answered = result == HEALTH_RESULT_OK &&
+                              VWeGolfIdentParse((const uint8_t*)r.rx.data(), r.rx.size(), text);
+        if (result == HEALTH_RESULT_OK && !answered) {
+            char why[40];
+            snprintf(why, sizeof(why), "not understood (%u bytes)", (unsigned)r.rx.size());
+            text = why;
+        } else if (!answered) {
+            text = r.why;
+        }
+        if (answered)
+            ESP_LOGI(TAG, "OBD: control unit %s: %s", kIdentUnits[i], text.c_str());
+        else
+            ESP_LOGW(TAG, "OBD: control unit %s: %s", kIdentUnits[i], text.c_str());
+        // A late result of an earlier run is logged only: the status block shows the last run.
+        if (r.result_n >= m_read_first_ident[i]) {
+            snprintf(m_ident_text[i], sizeof(m_ident_text[i]), "%s", text.c_str());
+            ObdReadIdentDone(i, answered);
+        }
+        ObdOneOffDone(r);
+    }
+    // Only by command: a request not sent yet is dropped once the session is over (also while charging, when the gate
+    // stays open).
+    if (m_read_phase == READ_NONE || m_read_kind != READ_KIND_IDENT)
+        for (ObdOneOff& r : m_ident_req) __atomic_store_n(&r.want, false, __ATOMIC_SEQ_CST);
+}
+
+// A unit's result for a running ident session; with all of them in, the session ends at the next tick.
+void OvmsVehicleVWeGolf::ObdReadIdentDone(int unit, bool answered) {
+    if (m_read_phase == READ_NONE || m_read_kind != READ_KIND_IDENT || m_read_done || m_read_ident[unit]) return;
+    m_read_ident[unit] = true;
+    if (answered) m_read_ident_ok++;
+    for (bool in : m_read_ident)
+        if (!in) return;
+    snprintf(m_read_result, sizeof(m_read_result), "%u of %d control units answered", (unsigned)m_read_ident_ok,
+             VWEGOLF_IDENT_UNITS);
+    m_read_done = true;
+}
+
+// CAN task (IncomingFrameCan1): a reply to an ident request, while its session runs or shortly after it ended (a late
+// reply, or one to a request still open then).
+bool OvmsVehicleVWeGolf::ObdIdentReplyExpected(uint32_t id, uint32_t now) const {
+    bool unit = false;
+    for (const ObdOneOff& r : m_ident_req) unit |= r.rx_id == id;
+    if (!unit) return false;
+    const uint32_t end = m_ident_end_ms;
+    return (m_read_phase != READ_NONE && m_read_kind == READ_KIND_IDENT) ||
+           (end != 0 && ObdAge(now, end) <= VWEGOLF_IDENT_REPLY_MS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1851,7 +1934,14 @@ void OvmsVehicleVWeGolf::ObdReadTicker() {
         return;
     }
     // Not sent yet long after the start: whatever blocks it (e.g. no gateway frame on can1), give up.
-    if (Atomic_Get(m_health_queued_n) < m_read_first_n && age >= VWEGOLF_READ_SEND_SECS * 1000U) {
+    bool sent = Atomic_Get(m_health_queued_n) >= m_read_first_n;
+    if (m_read_kind == READ_KIND_IDENT) {
+        // Any unit: one whose last request is still open goes out only once that one is given up.
+        sent = false;
+        for (int i = 0; i < VWEGOLF_IDENT_UNITS; i++)
+            sent |= Atomic_Get(m_ident_req[i].queued_n) >= m_read_first_ident[i];
+    }
+    if (!sent && age >= VWEGOLF_READ_SEND_SECS * 1000U) {
         char why[96];
         const char* closed = ObdGateClosedReason(VWeGolfNowMs());
         snprintf(why, sizeof(why), "not sent within %u s (%s)", (unsigned)VWEGOLF_READ_SEND_SECS,
@@ -1878,6 +1968,18 @@ void OvmsVehicleVWeGolf::ObdReadStart(uint8_t request) {
     if (m_read_hold && !m_wake_session) m_read_hold = false;
     m_read_phase = request == READ_REQ_WAKE ? READ_WAKING : READ_RUNNING;
 
+    if (m_read_kind == READ_KIND_IDENT) {
+        // One request per control unit; the session ends when all of them have a result.
+        m_read_ident_ok = 0;
+        for (int i = 0; i < VWEGOLF_IDENT_UNITS; i++) {
+            m_read_first_ident[i] = Atomic_Get(m_ident_req[i].queued_n) + 1;
+            m_read_ident[i] = false;
+            m_ident_text[i][0] = '\0';
+            m_ident_req[i].Want();
+        }
+        ESP_LOGI(TAG, "OBD: ident started (%s)", m_read_how);
+        return;
+    }
     // The read itself: the battery health request (+ BMS mode), then the history and the cells (ObdReadHealthDone). An
     // automatic read already waiting is fine too: its result counts for this session (queued after its start).
     uint8_t expected = HEALTH_WANT_NONE;
@@ -1889,7 +1991,7 @@ void OvmsVehicleVWeGolf::ObdReadStart(uint8_t request) {
 // The session has its battery health result, also a failed one (ObdHealthApply / ObdHealthFailed): the capacity
 // history and the cells are next. A request already being sent is not the session's; one still waiting is fine.
 void OvmsVehicleVWeGolf::ObdReadHealthDone(const char* result) {
-    if (m_read_phase == READ_NONE || m_read_wait_parts) return;
+    if (m_read_phase == READ_NONE || m_read_kind != READ_KIND_BATTERY || m_read_wait_parts) return;
     snprintf(m_read_result, sizeof(m_read_result), "%s", result);
     m_read_wait_parts = true;
     m_read_cells[0] = '\0';
@@ -1966,16 +2068,29 @@ void OvmsVehicleVWeGolf::ObdReadAddParts(const char* why) {
 }
 
 void OvmsVehicleVWeGolf::ObdReadEnd(const char* result) {
-    if (m_read_wait_parts && !m_read_done) {
+    const bool ident = m_read_kind == READ_KIND_IDENT;
+    if (ident && !m_read_done) {
+        // Cut off: what answered stays.
+        int missing = 0;
+        for (bool in : m_read_ident) missing += !in;
+        snprintf(m_read_result, sizeof(m_read_result), "%u of %d control units answered; %d not read: %s",
+                 (unsigned)m_read_ident_ok, VWEGOLF_IDENT_UNITS, missing, result);
+        result = m_read_result;
+    } else if (m_read_wait_parts && !m_read_done) {
         // Cut off after the battery health: keep what the session got.
         ObdReadAddParts(result);
         result = m_read_result;
     }
     const uint32_t now = VWeGolfNowMs();
     const uint32_t age = ObdAge(now, m_read_start_ms);
-    ESP_LOGI(TAG, "OBD: read finished (%s): %s, %u s", m_read_how, result, (unsigned)((age + 500) / 1000));
-    snprintf(m_read_last, sizeof(m_read_last), "%s: %s", m_read_how, result);
+    ESP_LOGI(TAG, "OBD: %s finished (%s): %s, %u s", ident ? "ident" : "read", m_read_how, result,
+             (unsigned)((age + 500) / 1000));
+    snprintf(m_read_last, sizeof(m_read_last), "%s%s: %s", ident ? "ident, " : "", m_read_how, result);
     m_read_last_ms = now ? now : 1;
+    if (ident) {
+        m_ident_ms = m_read_last_ms;
+        m_ident_end_ms = m_read_last_ms;
+    }
 
     // A read not sent yet is dropped; one in flight is cancelled by the gate once the session no longer allows it.
     uint8_t expected = HEALTH_WANT_MANUAL;
@@ -2045,7 +2160,7 @@ void OvmsVehicleVWeGolf::ObdCommandResume(OvmsWriter* writer) {
 
 // Command task. Decides once and, with `wake`, wakes or starts holding the car itself (as `wakeup` does, in this
 // task), with every guard checked right before; the session then runs in the events task (ObdReadTicker).
-void OvmsVehicleVWeGolf::ObdCommandRead(OvmsWriter* writer, bool wake) {
+void OvmsVehicleVWeGolf::ObdCommandRead(OvmsWriter* writer, bool wake, uint8_t kind) {
     // One command at a time: reserve, decide, then hand over (or release the reservation).
     uint8_t expected = READ_REQ_NONE;
     if (m_read_phase != READ_NONE ||
@@ -2077,7 +2192,8 @@ void OvmsVehicleVWeGolf::ObdCommandRead(OvmsWriter* writer, bool wake) {
     } else if (m_obd_start_failed) {
         refused = "can1 start failed (retried after the car was off)";
     } else if (asleep && !wake) {
-        refused = "the car is asleep (to wake it: xvg obd read wake)";
+        refused = kind == READ_KIND_IDENT ? "the car is asleep (to wake it: xvg obd ident wake)"
+                                          : "the car is asleep (to wake it: xvg obd read wake)";
     } else if (holds && StdMetrics.ms_v_bat_12v_voltage_alert->AsBool()) {
         refused = "12 V battery alert: the car is not woken";
     } else if (holds && m_read_wake_ms != 0 && ObdAge(now, m_read_wake_ms) < VWEGOLF_READ_WAKE_GAP_MS) {
@@ -2117,10 +2233,17 @@ void OvmsVehicleVWeGolf::ObdCommandRead(OvmsWriter* writer, bool wake) {
         if (writer) writer->printf("Not read: %s\n", refused);
         return;
     }
+    m_read_kind = kind;  // before the hand-over: the events task reads it at the session start
     __atomic_store_n(&m_read_request, request, __ATOMIC_SEQ_CST);  // hand over to the events task
-    ESP_LOGI(TAG, "OBD: read requested by command (%s)", m_read_how);
+    const bool ident = kind == READ_KIND_IDENT;
+    ESP_LOGI(TAG, "OBD: %s requested by command (%s)", ident ? "ident" : "read", m_read_how);
     if (!writer) return;
-    if (request == READ_REQ_WAKE)
+    if (ident && request == READ_REQ_WAKE)
+        writer->puts("Waking the car and reading the control unit identification: result within a minute (log, "
+                     "'xvg obd status')");
+    else if (ident)
+        writer->puts("Reading the control unit identification: result in a few seconds (log, 'xvg obd status')");
+    else if (request == READ_REQ_WAKE)
         writer->puts("Waking the car and reading: result within a minute (log, metrics, 'xvg obd status')");
     else
         writer->puts("Reading: result in a few seconds (log, metrics, 'xvg obd status')");
@@ -2338,6 +2461,24 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
     }
     if (m_cells_error[0] != '\0') writer->printf("Last cell read failed: %s\n", m_cells_error);
 
+    // Control unit identification (`xvg obd ident`).
+    if (m_read_phase != READ_NONE && m_read_kind == READ_KIND_IDENT) {
+        writer->puts("Control units:   reading");
+    } else if (m_ident_ms != 0) {
+        const uint32_t a = ObdAge(now, m_ident_ms);
+        if (a == UINT32_MAX)
+            writer->puts("Control units:   read long ago");
+        else
+            writer->printf("Control units:   read %u min ago\n", (unsigned)(a / 60000));
+        for (int i = 0; i < VWEGOLF_IDENT_UNITS; i++) {
+            char label[40];
+            snprintf(label, sizeof(label), "%s:", kIdentUnits[i]);
+            writer->printf("  %-23s%s\n", label, m_ident_text[i][0] ? m_ident_text[i] : "not read");
+        }
+    } else {
+        writer->puts("Control units:   not read since the module started (xvg obd ident)");
+    }
+
     const time_t wall = VWeGolfWallTime();
     if (!m_obd_enabled) {
         writer->puts("Next health read: none (disabled)");
@@ -2365,8 +2506,8 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
 
     // `xvg obd read [wake]`.
     if (m_read_phase != READ_NONE) {
-        writer->printf("Read (command):  running (%s, %u s)\n", m_read_how,
-                       (unsigned)(ObdAge(now, m_read_start_ms) / 1000));
+        writer->printf("Read (command):  running (%s%s, %u s)\n", m_read_kind == READ_KIND_IDENT ? "ident, " : "",
+                       m_read_how, (unsigned)(ObdAge(now, m_read_start_ms) / 1000));
     } else if (m_read_last_ms != 0) {
         const uint32_t a = ObdAge(now, m_read_last_ms);
         if (a == UINT32_MAX)

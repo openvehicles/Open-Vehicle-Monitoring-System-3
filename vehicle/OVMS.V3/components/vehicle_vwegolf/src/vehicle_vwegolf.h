@@ -38,6 +38,7 @@
 #include "vehicle_vwegolf_bat_ctrl.h"  // BatteryControl: remote climate + charge (self-contained)
 #include "egolf/variant.h"             // battery variant 190 / 300
 #include "egolf/bms.h"                 // battery health values, lifetime counters
+#include "egolf/ident.h"               // control unit identification
 #include "egolf/charger.h"             // AC charging values (mains, pack, sockets)
 #include <ctime>
 #include <string>
@@ -102,6 +103,12 @@
 #define VWEGOLF_CHARGER_RX 0x7AE
 #define VWEGOLF_CHGMGR_TX 0x765
 #define VWEGOLF_CHGMGR_RX 0x7CF
+// Gateway J533 (UDS request / reply ids), read only for `xvg obd ident`.
+#define VWEGOLF_GATEWAY_TX 0x710
+#define VWEGOLF_GATEWAY_RX 0x77A
+// `xvg obd ident`: replies to its requests count as OVMS's own (not another tester) while the session runs and this
+// long after it ended (a request still open then is given up within VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS).
+#define VWEGOLF_IDENT_REPLY_MS (VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS + 5000)
 // A control unit that left this many of these requests in a row without a usable reply is not asked again in this
 // charge session. A reply counts as missing this long after its request.
 #define VWEGOLF_CHARGE_SILENT_MAX 3
@@ -356,7 +363,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdCommandStatus(OvmsWriter* writer);
     void ObdCommandPause(OvmsWriter* writer);
     void ObdCommandResume(OvmsWriter* writer);
-    void ObdCommandRead(OvmsWriter* writer, bool wake);
+    void ObdCommandRead(OvmsWriter* writer, bool wake, uint8_t kind = 0);  // kind: ObdReadKind
 
     // Charge values. Everything here runs in the poller task (CAN frames, poll replies, PollerStateTicker), so the
     // decoders of 0x191 / 0x594 and the replies never write v.c.* at the same time.
@@ -434,6 +441,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
         READ_REQ_WAKE,      // the command woke the car (full wake), session waits for the BCU
         READ_REQ_HOLD,      // the command started holding the awake car
     };
+    // What a session reads: the battery data (`xvg obd read`) or the control unit identification (`xvg obd ident`).
+    enum ObdReadKind : uint8_t { READ_KIND_BATTERY, READ_KIND_IDENT };
     void ObdReadTicker();                 // events task, start of ObdTicker1
     void ObdReadStart(uint8_t request);
     void ObdReadEnd(const char* result);
@@ -449,6 +458,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     }
     volatile uint8_t m_read_request = READ_REQ_NONE;  // command task -> events task
     volatile uint8_t m_read_phase = READ_NONE;        // events task; read by the poller task (gate)
+    volatile uint8_t m_read_kind = READ_KIND_BATTERY; // set by the command before it hands the session over
     // The current wake session is held for a read (NM frames past the usual 10 s): set by the command right before it
     // starts or joins the session, cleared whenever the session ends (EndWakeSession).
     bool m_read_hold = false;
@@ -517,9 +527,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // wanted by the events task (Ticker1), queued and given up by ObdOneOffQueue (ObdGateTicker, poller task) once the
     // battery health request is done, its callbacks only hand the reply over; ObdOneOffTake (events task) takes it.
     struct ObdOneOff {
-        ObdOneOff(const char* n, const char* w) : name(n), what(w) {}
+        ObdOneOff(const char* n, const char* w, uint32_t t = VWEGOLF_BMS_TX, uint32_t r = VWEGOLF_BMS_RX)
+            : name(n), what(w), tx_id(t), rx_id(r) {}
         const char* const name;          // poll request name ("!v." = removed by the framework on a vehicle unload)
         const char* const what;          // for the log: "capacity history"
+        const uint32_t tx_id, rx_id;     // control unit (UDS request / reply id)
         uint16_t pid = 0;                // first DID
         std::string more;                // the further DIDs
         volatile bool want = false;                     // events task -> poller task
@@ -581,6 +593,25 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricFloat* m_insulation[4] = {};  // xvg.b.insulation.sys.pos / .bat.pos / .sys.neg / .bat.neg (1E17-1E1A)
     OvmsMetricFloat* m_insulation_min = nullptr;  // xvg.b.insulation.min
     OvmsMetricFloat* m_limit[4] = {};    // xvg.b.limit.charge / .discharge / .charge.pred / .discharge.pred
+
+    // `xvg obd ident [wake]`: software / hardware part numbers of the control units OVMS reads, one request each, only
+    // by command (a read session of the "ident" kind). No metrics: log lines and the `xvg obd status` block.
+    static const int VWEGOLF_IDENT_UNITS = 4;
+    void ObdIdentInit();                 // request DIDs (ObdInit)
+    void ObdIdentTicker();               // events task, after ObdExtrasTicker
+    void ObdReadIdentDone(int unit, bool answered);
+    bool ObdIdentReplyExpected(uint32_t id, uint32_t now) const;  // a reply to an ident request (not another tester)
+    ObdOneOff m_ident_req[VWEGOLF_IDENT_UNITS] = {
+        {"!v.xvg.ident.bms", "BMS (J840) identification", VWEGOLF_BMS_TX, VWEGOLF_BMS_RX},
+        {"!v.xvg.ident.chgmgr", "charge manager (J966) identification", VWEGOLF_CHGMGR_TX, VWEGOLF_CHGMGR_RX},
+        {"!v.xvg.ident.charger", "charger (J1050) identification", VWEGOLF_CHARGER_TX, VWEGOLF_CHARGER_RX},
+        {"!v.xvg.ident.gateway", "gateway (J533) identification", VWEGOLF_GATEWAY_TX, VWEGOLF_GATEWAY_RX}};
+    char m_ident_text[VWEGOLF_IDENT_UNITS][96] = {};  // last result per unit (status; "" = not read in the last run)
+    volatile uint32_t m_ident_ms = 0;    // uptime of the last finished ident session (status; 0 = none)
+    volatile uint32_t m_ident_end_ms = 0;  // the same, for the reply check (CAN task)
+    uint32_t m_read_first_ident[VWEGOLF_IDENT_UNITS] = {};  // first request number of each unit in this session
+    bool m_read_ident[VWEGOLF_IDENT_UNITS] = {};            // the session has this unit's result
+    uint8_t m_read_ident_ok = 0;                            // units that answered in this session
     void ObdHealthFailed(const char* why);
     void ObdHealthPublish();             // SOH metrics from the last read, the precise value and the variant
     void ObdHealthForget();              // drop the stored values of another car (CarIdentityCheck)
@@ -704,6 +735,12 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool test_cells_inflight() const { return m_cells_inflight; }
     bool test_hist_inflight() const { return m_hist_req.inflight; }
     bool test_extras_inflight() const { return m_extras_req.inflight; }
+    void test_obd_ident_cmd(OvmsWriter* w, bool wake = false) { ObdCommandRead(w, wake, READ_KIND_IDENT); }
+    // An ident request of an earlier run still open (given up after VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS).
+    void test_ident_busy(int unit) {
+        m_ident_req[unit].inflight = true;
+        m_ident_req[unit].queued_ms = VWeGolfNowMs();
+    }
     uint8_t test_charge_silent() const { return m_charge_silent; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
