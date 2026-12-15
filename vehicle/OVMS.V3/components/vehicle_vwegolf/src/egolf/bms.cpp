@@ -293,6 +293,44 @@ VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n) {
     return e;
 }
 
+uint16_t VWeGolfBmsExtrasRequest(std::string& more) {
+    more.clear();
+    for (uint16_t did = VWEGOLF_BMS_DID_INSULATION + 1; did < VWEGOLF_BMS_DID_LIMITS + 4; did++) {
+        more.push_back((char)(did >> 8));
+        more.push_back((char)(did & 0xFF));
+    }
+    return VWEGOLF_BMS_DID_INSULATION;
+}
+
+bool VWeGolfBmsParseExtras(const uint8_t* data, size_t len, VWeGolfBmsExtras& out) {
+    out = VWeGolfBmsExtras{};
+    bool any = false;
+    size_t pos = 0;
+    uint16_t did = VWEGOLF_BMS_DID_INSULATION;  // the first one comes without its id
+    while (data != nullptr) {
+        const bool insulation = did >= VWEGOLF_BMS_DID_INSULATION && did < VWEGOLF_BMS_DID_INSULATION + 4;
+        const bool limit = did >= VWEGOLF_BMS_DID_LIMITS && did < VWEGOLF_BMS_DID_LIMITS + 4;
+        const size_t size = insulation ? 3 : 2;
+        if ((!insulation && !limit) || pos + size > len) break;
+        const uint16_t raw = U16(data + pos);
+        if (insulation) {
+            const int i = did - VWEGOLF_BMS_DID_INSULATION;
+            out.insulation_byte3[i] = data[pos + 2];
+            if (raw < 0xFFFE) out.insulation[i] = raw * 10.0f;
+        } else if (raw < 0xFFFE) {
+            out.limit[did - VWEGOLF_BMS_DID_LIMITS] = raw;
+        }
+        any = true;
+        pos += size;
+        if (pos + 2 > len) break;
+        did = U16(data + pos);
+        pos += 2;
+    }
+    for (float v : out.insulation)
+        if (v >= 0 && (out.insulation_min < 0 || v < out.insulation_min)) out.insulation_min = v;
+    return any;
+}
+
 bool VWeGolfBmsParseHistory(const uint8_t* data, size_t len, VWeGolfBmsHistory& out, std::string& why) {
     out = VWeGolfBmsHistory{};
     char text[64] = "";

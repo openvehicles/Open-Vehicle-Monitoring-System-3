@@ -53,10 +53,8 @@
 #undef TAG
 #define TAG "v-vwegolf"
 
-// Names of the battery health and capacity history one-off requests. "!v." requests are removed by the framework on a
-// vehicle unload.
+// Name of the battery health one-off request. "!v." requests are removed by the framework on a vehicle unload.
 #define VWEGOLF_HEALTH_REQUEST "!v.xvg.health"
-#define VWEGOLF_HIST_REQUEST "!v.xvg.hist"
 
 #ifdef VWEGOLF_NATIVE_TEST
 time_t vwegolf_test_wall_time = 0;
@@ -145,6 +143,7 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
 
     ObdHealthInit();
     ObdHistInit();
+    ObdExtrasInit();
     ChargeInit();
 
     // Cell voltages and module temperatures: the framework keeps the statistics, checks the deviations (alerts) and
@@ -178,7 +177,8 @@ void OvmsVehicleVWeGolf::ObdShutdown() {
     // The same for the battery health request: the framework removes "!v." requests early in the unload, before
     // a PollerStateTicker call that is still running may queue one. Its callbacks point at this object.
     RemovePollRequest(m_can1, VWEGOLF_HEALTH_REQUEST);
-    RemovePollRequest(m_can1, VWEGOLF_HIST_REQUEST);
+    RemovePollRequest(m_can1, m_hist_req.name);
+    RemovePollRequest(m_can1, m_extras_req.name);
     for (int batch = 0; batch < VWEGOLF_BMS_BATCHES; batch++) RemovePollRequest(m_can1, CellsRequestName(batch));
     if (ObdOwned()) {
         m_can1->Stop();
@@ -377,6 +377,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
 
     ObdHealthTicker();
     ObdHistTicker();
+    ObdExtrasTicker();
     ObdCellsTicker();
 }
 
@@ -514,9 +515,11 @@ void OvmsVehicleVWeGolf::ObdGateTicker(canbus* bus) {
     if (m_obd_list_set && (m_obd_polls_charge & ((1 << CHARGE_REQ_CHARGER) | (1 << CHARGE_REQ_CHGMGR))))
         m_obd_charge_polls_ms = round_ms ? round_ms : 1;
     m_obd_gate_reason = closed ? closed : m_obd_list_set ? "open" : "open, waiting to resume";
-    // One-off requests go out in the order they are queued: battery health, capacity history, cells.
+    // One-off requests go out in the order they are queued: battery health, capacity history, insulation / limits,
+    // cells.
     ObdHealthQueue(closed);
-    ObdHistQueue(closed);
+    ObdOneOffQueue(m_hist_req, closed);
+    ObdOneOffQueue(m_extras_req, closed);
     ObdCellsQueue(closed);
 }
 
@@ -1408,18 +1411,18 @@ void OvmsVehicleVWeGolf::ObdHistInit() {
         m_hist_steps = new OvmsMetricInt("xvg.b.hist.steps", SM_STALE_MAX);
     if (!(m_hist_first = (OvmsMetricInt*)MyMetrics.Find("xvg.b.hist.first")))
         m_hist_first = new OvmsMetricInt("xvg.b.hist.first", SM_STALE_MAX);
+    m_hist_req.pid = VWEGOLF_BMS_DID_HISTORY;
 }
 
 // Events task, once a second, after ObdHealthTicker (so it sees this second's automatic battery health read).
 void OvmsVehicleVWeGolf::ObdHistTicker() {
-    const uint8_t result = Atomic_Get(m_hist_result);
+    const uint8_t result = ObdOneOffTake(m_hist_req);
     if (result != HEALTH_RESULT_NONE) {
         if (result == HEALTH_RESULT_OK)
-            ObdHistApply(m_hist_rx);
+            ObdHistApply(m_hist_req.rx);
         else
-            ObdHistFailed(m_hist_why);
-        m_hist_rx.clear();
-        __atomic_store_n(&m_hist_result, (uint8_t)HEALTH_RESULT_NONE, __ATOMIC_SEQ_CST);
+            ObdHistFailed(m_hist_req.why);
+        ObdOneOffDone(m_hist_req);
     }
     // While charging: with the automatic battery health read (so at most every VWEGOLF_HEALTH_INTERVAL_S), or once per
     // charge session while there is no history since the module started. No retry of its own.
@@ -1428,75 +1431,73 @@ void OvmsVehicleVWeGolf::ObdHistTicker() {
     } else if (!m_hist_session && m_obd_enabled && m_health_chg_secs >= VWEGOLF_HEALTH_CHARGING_SECS &&
                (m_health_attempts > 0 || m_hist_ms == 0)) {
         m_hist_session = true;
-        ObdHistWant();
+        m_hist_req.Want();
     }
-    // A wish that can't be served any more (charge ended, read session over, disabled) is dropped.
-    if (Atomic_Get(m_hist_want) && (!m_obd_enabled || (m_read_phase == READ_NONE && m_car_state != VWEGOLF_CHARGING)))
-        __atomic_store_n(&m_hist_want, false, __ATOMIC_SEQ_CST);
+    ObdOneOffDropWish(m_hist_req);
 }
 
 // Poller task (ObdGateTicker), every round, after ObdHealthQueue.
-void OvmsVehicleVWeGolf::ObdHistQueue(const char* gate_closed) {
-    if (Atomic_Get(m_hist_inflight)) {
+void OvmsVehicleVWeGolf::ObdOneOffQueue(ObdOneOff& r, const char* gate_closed) {
+    if (Atomic_Get(r.inflight)) {
         // Nothing may go out with the gate closed; a request without a result for too long is given up.
         if (gate_closed)
-            snprintf(m_hist_why, sizeof(m_hist_why), "interrupted: %s", gate_closed);
-        else if (ObdAge(VWeGolfNowMs(), m_hist_queued_ms) >= VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS)
-            snprintf(m_hist_why, sizeof(m_hist_why), "no result within %u s",
+            snprintf(r.why, sizeof(r.why), "interrupted: %s", gate_closed);
+        else if (ObdAge(VWeGolfNowMs(), r.queued_ms) >= VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS)
+            snprintf(r.why, sizeof(r.why), "no result within %u s",
                      (unsigned)(VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS / 1000));
         else
             return;
         // The callbacks are disowned first: removing the request calls its fail callback, and the removal may fail
         // (poller busy). Callbacks and this code both run in the poller task.
-        m_hist_seq++;
-        RemovePollRequest(m_can1, VWEGOLF_HIST_REQUEST);
-        m_hist_result_n = m_hist_queued_n;  // the request in flight is always the last one queued
-        __atomic_store_n(&m_hist_result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&m_hist_inflight, false, __ATOMIC_SEQ_CST);
+        r.seq++;
+        RemovePollRequest(m_can1, r.name);
+        r.result_n = r.queued_n;  // the request in flight is always the last one queued
+        __atomic_store_n(&r.result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&r.inflight, false, __ATOMIC_SEQ_CST);
         return;
     }
     // The same conditions as for the cells: after the battery health request, and not before the events task took
     // the last result.
     const bool may_send = m_obd_list_set ||
                           (m_read_phase != READ_NONE && m_obd_gate_open_rounds >= VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
-    if (gate_closed || !may_send || Atomic_Get(m_hist_result) != HEALTH_RESULT_NONE ||
-        Atomic_Get(m_health_inflight) || Atomic_Get(m_health_want) != HEALTH_WANT_NONE)
+    if (gate_closed || !may_send || Atomic_Get(r.result) != HEALTH_RESULT_NONE || Atomic_Get(m_health_inflight) ||
+        Atomic_Get(m_health_want) != HEALTH_WANT_NONE)
         return;
-    if (!__atomic_exchange_n(&m_hist_want, false, __ATOMIC_SEQ_CST)) return;
+    if (!__atomic_exchange_n(&r.want, false, __ATOMIC_SEQ_CST)) return;
 
     const uint32_t queued = VWeGolfNowMs();
-    m_hist_queued_ms = queued ? queued : 1;
-    const uint32_t seq = ++m_hist_seq;
-    const uint32_t n = m_hist_queued_n + 1;
-    m_hist_queued_n = n;
-    __atomic_store_n(&m_hist_inflight, true, __ATOMIC_SEQ_CST);
+    r.queued_ms = queued ? queued : 1;
+    const uint32_t seq = ++r.seq;
+    const uint32_t n = r.queued_n + 1;
+    r.queued_n = n;
+    __atomic_store_n(&r.inflight, true, __ATOMIC_SEQ_CST);
     // The callbacks run in the poller task: they only hand the result to the events task.
+    ObdOneOff* req = &r;
     auto request = std::shared_ptr<OvmsPoller::OnceOffPoll>(new OvmsPoller::OnceOffPoll(
-        [this, seq, n](uint16_t, uint32_t, uint32_t, uint16_t, CAN_frame_format_t, const std::string& data) {
-            if (seq != m_hist_seq) return;  // given up already
+        [this, req, seq, n](uint16_t, uint32_t, uint32_t, uint16_t, CAN_frame_format_t, const std::string& data) {
+            if (seq != req->seq) return;  // given up already
             m_obd_replies++;
-            m_hist_rx = data;
-            m_hist_result_n = n;
-            __atomic_store_n(&m_hist_result, (uint8_t)HEALTH_RESULT_OK, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&m_hist_inflight, false, __ATOMIC_SEQ_CST);
+            req->rx = data;
+            req->result_n = n;
+            __atomic_store_n(&req->result, (uint8_t)HEALTH_RESULT_OK, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&req->inflight, false, __ATOMIC_SEQ_CST);
         },
-        [this, seq, n](uint16_t, uint32_t, uint32_t, uint16_t, int code) {
-            if (seq != m_hist_seq) return;  // given up already
+        [this, req, seq, n](uint16_t, uint32_t, uint32_t, uint16_t, int code) {
+            if (seq != req->seq) return;  // given up already
             if (code > 0) {
                 m_obd_nrc++;
-                snprintf(m_hist_why, sizeof(m_hist_why), "negative response 0x%02x", (unsigned)code);
+                snprintf(req->why, sizeof(req->why), "negative response 0x%02x", (unsigned)code);
             } else {
-                snprintf(m_hist_why, sizeof(m_hist_why), "%s",
+                snprintf(req->why, sizeof(req->why), "%s",
                          code == POLLSINGLE_TXFAILURE ? "transmit failed" : "no reply");
             }
-            m_hist_result_n = n;
-            __atomic_store_n(&m_hist_result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&m_hist_inflight, false, __ATOMIC_SEQ_CST);
+            req->result_n = n;
+            __atomic_store_n(&req->result, (uint8_t)HEALTH_RESULT_FAIL, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&req->inflight, false, __ATOMIC_SEQ_CST);
         },
-        VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, VWEGOLF_BMS_DID_HISTORY, ISOTP_STD, std::string(),
-        1, 0));
-    ESP_LOGI(TAG, "OBD: reading the capacity history");
-    PollRequest(m_can1, VWEGOLF_HIST_REQUEST, request);
+        VWEGOLF_BMS_TX, VWEGOLF_BMS_RX, VEHICLE_POLL_TYPE_READDATA, r.pid, ISOTP_STD, r.more, 1, 0));
+    ESP_LOGI(TAG, "OBD: reading the %s", r.what);
+    PollRequest(m_can1, r.name, request);
 }
 
 // Events task.
@@ -1557,6 +1558,94 @@ void OvmsVehicleVWeGolf::ObdHistPublish() {
         for (float ah : m_hist.cap[i]) soh.push_back(VWeGolfBmsSoh(ah, nominal));
         m_hist_soh[i]->SetValue(soh);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Insulation resistance and current limits
+// ---------------------------------------------------------------------------
+
+void OvmsVehicleVWeGolf::ObdExtrasInit() {
+    // Live values, undefined until read, not kept over a restart. OVMS has no unit for resistance: kOhm (docs).
+    auto value = [](const char* name, metric_unit_t units) {
+        OvmsMetricFloat* m = (OvmsMetricFloat*)MyMetrics.Find(name);
+        return m ? m : new OvmsMetricFloat(name, SM_STALE_HIGH, units);
+    };
+    m_insulation[0] = value("xvg.b.insulation.sys.pos", Other);
+    m_insulation[1] = value("xvg.b.insulation.bat.pos", Other);
+    m_insulation[2] = value("xvg.b.insulation.sys.neg", Other);
+    m_insulation[3] = value("xvg.b.insulation.bat.neg", Other);
+    m_insulation_min = value("xvg.b.insulation.min", Other);
+    m_limit[0] = value("xvg.b.limit.charge", Amps);
+    m_limit[1] = value("xvg.b.limit.discharge", Amps);
+    m_limit[2] = value("xvg.b.limit.charge.pred", Amps);
+    m_limit[3] = value("xvg.b.limit.discharge.pred", Amps);
+    m_extras_req.pid = VWeGolfBmsExtrasRequest(m_extras_req.more);
+}
+
+// Events task, once a second, after ObdHistTicker.
+void OvmsVehicleVWeGolf::ObdExtrasTicker() {
+    const uint8_t result = ObdOneOffTake(m_extras_req);
+    if (result != HEALTH_RESULT_NONE) {
+        if (result == HEALTH_RESULT_OK)
+            ObdExtrasApply(m_extras_req.rx);
+        else
+            ObdExtrasFailed(m_extras_req.why);
+        ObdOneOffDone(m_extras_req);
+    }
+    // While charging: with the automatic battery health read (so at most every VWEGOLF_HEALTH_INTERVAL_S, from
+    // VWEGOLF_HEALTH_CHARGING_SECS on). No retry of its own.
+    if (m_car_state != VWEGOLF_CHARGING) {
+        m_extras_session = false;
+    } else if (!m_extras_session && m_obd_enabled && m_health_attempts > 0) {
+        m_extras_session = true;
+        m_extras_req.Want();
+    }
+    ObdOneOffDropWish(m_extras_req);
+}
+
+// Events task. A value missing from the reply (or without a value) leaves its metric as it was.
+void OvmsVehicleVWeGolf::ObdExtrasApply(const std::string& data) {
+    VWeGolfBmsExtras e;
+    if (!VWeGolfBmsParseExtras((const uint8_t*)data.data(), data.size(), e)) {
+        char why[48];
+        snprintf(why, sizeof(why), "reply not understood (%u bytes)", (unsigned)data.size());
+        ObdExtrasFailed(why);
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (e.insulation[i] >= 0) m_insulation[i]->SetValue(e.insulation[i]);
+        if (e.limit[i] >= 0) m_limit[i]->SetValue(e.limit[i]);
+    }
+    if (e.insulation_min >= 0) m_insulation_min->SetValue(e.insulation_min);
+    m_extras = e;
+    const uint32_t ms = VWeGolfNowMs();
+    m_extras_ms = ms ? ms : 1;
+    m_extras_error[0] = '\0';
+
+    auto num = [](float v, char* buf, size_t len) -> const char* {
+        if (v < 0) return "-";
+        snprintf(buf, len, "%.0f", v);
+        return buf;
+    };
+    char b[8][12];
+    ESP_LOGI(TAG, "OBD: insulation: system + %s / - %s kOhm, battery + %s / - %s kOhm (byte 3: %02x %02x %02x %02x); "
+                  "limits: charge %s / discharge %s A, predictive %s / %s A",
+             num(e.insulation[0], b[0], 12), num(e.insulation[2], b[1], 12), num(e.insulation[1], b[2], 12),
+             num(e.insulation[3], b[3], 12), e.insulation_byte3[0], e.insulation_byte3[2], e.insulation_byte3[1],
+             e.insulation_byte3[3], num(e.limit[0], b[4], 12), num(e.limit[1], b[5], 12), num(e.limit[2], b[6], 12),
+             num(e.limit[3], b[7], 12));
+    char text[48] = "insulation not in the reply";
+    if (e.insulation_min >= 0) snprintf(text, sizeof(text), "insulation %.0f kOhm", e.insulation_min);
+    ObdReadExtrasDone(text);
+}
+
+// Events task. The values of an earlier read stay.
+void OvmsVehicleVWeGolf::ObdExtrasFailed(const char* why) {
+    snprintf(m_extras_error, sizeof(m_extras_error), "%s", why);
+    ESP_LOGW(TAG, "OBD: insulation / current limits read failed (%s)", m_extras_error);
+    char text[128];
+    snprintf(text, sizeof(text), "insulation / limits failed: %s", m_extras_error);
+    ObdReadExtrasDone(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -1806,54 +1895,74 @@ void OvmsVehicleVWeGolf::ObdReadHealthDone(const char* result) {
     m_read_cells[0] = '\0';
     m_read_hist[0] = '\0';
     m_read_first_set = Atomic_Get(m_cells_queued_n) + 1;
-    m_read_first_hist = Atomic_Get(m_hist_queued_n) + 1;
-    ObdHistWant();
+    m_read_first_hist = Atomic_Get(m_hist_req.queued_n) + 1;
+    m_read_first_extras = Atomic_Get(m_extras_req.queued_n) + 1;
+    m_read_extras[0] = '\0';
+    m_hist_req.Want();
+    m_extras_req.Want();
     ObdCellsWant();
 }
 
-// A cells result (ObdCellsApply / ObdCellsTicker). With the history in too, the session ends at the next tick.
+// A cells result (ObdCellsApply / ObdCellsTicker).
 void OvmsVehicleVWeGolf::ObdReadCellsDone(const char* result) {
     if (m_read_phase == READ_NONE || !m_read_wait_parts || m_read_done || m_cells_result_n < m_read_first_set) return;
     snprintf(m_read_cells, sizeof(m_read_cells), "%s", result);
-    if (m_read_hist[0] == '\0') return;
-    ObdReadAddParts(nullptr);
-    m_read_done = true;
+    ObdReadCheckDone();
 }
 
-// A capacity history result (ObdHistApply / ObdHistFailed). With the cells in too, the session ends at the next tick.
+// A capacity history result (ObdHistApply / ObdHistFailed).
 void OvmsVehicleVWeGolf::ObdReadHistDone(const char* result) {
-    if (m_read_phase == READ_NONE || !m_read_wait_parts || m_read_done || m_hist_result_n < m_read_first_hist) return;
+    if (m_read_phase == READ_NONE || !m_read_wait_parts || m_read_done || m_hist_req.result_n < m_read_first_hist)
+        return;
     snprintf(m_read_hist, sizeof(m_read_hist), "%s", result);
-    if (m_read_cells[0] == '\0') return;
+    ObdReadCheckDone();
+}
+
+// An insulation / limits result (ObdExtrasApply / ObdExtrasFailed).
+void OvmsVehicleVWeGolf::ObdReadExtrasDone(const char* result) {
+    if (m_read_phase == READ_NONE || !m_read_wait_parts || m_read_done || m_extras_req.result_n < m_read_first_extras)
+        return;
+    snprintf(m_read_extras, sizeof(m_read_extras), "%s", result);
+    ObdReadCheckDone();
+}
+
+// With cells, history and insulation / limits in, the session ends at the next tick.
+void OvmsVehicleVWeGolf::ObdReadCheckDone() {
+    if (m_read_cells[0] == '\0' || m_read_hist[0] == '\0' || m_read_extras[0] == '\0') return;
     ObdReadAddParts(nullptr);
     m_read_done = true;
 }
 
-// Appends the cells and the history to the battery health result; a part not in yet as "... not read: <why>".
+// Appends the cells, the history and insulation / limits to the battery health result, then the parts not in yet as
+// "... not read: <why>".
 void OvmsVehicleVWeGolf::ObdReadAddParts(const char* why) {
     auto add = [this](const char* text) {
         const size_t n = strlen(m_read_result);
         snprintf(m_read_result + n, sizeof(m_read_result) - n, "; %s", text);
     };
-    const bool cells = m_read_cells[0] != '\0', hist = m_read_hist[0] != '\0';
-    char missing[128];
-    if (!cells && !hist) {
-        snprintf(missing, sizeof(missing), "cells and history not read: %s", why);
-        add(missing);
-        return;
-    }
-    if (cells) {
+    const char* missing[3];
+    int n = 0;
+    if (m_read_cells[0] != '\0')
         add(m_read_cells);
-    } else {
-        snprintf(missing, sizeof(missing), "cells not read: %s", why);
-        add(missing);
-    }
-    if (hist) {
+    else
+        missing[n++] = "cells";
+    if (m_read_hist[0] != '\0')
         add(m_read_hist);
-    } else {
-        snprintf(missing, sizeof(missing), "history not read: %s", why);
-        add(missing);
-    }
+    else
+        missing[n++] = "history";
+    if (m_read_extras[0] != '\0')
+        add(m_read_extras);
+    else
+        missing[n++] = "insulation / limits";
+    if (n == 0 || why == nullptr) return;
+    char text[160];
+    if (n == 1)
+        snprintf(text, sizeof(text), "%s not read: %s", missing[0], why);
+    else if (n == 2)
+        snprintf(text, sizeof(text), "%s and %s not read: %s", missing[0], missing[1], why);
+    else
+        snprintf(text, sizeof(text), "%s, %s and %s not read: %s", missing[0], missing[1], missing[2], why);
+    add(text);
 }
 
 void OvmsVehicleVWeGolf::ObdReadEnd(const char* result) {
@@ -2145,7 +2254,7 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
     }
 
     // Capacity history.
-    if (Atomic_Get(m_hist_inflight)) {
+    if (Atomic_Get(m_hist_req.inflight)) {
         writer->puts("History:         reading");
     } else if (m_hist_ms != 0) {
         char when[24] = "long ago";
@@ -2181,6 +2290,37 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
         writer->puts("Parked:          not read since the module started");
     }
     if (m_parked_error[0] != '\0') writer->printf("Last parked-time read failed: %s\n", m_parked_error);
+
+    // Insulation and current limits (last usable reply; "-" = not in it).
+    if (Atomic_Get(m_extras_req.inflight)) {
+        writer->puts("Insulation:      reading");
+        writer->puts("Limits:          reading");
+    } else if (m_extras_ms != 0) {
+        char when[24] = "long ago";
+        const uint32_t a = ObdAge(now, m_extras_ms);
+        if (a != UINT32_MAX) snprintf(when, sizeof(when), "%u min ago", (unsigned)(a / 60000));
+        auto num = [](float v, char* buf, size_t len) -> const char* {
+            if (v < 0) return "-";
+            snprintf(buf, len, "%.0f", v);
+            return buf;
+        };
+        char b[9][12];
+        const VWeGolfBmsExtras& e = m_extras;
+        if (e.insulation_min < 0)
+            writer->puts("Insulation:      not in the reply");
+        else
+            writer->printf("Insulation:      system + %s / - %s kOhm, battery + %s / - %s kOhm (lowest %s), read %s\n",
+                           num(e.insulation[0], b[0], 12), num(e.insulation[2], b[1], 12),
+                           num(e.insulation[1], b[2], 12), num(e.insulation[3], b[3], 12),
+                           num(e.insulation_min, b[4], 12), when);
+        writer->printf("Limits:          charge %s A, discharge %s A (predictive %s / %s A), read %s\n",
+                       num(e.limit[0], b[5], 12), num(e.limit[1], b[6], 12), num(e.limit[2], b[7], 12),
+                       num(e.limit[3], b[8], 12), when);
+    } else {
+        writer->puts("Insulation:      not read since the module started");
+        writer->puts("Limits:          not read since the module started");
+    }
+    if (m_extras_error[0] != '\0') writer->printf("Last insulation / limits read failed: %s\n", m_extras_error);
 
     // Cells and modules.
     if (Atomic_Get(m_cells_inflight)) {

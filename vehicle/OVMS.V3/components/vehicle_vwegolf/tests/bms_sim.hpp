@@ -1,4 +1,5 @@
-// The BMS's side of a read of all cells and modules and of the capacity history: answers the queued one-off requests.
+// The BMS's side of a read of all cells and modules, the capacity history and insulation / limits: answers the queued
+// one-off requests.
 #pragma once
 
 #include <cstdint>
@@ -26,12 +27,23 @@ inline std::string BmsSimHistory() {
     return out;
 }
 
+// Insulation and current limits as read from a car while AC charging (reply after the first DID): system + 4740,
+// battery + 10210, system - 4660, battery - 10210 kOhm; charge 111 A, discharge 373 A (predictive the same).
+inline std::string BmsSimExtras() {
+    const uint8_t b[] = {0x01, 0xda, 0x1e, 0x1e, 0x18, 0x03, 0xfd, 0x1b, 0x1e, 0x19, 0x01, 0xd2, 0x1e, 0x1e, 0x1a,
+                         0x03, 0xfd, 0x2b, 0x1e, 0x1b, 0x00, 0x6f, 0x1e, 0x1c, 0x01, 0x75, 0x1e, 0x1d, 0x00, 0x6f,
+                         0x1e, 0x1e, 0x01, 0x75};
+    return std::string((const char*)b, sizeof(b));
+}
+
 struct BmsSim {
     float volt[88];
     float temp[27];
     std::string hist = BmsSimHistory();  // reply to the capacity history request
     int hist_answers = 0;
-    std::string no_reply;          // name of a request that gets no reply ("!v.xvg.cells.03", "!v.xvg.hist")
+    std::string extras = BmsSimExtras();  // reply to the insulation / limits request
+    int extras_answers = 0;
+    std::string no_reply;  // name of a request that gets no reply ("!v.xvg.cells.03", "!v.xvg.hist", "!v.xvg.extras")
     std::vector<std::string> asked;  // "1e40 1e41 ..." per cells request answered
 
     BmsSim() {
@@ -75,13 +87,17 @@ struct BmsSim {
         auto queued = base->m_test_poll_requests;
         for (auto& q : queued) {
             const bool is_hist = q.first == "!v.xvg.hist";
+            const bool is_extras = q.first == "!v.xvg.extras";
             const bool is_cells = q.first.rfind("!v.xvg.cells.", 0) == 0;
-            if ((!is_hist && !(is_cells && cells)) || q.first == no_reply) continue;
+            if ((!is_hist && !is_extras && !(is_cells && cells)) || q.first == no_reply) continue;
             base->m_test_poll_requests.erase(q.first);
             auto once = std::dynamic_pointer_cast<OvmsPoller::OnceOffPoll>(q.second);
             if (is_hist) {
                 hist_answers++;
                 once->Succeed(hist);
+            } else if (is_extras) {
+                extras_answers++;
+                once->Succeed(extras);
             } else {
                 once->Succeed(reply(once->pid, once->request));
             }

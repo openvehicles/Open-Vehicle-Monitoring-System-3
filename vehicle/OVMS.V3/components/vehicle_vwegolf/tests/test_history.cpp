@@ -1,4 +1,5 @@
-// Capacity history (74CC): decoder, the read after the battery health while charging and by command, failures.
+// Capacity history (74CC) and insulation / current limits (1E17-1E1E): decoders, the reads after the battery health
+// while charging and by command, failures.
 
 #include "mock/mock_ovms.hpp"
 #include "../src/vehicle_vwegolf.h"
@@ -177,6 +178,7 @@ struct Rig {
     int reads() { return base()->m_test_poll_request_names["!v.xvg.hist"]; }
     int health_reads() { return base()->m_test_poll_request_names["!v.xvg.health"]; }
     int cell_reads() { return base()->m_test_poll_request_names["!v.xvg.cells.00"]; }
+    int extras_reads() { return base()->m_test_poll_request_names["!v.xvg.extras"]; }
     void read_cmd() {
         OvmsWriter w;
         v->test_obd_read_cmd(&w);
@@ -201,9 +203,9 @@ static void test_history_while_charging() {
     r.sec(kChgOn, 10);
     CHECK(r.reads() == 1 && r.sim.hist_answers == 1, "after 5 min: read");
     const auto& order = r.base()->m_test_poll_request_order;
-    CHECK(order.size() >= 3 && order[0] == "!v.xvg.health" && order[1] == "!v.xvg.hist" &&
-              order[2] == "!v.xvg.cells.00",
-          "queued after the battery health request, before the cells");
+    CHECK(order.size() >= 4 && order[0] == "!v.xvg.health" && order[1] == "!v.xvg.hist" &&
+              order[2] == "!v.xvg.extras" && order[3] == "!v.xvg.cells.00",
+          "queued after the battery health request, then insulation / limits, then the cells");
 
     const auto* cap1 = vec("xvg.b.hist.cap.mod.01");
     const auto* cap4 = vec("xvg.b.hist.cap.mod.04");
@@ -297,7 +299,8 @@ static void test_history_session() {
         r.sec(kKcan, 15);
         CHECK(r.reads() == 1 && r.v->test_read_phase() == 0 &&
                   r.status().find("car awake: 98.50 Ah, SOH 88.7 % (estimate); cells 3.863-3.870 V, modules "
-                                  "10.5-13.5 C; history 29 quarters\n") != npos, "xvg obd read: history in the result");
+                                  "10.5-13.5 C; history 29 quarters; insulation 4660 kOhm\n") != npos,
+              "xvg obd read: history and insulation in the result");
         for (int m = 0; m < 27; m++)
             for (int step = 0; step < 12; step++) r.sim.hist[4 + m * 40 + step] = (char)0xB0;
         for (int m = 0; m < 27; m++)
@@ -321,7 +324,8 @@ static void test_history_session() {
         CHECK(num("xvg.b.hist.steps") == 0 && vec("xvg.b.hist.cap.mod.01")->empty() &&
                   vec("xvg.b.hist.cap.min")->empty() &&
                   r.status().find("History:         no quarter filled yet, read 0 min ago\n") != npos &&
-                  r.status().find("; history 0 quarters\n") != npos, "nothing filled: 0 quarters");
+                  r.status().find("; history 0 quarters; insulation 4660 kOhm\n") != npos,
+              "nothing filled: 0 quarters");
     }
     {
         // The battery health is refused: the history is read all the same.
@@ -334,7 +338,8 @@ static void test_history_session() {
         r.sec(kKcan, 5);
         CHECK(r.reads() == 1 && num("xvg.b.hist.steps") == 29 &&
                   r.status().find("battery health failed: negative response 0x13; cells 3.863-3.870 V, modules "
-                                  "10.5-13.5 C; history 29 quarters\n") != npos, "health refused: history read");
+                                  "10.5-13.5 C; history 29 quarters; insulation 4660 kOhm\n") != npos,
+              "health refused: history read");
     }
     {
         // The history is refused: the session reports it, the values of the last read stay.
@@ -349,7 +354,7 @@ static void test_history_session() {
         r.sec(kKcan, 3);
         CHECK(r.reads() == 2 && r.v->test_read_phase() == 0 &&
                   r.status().find("(estimate); cells 3.863-3.870 V, modules 10.5-13.5 C; history failed: negative "
-                                  "response 0x31\n") != npos, "result: history failed");
+                                  "response 0x31; insulation 4660 kOhm\n") != npos, "result: history failed");
         CHECK(num("xvg.b.hist.steps") == 29 && vec("xvg.b.hist.cap.mod.01") &&
                   r.status().find("History:         29 quarters") != npos &&
                   r.status().find("Last history read failed: negative response 0x31") != npos,
@@ -366,8 +371,9 @@ static void test_history_session() {
         r.v->test_obd_pause_cmd();
         r.sec(kKcan, 3);
         CHECK(r.v->test_read_phase() == 0 && !r.v->test_hist_inflight() && r.base()->m_test_poll_requests.empty() &&
-                  r.status().find("(estimate); cells 3.863-3.870 V, modules 10.5-13.5 C; history not read: paused (xvg "
-                                  "obd pause)\n") != npos, "paused: request cancelled, the rest stays in the result");
+                  r.status().find("(estimate); cells 3.863-3.870 V, modules 10.5-13.5 C; insulation 4660 kOhm; history "
+                                  "not read: paused (xvg obd pause)\n") != npos,
+              "paused: request cancelled, the rest stays in the result");
     }
     {
         // Neither cells nor history in.
@@ -379,8 +385,8 @@ static void test_history_session() {
         r.sec(kKcan, 12);
         r.v->test_obd_pause_cmd();
         r.sec(kKcan, 3);
-        CHECK(r.status().find("98.50 Ah, SOH 88.7 % (estimate); cells and history not read: paused (xvg obd "
-                              "pause)\n") != npos, "both missing: one reason");
+        CHECK(r.status().find("98.50 Ah, SOH 88.7 % (estimate); insulation 4660 kOhm; cells and history not read: "
+                              "paused (xvg obd pause)\n") != npos, "both missing: one reason");
     }
     {
         // An automatic read is stuck when the command starts: the session waits for its own one.
@@ -395,7 +401,7 @@ static void test_history_session() {
         r.base()->m_test_poll_requests.erase("!v.xvg.hist");  // lost for good: given up after 30 s
         r.sec(kChgOn, 30);
         CHECK(r.v->test_read_phase() == 0 && r.reads() == 2 && num("xvg.b.hist.steps") == 29 &&
-                  r.status().find("modules 10.5-13.5 C; history 29 quarters\n") != npos,
+                  r.status().find("modules 10.5-13.5 C; history 29 quarters; insulation 4660 kOhm\n") != npos,
               "the session's result is its own read, not the failed one");
     }
     {
@@ -497,6 +503,244 @@ static void test_history_failures() {
     }
 }
 
+static void test_extras_decoder() {
+    printf("\ntest_extras_decoder\n");
+    std::string more;
+    CHECK(VWeGolfBmsExtrasRequest(more) == 0x1E17 && more == hex("1E 18 1E 19 1E 1A 1E 1B 1E 1C 1E 1D 1E 1E"),
+          "request: 22 1E17 ... 1E1E (8 DIDs)");
+    VWeGolfBmsExtras e;
+    auto parse = [&e](const std::string& s) { return VWeGolfBmsParseExtras((const uint8_t*)s.data(), s.size(), e); };
+    const std::string car = BmsSimExtras();
+    CHECK(parse(car) && e.insulation[0] == 4740 && e.insulation[1] == 10210 && e.insulation[2] == 4660 &&
+              e.insulation[3] == 10210 && e.insulation_min == 4660,
+          "insulation: system + 4740, battery + 10210, system - 4660, battery - 10210 kOhm, lowest 4660");
+    CHECK(e.insulation_byte3[0] == 0x1E && e.insulation_byte3[3] == 0x2B, "byte 3 kept");
+    CHECK(e.limit[0] == 111 && e.limit[1] == 373 && e.limit[2] == 111 && e.limit[3] == 373, "limits 111 / 373 A");
+    std::string s = car;
+    s[10] = (char)0xFF;  // system - (1E19): FF FF
+    s[11] = (char)0xFF;
+    s[0] = (char)0xFF;  // system + (1E17): FF FE
+    s[1] = (char)0xFE;
+    CHECK(parse(s) && e.insulation[0] < 0 && e.insulation[2] < 0 && e.insulation_min == 10210 && e.limit[1] == 373,
+          "FF FF / FF FE: no value, the lowest only from the others");
+    s = car;
+    s.replace(20, 2, hex("FF FF"));  // charge limit
+    CHECK(parse(s) && e.limit[0] < 0 && e.limit[1] == 373, "limit without a value");
+    s = car.substr(0, 3) + car.substr(3 + 5 + 5);  // 1E18 and 1E19 left out
+    CHECK(parse(s) && e.insulation[0] == 4740 && e.insulation[1] < 0 && e.insulation[2] < 0 &&
+              e.insulation[3] == 10210 && e.limit[3] == 373, "DIDs left out: no value, the rest is used");
+    CHECK(parse(car.substr(0, 3) + hex("12 34 00 00 1E 1B 00 6F")) && e.insulation[0] == 4740 && e.limit[0] < 0,
+          "unknown DID: stops there");
+    CHECK(parse(car.substr(0, 10)) && e.insulation[1] == 10210 && e.insulation[2] < 0, "cut off: what is complete");
+    CHECK(!parse(car.substr(0, 2)) && !parse(""), "not even the first value: not understood");
+    CHECK(parse(hex("00 00 1e")) && e.insulation[0] == 0 && e.insulation_min == 0, "0 kOhm is a value");
+}
+
+static void test_extras_while_charging() {
+    printf("\ntest_extras_while_charging\n");
+    Rig r;
+    auto n = [](const char* name) { return num(name); };
+    CHECK(n("xvg.b.insulation.min") == -999 && n("xvg.b.limit.charge") == -999 &&
+              r.status().find("Insulation:      not read since the module started\nLimits:          not read since the "
+                              "module started\n") != npos, "undefined until read");
+    r.charge(-5);
+    CHECK(r.extras_reads() == 0, "nothing in the first minutes of a charge");
+    r.sec(kChgOn, 10);
+    CHECK(r.extras_reads() == 1 && r.sim.extras_answers == 1, "after 5 min: read with the battery health");
+    CHECK(n("xvg.b.insulation.sys.pos") == 4740 && n("xvg.b.insulation.sys.neg") == 4660 &&
+              n("xvg.b.insulation.bat.pos") == 10210 && n("xvg.b.insulation.bat.neg") == 10210 &&
+              n("xvg.b.insulation.min") == 4660, "insulation metrics");
+    CHECK(n("xvg.b.limit.charge") == 111 && n("xvg.b.limit.discharge") == 373 && n("xvg.b.limit.charge.pred") == 111 &&
+              n("xvg.b.limit.discharge.pred") == 373, "limit metrics");
+    CHECK(r.status().find("Insulation:      system + 4740 / - 4660 kOhm, battery + 10210 / - 10210 kOhm (lowest 4660), "
+                          "read 0 min ago\nLimits:          charge 111 A, discharge 373 A (predictive 111 / 373 A), "
+                          "read 0 min ago\n") != npos, "status lines");
+    r.sec(kChgOn, 2 * 3600);
+    CHECK(r.extras_reads() == 1, "once per charge session");
+    r.unplug();
+    r.charge(5);
+    CHECK(r.extras_reads() == 1 && r.health_reads() == 1, "next charge, battery health not due: not read");
+    r.unplug();
+    r.restart();
+    r.charge(5);
+    CHECK(r.extras_reads() == 0 && r.reads() == 1, "after a restart: not read (only the empty history is)");
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    r.charge(5);
+    CHECK(r.extras_reads() == 1 && r.health_reads() == 1, "battery health due again: read with it");
+
+    // Values missing from a reply: their metrics stay, the status shows "-".
+    r.unplug();
+    vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+    std::string s = BmsSimExtras();
+    for (int i : {0, 1, 5, 6, 10, 11, 15, 16}) s[i] = (char)0xFF;  // all four insulation values
+    s.replace(24, 2, hex("FF FF"));  // discharge limit
+    r.sim.extras = s;
+    r.charge(5);
+    CHECK(n("xvg.b.insulation.min") == 4660 && n("xvg.b.insulation.sys.pos") == 4740 &&
+              n("xvg.b.insulation.bat.neg") == 10210 && n("xvg.b.limit.discharge") == 373 &&
+              r.status().find("Insulation:      not in the reply\nLimits:          charge 111 A, discharge - A") !=
+                  npos,
+          "no insulation value: metrics kept, status says so");
+}
+
+static void test_extras_failures() {
+    printf("\ntest_extras_failures\n");
+    {
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.charge(5);
+        r.refuse("!v.xvg.extras", 0x31);
+        r.sec(kChgOn, 2);
+        CHECK(num("xvg.b.insulation.min") == -999 &&
+                  r.status().find("Insulation:      not read since the module started") != npos &&
+                  r.status().find("Last insulation / limits read failed: negative response 0x31") != npos,
+              "refused: status says why");
+        CHECK(num("xvg.b.hist.steps") == 29 && r.cell_reads() == 1, "history and cells not affected");
+        r.sim.extras = hex("01");
+        r.sim.no_reply = "";
+        r.unplug();
+        vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+        r.charge(5);
+        CHECK(r.status().find("Last insulation / limits read failed: reply not understood (1 bytes)") != npos,
+              "reply not understood");
+        r.sim.extras = BmsSimExtras();
+        r.unplug();
+        vwegolf_test_wall_time += VWEGOLF_HEALTH_INTERVAL_S;
+        r.charge(5);
+        CHECK(num("xvg.b.insulation.min") == 4660 && r.status().find("Last insulation") == npos,
+              "next read fine: error gone");
+    }
+    {
+        // The battery health gets no reply: insulation / limits are read once it is given up.
+        Rig r;
+        r.health_answer = false;
+        r.charge(5);
+        CHECK(r.extras_reads() == 0, "waits while the battery health request is open");
+        r.base()->m_test_poll_requests.erase("!v.xvg.health");
+        r.sec(kChgOn, VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS / 1000 + 2);
+        CHECK(r.extras_reads() == 1 && num("xvg.b.insulation.min") == 4660, "then read");
+    }
+    {
+        // The gateway goes quiet while the request is open.
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.charge(5);
+        CHECK(r.v->test_extras_inflight(), "request open");
+        r.gateway = false;
+        r.sec(kChgOn, 3);
+        CHECK(!r.v->test_extras_inflight() && r.request("!v.xvg.extras") == nullptr &&
+                  r.status().find("Last insulation / limits read failed: interrupted: no gateway frame") != npos,
+              "gate closed: cancelled");
+    }
+    {
+        // Never answered: given up, and a late reply changes nothing.
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.charge(5);
+        auto late = r.request("!v.xvg.extras");
+        r.base()->m_test_remove_fails = true;
+        r.sec(kChgOn, VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS / 1000 + 1);
+        CHECK(late && !r.v->test_extras_inflight() &&
+                  r.status().find("Last insulation / limits read failed: no result within 30 s") != npos,
+              "given up after 30 s");
+        if (late) late->Succeed(BmsSimExtras());
+        r.sec(kChgOn, 2);
+        CHECK(num("xvg.b.insulation.min") == -999, "late reply ignored");
+    }
+    {
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.charge(5);
+        auto q = r.request("!v.xvg.extras");
+        delete r.v;
+        r.v = nullptr;
+        CHECK(q && q->done, "vehicle unload: open request removed while the vehicle still exists");
+    }
+    {
+        // Another tester shows up right after the battery health read, and the charge ends: not read at the start of
+        // the next charge.
+        Rig r;
+        for (int i = 0; i < 400 && r.health_reads() == 0; i++) r.sec(kChgOn);
+        CAN_frame_t tester = frame(0x744, {0x03, 0x22, 0xF1, 0x87});
+        r.v->IncomingFrameCan1(&tester);
+        r.sec(kChgOn, 3);
+        CHECK(r.extras_reads() == 0, "battery health read, insulation / limits still waiting");
+        r.sec(kChgOff, VWEGOLF_OBD_FOREIGN_HOLD_MS / 1000);
+        r.sec(kChgOn, VWEGOLF_STATE_ENTRY_SECS + 600);
+        CHECK(r.base()->m_test_poll_list != nullptr && r.extras_reads() == 0,
+              "next charge (battery health not due): not read");
+    }
+}
+
+static void test_extras_session() {
+    printf("\ntest_extras_session\n");
+    {
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.sec(kKcan, 3);
+        r.read_cmd();
+        r.sec(kKcan, 15);
+        CHECK(r.extras_reads() == 1 && r.v->test_read_phase() != 0 && num("xvg.b.hist.steps") == 29,
+              "xvg obd read: cells and history in, the session waits for insulation / limits");
+        r.refuse("!v.xvg.extras", 0x22);
+        r.sec(kKcan, 3);
+        CHECK(r.v->test_read_phase() == 0 &&
+                  r.status().find("modules 10.5-13.5 C; history 29 quarters; insulation / limits failed: negative "
+                                  "response 0x22\n") != npos,
+              "then it ends; the result says why");
+    }
+    {
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.sec(kKcan, 3);
+        r.read_cmd();
+        r.sec(kKcan, 12);
+        r.v->test_obd_pause_cmd();
+        r.sec(kKcan, 3);
+        CHECK(r.v->test_read_phase() == 0 && !r.v->test_extras_inflight() &&
+                  r.status().find("modules 10.5-13.5 C; history 29 quarters; insulation / limits not read: paused (xvg "
+                                  "obd pause)\n") != npos,
+              "paused while waiting for it: request cancelled, the result says so");
+        r.sim.no_reply = "!v.xvg.extras";
+        r.cells_answer = false;
+        r.v->test_obd_resume_cmd();
+        r.read_cmd();
+        r.sec(kKcan, 12);
+        r.v->test_obd_pause_cmd();
+        r.sec(kKcan, 3);
+        CHECK(r.status().find("(estimate); history 29 quarters; cells and insulation / limits not read: paused") !=
+                  npos,
+              "two parts missing: one note");
+    }
+    {
+        // An automatic read is stuck when the command starts: the session waits for its own one.
+        Rig r;
+        r.sim.no_reply = "!v.xvg.extras";
+        r.charge(5);
+        CHECK(r.v->test_extras_inflight() && r.extras_reads() == 1, "automatic read stuck");
+        r.read_cmd();
+        r.sec(kChgOn, 8);
+        CHECK(r.v->test_read_phase() != 0, "battery health, history and cells done, session waits");
+        r.base()->m_test_poll_requests.erase("!v.xvg.extras");  // lost for good: given up after 30 s
+        r.sec(kChgOn, 27);
+        CHECK(r.extras_reads() == 2 && r.v->test_extras_inflight() && r.v->test_read_phase() != 0,
+              "the automatic read given up: the session still waits, for its own read");
+        r.sim.no_reply = "";
+        r.sec(kChgOn, 3);
+        CHECK(r.v->test_read_phase() == 0 && num("xvg.b.insulation.min") == 4660, "its own read ends it");
+    }
+    {
+        Rig r;
+        r.sec(kKl15On, VWEGOLF_STATE_ENTRY_SECS + 3600);
+        CHECK(r.extras_reads() == 0, "an hour of driving: not read");
+        r.read_cmd();
+        r.sec(kKl15On, 12);
+        CHECK(r.extras_reads() == 1 && num("xvg.b.limit.charge") == 111 && r.v->test_read_phase() == 0,
+              "by command: read while on");
+    }
+}
+
 void test_history_all() {
     test_history_decoder();
     test_history_while_charging();
@@ -504,4 +748,8 @@ void test_history_all() {
     test_history_variant();
     test_history_session();
     test_history_failures();
+    test_extras_decoder();
+    test_extras_while_charging();
+    test_extras_failures();
+    test_extras_session();
 }

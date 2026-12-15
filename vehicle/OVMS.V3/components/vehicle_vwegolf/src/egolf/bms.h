@@ -45,6 +45,11 @@
 // Cell voltages and module temperatures:
 //  - 1E40-1E97: one cell group each (U16, mV above 1 V); 1EAE-1EBD and 7425-742F: one module temperature each (U8,
 //    0.5 °C steps from -40 °C). Read 8 per request. Which cell group sits in which module is not known.
+// Insulation and current limits, their own request `22 1E17 1E18 1E19 1E1A 1E1B 1E1C 1E1D 1E1E` (the BMS refuses
+// requests with more than about 10 DIDs):
+//  - 1E17-1E1A: insulation resistance of the HV system (+), HV battery (+), HV system (-), HV battery (-), measured by
+//    the module monitor (J497): U16 x 10 kOhm, then one byte of unknown meaning.
+//  - 1E1B-1E1E: current the BMS allows: charge, discharge (now), charge, discharge (predictive), U16 A.
 // Capacity history, its own request `22 74CC`:
 //  - 74CC: one capacity value per module and quarter (91 days) since the battery was built: module count (U8, 27),
 //    steps per module (U8), total (U16 = modules x steps), then one block of steps per module, oldest first; value
@@ -67,6 +72,8 @@ constexpr uint16_t VWEGOLF_BMS_DID_SHARES = 0x74CF;
 constexpr uint16_t VWEGOLF_BMS_DID_HOURS = 0x74D0;
 constexpr uint16_t VWEGOLF_BMS_DID_HISTORY = 0x74CC;
 constexpr uint16_t VWEGOLF_BMS_DID_PARKED = 0x74BE;
+constexpr uint16_t VWEGOLF_BMS_DID_INSULATION = 0x1E17;  // 1E17-1E1A
+constexpr uint16_t VWEGOLF_BMS_DID_LIMITS = 0x1E1B;      // 1E1B-1E1E
 constexpr int VWEGOLF_BMS_PARKED_LEVELS = 6, VWEGOLF_BMS_PARKED_TEMPS = 8;
 constexpr int VWEGOLF_BMS_PARKED_COUNTERS = VWEGOLF_BMS_PARKED_LEVELS * VWEGOLF_BMS_PARKED_TEMPS;
 constexpr int VWEGOLF_BMS_CELL_GROUPS = 88;
@@ -175,6 +182,19 @@ std::string VWeGolfBmsBatchName(int batch);
 
 // Highest and lowest of `n` > 0 values (the first one on a tie).
 VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n);
+
+// 1E17-1E1E. A value is < 0 if its DID was not in the reply or it holds FF FF / FF FE (no value).
+struct VWeGolfBmsExtras {
+    float insulation[4] = {-1, -1, -1, -1};   // kOhm: system +, battery +, system -, battery - (1E17-1E1A)
+    uint8_t insulation_byte3[4] = {};         // the unknown last byte of each
+    float insulation_min = -1;                // lowest of the values in this reply
+    float limit[4] = {-1, -1, -1, -1};        // A: charge, discharge, charge predictive, discharge predictive
+};
+
+// The request for 1E17-1E1E: its first DID; `more` gets the request bytes of the others.
+uint16_t VWeGolfBmsExtrasRequest(std::string& more);
+// Its reply (data after the first DID). False if not even the first value is complete.
+bool VWeGolfBmsParseExtras(const uint8_t* data, size_t len, VWeGolfBmsExtras& out);
 
 // 74CC, all values as read (a 0 stays 0). Steps are counted from 0.
 struct VWeGolfBmsHistory {

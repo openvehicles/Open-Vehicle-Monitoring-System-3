@@ -336,7 +336,8 @@ static void test_cells_session() {
         r.v->test_obd_pause_cmd();
         r.sec(kKcan, 3);
         CHECK(r.v->test_read_phase() == 0 && r.base()->m_test_poll_requests.empty() &&
-                  r.status().find("98.50 Ah, SOH 88.7 % (estimate); cells not read: paused") != std::string::npos,
+                  r.status().find("98.50 Ah, SOH 88.7 % (estimate); history 29 quarters; insulation 4660 kOhm; "
+                                  "cells not read: paused") != std::string::npos,
               "paused: requests cancelled, the first part stays in the result");
     }
     {
