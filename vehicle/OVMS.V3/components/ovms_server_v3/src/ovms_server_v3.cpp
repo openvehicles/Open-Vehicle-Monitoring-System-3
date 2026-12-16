@@ -35,6 +35,9 @@ static const char *TAG = "ovms-server-v3";
 #include <stdint.h>
 #include <vector>
 #include <algorithm>
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
+#include <netdb.h>
 #include "ovms_server_v3.h"
 #include "ovms_utils.h"
 #include "buffered_shell.h"
@@ -344,8 +347,8 @@ OvmsServerV3::OvmsServerV3(const char* name)
   MyEvents.RegisterEvent(TAG,"config.mounted", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"location.alert.flatbed.moved", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"location.alert.valet.bounds",  std::bind(&OvmsServerV3::EventListener, this, _1, _2));
-  MyEvents.RegisterEvent(TAG,"app.connected", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
-  MyEvents.RegisterEvent(TAG,"app.disconnected", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"server.v3.app.connected", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
+  MyEvents.RegisterEvent(TAG,"server.v3.app.disconnected", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"vehicle.charge.start", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"vehicle.charge.stop", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
   MyEvents.RegisterEvent(TAG,"vehicle.charge.finished", std::bind(&OvmsServerV3::EventListener, this, _1, _2));
@@ -390,13 +393,11 @@ void OvmsServerV3::TransmitAllMetrics()
   {
   static size_t s_next_index = 0;
 
-  auto mglock = MongooseLock();
-  if (!m_mgconn)
+  if (!m_mgconn || !StandardMetrics.ms_s_v3_connected->AsBool())
     {
     s_next_index = 0;
     return;
-    }  
-  if (!StandardMetrics.ms_s_v3_connected->AsBool()) return;
+    }
   CountClients();
 
   // Locate starting metric for current index:
@@ -432,6 +433,11 @@ void OvmsServerV3::TransmitAllMetrics()
     if (included && cur->IsDefined())
       {
       TransmitMetric(cur); // applies filter again internally, harmless
+      if (!m_mgconn)
+        {
+        s_next_index = 0;
+        return;
+        }
       sent++;
       }
 
@@ -457,13 +463,11 @@ void OvmsServerV3::TransmitModifiedMetrics()
   {
   static size_t s_mod_next_index = 0;
 
-  auto mglock = MongooseLock();
-  if (!m_mgconn)
+  if (!m_mgconn || !StandardMetrics.ms_s_v3_connected->AsBool())
     {
     s_mod_next_index = 0;
     return;
     }
-  if (!StandardMetrics.ms_s_v3_connected->AsBool()) return;
   CountClients();
 
   // Locate starting point:
@@ -492,6 +496,11 @@ void OvmsServerV3::TransmitModifiedMetrics()
     if (cur->IsModifiedAndClear(MyOvmsServerV3Modifier) && cur->IsDefined())
       {
       TransmitMetric(cur);
+      if (!m_mgconn)
+        {
+        s_mod_next_index = 0;
+        return;
+        }
       sent++;
       }
     // Advance scan position regardless of modification:
@@ -563,9 +572,7 @@ void OvmsServerV3::TransmitPriorityMetrics()
     const size_t s_priority_gps_metrics_count =
       sizeof(s_priority_gps_metrics) / sizeof(s_priority_gps_metrics[0]);
 
-    auto mglock = MongooseLock();
-    if (!m_mgconn) return;
-    if (!StandardMetrics.ms_s_v3_connected->AsBool()) return;
+    if (!m_mgconn || !StandardMetrics.ms_s_v3_connected->AsBool()) return;
     CountClients();
 
     // Helper to collect what we've already handled to avoid duplicates:
@@ -578,7 +585,7 @@ void OvmsServerV3::TransmitPriorityMetrics()
     };
 
     auto send_metric_by_name = [&](const std::string& name) {
-      if (name.empty() || already_processed(name)) return;
+      if (!m_mgconn || name.empty() || already_processed(name)) return;
       OvmsMetric* m = MyMetrics.Find(name.c_str());
       if (!m) return;
       if (m->IsModifiedAndClear(MyOvmsServerV3Modifier) && m->IsDefined())
@@ -1090,9 +1097,15 @@ void OvmsServerV3::CountClients()
   if (nc > m_peers)
     ESP_LOGI(TAG, "One or more peers have connected");
   if ((nc == 0)&&(m_peers != 0))
+    {
+    MyEvents.SignalEvent("server.v3.app.disconnected",NULL);
     MyEvents.SignalEvent("app.disconnected",NULL);
+    }
   else if ((nc > 0)&&(nc != m_peers))
+    {
+    MyEvents.SignalEvent("server.v3.app.connected",NULL);
     MyEvents.SignalEvent("app.connected",NULL);
+    }
   if (nc != m_peers)
     m_lasttx = 0; // Our peers have changed, so force a transmission of status messages
 
@@ -1152,10 +1165,6 @@ void OvmsServerV3::Connect()
     m_port = (m_tls)?"8883":"1883";
     }
 
-  std::string address(m_server);
-  address.append(":");
-  address.append(m_port);
-
   ESP_LOGI(TAG, "Connection is %s:%s %s/%s topic %s",
     m_server.c_str(), m_port.c_str(),
     m_clientid.c_str(), m_user.c_str(),
@@ -1173,6 +1182,40 @@ void OvmsServerV3::Connect()
     Disconnect();
 
   SetStatus("Connecting...", false, Connecting);
+
+  std::string host = m_server;
+  if (m_server.find(':') == std::string::npos)
+    {
+    struct in_addr addr4;
+    if (inet_aton(m_server.c_str(), &addr4) == 0)
+      {
+      struct addrinfo hints, *res = NULL;
+      memset(&hints, 0, sizeof(hints));
+      hints.ai_family = AF_INET;
+      hints.ai_socktype = SOCK_STREAM;
+      if (getaddrinfo(m_server.c_str(), NULL, &hints, &res) == 0 && res != NULL)
+        {
+        struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+        char ipbuf[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf)))
+          host = ipbuf;
+        freeaddrinfo(res);
+        }
+      else
+        {
+        if (res) freeaddrinfo(res);
+        ESP_LOGE(TAG, "DNS lookup failed for %s", m_server.c_str());
+        SetStatus("Error: DNS lookup failed", true, WaitReconnect);
+        m_connretry = 30;
+        m_connection_counter = 0;
+        return;
+        }
+      }
+    }
+  std::string address(host);
+  address.append(":");
+  address.append(m_port);
+
   auto mglock = MongooseLock();
   struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
   if (!mgr)
@@ -1407,14 +1450,14 @@ void OvmsServerV3::EventListener(std::string event, void* data)
       event == "vehicle.charge.finished" || event == "vehicle.awake" ||
       event == "vehicle.on" || event == "vehicle.off" ||           
       event == "vehicle.locked" || event == "vehicle.unlocked" ||
-      event == "app.disconnected")
+      event == "server.v3.app.disconnected")
     {
     if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused) return;
     m_lasttx_priority = now;
     m_lasttx = now;
     TransmitModifiedMetrics();
     }
-  if (event == "app.connected" || event == "server.v3.connected")
+  if (event == "server.v3.app.connected" || event == "server.v3.connected")
     {
     if (!StandardMetrics.ms_s_v3_connected->AsBool() || m_ota_paused) return;
     
