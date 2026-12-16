@@ -48,6 +48,9 @@ static const char *TAG = "ovms-server-v2";
 #include "ovms_boot.h"
 #include <iomanip>  // für std::fixed, std::setprecision
 #include <cmath>    // für std::isnan
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
+#include <netdb.h>
 #if CONFIG_MG_ENABLE_SSL
 #include "ovms_tls.h"
 #endif
@@ -401,9 +404,15 @@ void OvmsServerV2::ProcessServerMsg()
         m_lasttx = 0; // A peer has connected, so force a transmission of status messages
         }
       if ((nc == 0)&&(m_peers != 0))
+        {
+        MyEvents.SignalEvent("server.v2.app.disconnected",NULL);
         MyEvents.SignalEvent("app.disconnected",NULL);
+        }
       else if (nc > 0)
+        {
+        MyEvents.SignalEvent("server.v2.app.connected",NULL);
         MyEvents.SignalEvent("app.connected",NULL);
+        }
       m_peers = nc;
       break;
       }
@@ -974,9 +983,6 @@ void OvmsServerV2::Connect()
   m_paranoid = MyConfig.GetParamValueBool("server.v2", "paranoid",false);
 
   if (m_port.empty()) m_port = (m_tls)?"6870":"6867";
-  std::string address(m_server);
-  address.append(":");
-  address.append(m_port);
 
   ESP_LOGI(TAG, "Connection is %s:%s %s",
     m_server.c_str(), m_port.c_str(),
@@ -1002,6 +1008,39 @@ void OvmsServerV2::Connect()
     }
 
   SetStatus("Connecting...", false, Connecting);
+
+  std::string host = m_server;
+  if (m_server.find(':') == std::string::npos)
+    {
+    struct in_addr addr4;
+    if (inet_aton(m_server.c_str(), &addr4) == 0)
+      {
+      struct addrinfo hints, *res = NULL;
+      memset(&hints, 0, sizeof(hints));
+      hints.ai_family = AF_INET;
+      hints.ai_socktype = SOCK_STREAM;
+      if (getaddrinfo(m_server.c_str(), NULL, &hints, &res) == 0 && res != NULL)
+        {
+        struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+        char ipbuf[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf)))
+          host = ipbuf;
+        freeaddrinfo(res);
+        }
+      else
+        {
+        if (res) freeaddrinfo(res);
+        ESP_LOGE(TAG, "DNS lookup failed for %s", m_server.c_str());
+        SetStatus("Error: DNS lookup failed", true, WaitReconnect);
+        m_connretry = 30;
+        return;
+        }
+      }
+    }
+  std::string address(host);
+  address.append(":");
+  address.append(m_port);
+
   auto mglock = MongooseLock();
   struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
   if (!mgr)
@@ -2380,10 +2419,20 @@ void OvmsServerV2::LivenessCheck()
       }
     else if ((m_liveness_enabled || connected) && silence >= rxtimeout)
       {
-      ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
-      SetStatus("Restarting network", false, WaitNetwork);
-      Disconnect();
-      MyNetManager.RestartNetwork();
+      if (StandardMetrics.ms_s_v3_connected->AsBool())
+        {
+        ESP_LOGW(TAG, "Detected stale V2 connection (issue #241), V3 still online -> reconnecting V2");
+        SetStatus("Liveness timeout, reconnecting", true, WaitReconnect);
+        Reconnect(30);
+        m_last_rx = now;
+        }
+      else
+        {
+        ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
+        SetStatus("Restarting network", false, WaitNetwork);
+        Disconnect();
+        MyNetManager.RestartNetwork();
+        }
       return;
       }
     }
