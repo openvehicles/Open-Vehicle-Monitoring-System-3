@@ -1,11 +1,7 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
-- Server V3 (MQTT): improved reconnect stability and reduced lock contention during parallel operation:
-    - Guard Mongoose callbacks against stale/closing sockets (`nc == m_mgconn`) and transition cleanly
-      to `WaitReconnect` on connection/handshake timeouts.
-    - Resolve server hostnames via `getaddrinfo()` before acquiring `MongooseLock()` and release the
-      outer lock during bulk/modified/priority metric publishing (`TransmitMetric()` locks per message).
+- Server V3 (MQTT):
     - Emit V3-specific app connection events alongside `app.connected`/`app.disconnected` and listen
       only to `server.v3.app.*` so V2 app connects do not trigger V3 metric transmissions.
   New events:
