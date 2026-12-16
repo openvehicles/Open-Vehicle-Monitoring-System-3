@@ -1,6 +1,16 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Server V2 (MP): improved cellular/network reconnect stability and decoupled parallel operation:
+    - Guard Mongoose callbacks against stale/closing sockets (`nc == m_mgconn`), transition cleanly
+      to `WaitReconnect` on connection/login timeouts, and wait for IP availability and brief
+      stabilization before connecting.
+    - Resolve server hostnames via `getaddrinfo()` before acquiring `MongooseLock()`, and reconnect
+      only V2 on `timeout.rx` if Server V3 is still connected instead of restarting the network.
+    - Emit V2-specific app connection events alongside `app.connected`/`app.disconnected`.
+  New events:
+    server.v2.app.connected          -- one or more remote V2 apps have connected
+    server.v2.app.disconnected       -- no remote V2 apps are currently connected
 - VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
     failure alert and the log, e.g. "rejected by the battery control unit: start refused, charge
     plug not locked (error 0x42)" for a charge start with the cable unplugged or not locked; codes
