@@ -625,6 +625,54 @@ void test_window_heat_0x594() {
 }
 
 // ---------------------------------------------------------------------------
+// 0x594 charge port: plug status d[6] bits 4-5 (0 init, 1 no plug, 2 plugged not locked, 3 plugged
+// and locked); the HV mode d[5] bits 2-3 (0 idle, 1 AC, 2 DC, 3 parking climate) sets only the type
+// ---------------------------------------------------------------------------
+void test_charge_port_0x594() {
+    printf("\ntest_charge_port_0x594\n");
+    auto* v = make_vehicle();
+    auto feed = [&](std::initializer_list<uint8_t> d) {
+        auto f = make_frame(0x594, d);
+        v->IncomingFrameCan3(&f);
+    };
+    auto cp = [] { return StandardMetrics.ms_v_door_chargeport->AsBool(); };
+    StandardMetrics.ms_v_door_chargeport->SetValue(true);
+    StandardMetrics.ms_v_charge_type->SetValue("");
+
+    // Frames from the car.
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x11});  // idle, no cable
+    CHECK(!cp(), "idle, no plug detected -> charge port off");
+    const int writes = g_metrics.write_count("ms_v_door_chargeport");
+    feed({0x00, 0x00, 0x20, 0x03, 0x19, 0xEC, 0x14, 0x11});  // remote climate (mode 3), no cable
+    CHECK(!cp(), "parking climate without a cable -> charge port stays off");
+    CHECK(g_metrics.write_count("ms_v_door_chargeport") == writes + 1,
+          "one charge port write per frame (no on / off flicker from the mode)");
+    CHECK(StandardMetrics.ms_v_charge_type->AsString() == "", "parking climate sets no charge type");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x20, 0x11});  // plug-in: plugged, lock moving
+    CHECK(cp(), "plug detected, not locked -> charge port on");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x10, 0x30, 0x11});  // plugged and locked, not charging yet
+    CHECK(cp(), "plug detected and locked -> charge port on");
+    feed({0x00, 0x50, 0x23, 0x43, 0x01, 0x34, 0x30, 0x11});  // AC charging (mode 1)
+    CHECK(cp(), "AC charging -> charge port on");
+    CHECK(StandardMetrics.ms_v_charge_type->AsString() == "type2", "AC charging mode -> type2");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x30, 0x11});  // charge finished, cable still in
+    CHECK(cp(), "idle mode with the cable still locked in -> charge port stays on");
+    CHECK(StandardMetrics.ms_v_charge_type->AsString() == "type2", "idle mode keeps the last type");
+    feed({0x00, 0xE0, 0x1F, 0x83, 0x7F, 0x00, 0x00, 0x1E});  // first frame after a wake (plug init)
+    CHECK(cp(), "plug status init (wake placeholder) keeps the last state");
+    // Parking climate with the cable in: mode 3 with the plugged status (no capture of this one).
+    feed({0x00, 0x00, 0x20, 0x03, 0x19, 0xEC, 0x34, 0x11});
+    CHECK(cp(), "parking climate with the cable in -> charge port stays on");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x10, 0x20, 0x11});  // unlocked before unplugging
+    CHECK(cp(), "unlocked, cable still in -> charge port on");
+    feed({0x00, 0x00, 0x20, 0x03, 0x00, 0x00, 0x10, 0x11});  // unplugged
+    CHECK(!cp(), "no plug detected -> charge port off");
+    feed({0x00, 0xE0, 0x1F, 0x83, 0x7F, 0x00, 0x00, 0x1E});
+    CHECK(!cp(), "plug status init keeps off too");
+    delete v;
+}
+
+// ---------------------------------------------------------------------------
 // Park time (0x6B7) and its ~36.4 h clamp
 // ---------------------------------------------------------------------------
 
@@ -728,6 +776,7 @@ int main() {
     test_charge_current_0x191();
     test_charge_state_no_spurious_stop();
     test_window_heat_0x594();
+    test_charge_port_0x594();
     test_parktime_0x6B7();
     test_fcan_filter_reapplied();
     test_crtd_replay();
