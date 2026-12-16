@@ -74,7 +74,7 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
     {
     case MG_EV_POLL:
       {
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         // Transmit metrics classified as 'immediately' if indicated by MetricModified():
         if (!MyOvmsServerV3->m_ota_paused)
@@ -101,97 +101,88 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
       {
       int *success = (int*)p;
       ESP_LOGD(TAG, "OvmsServerV3MongooseCallback(MG_EV_CONNECT=%d)",*success);
+      if (!MyOvmsServerV3 || MyOvmsServerV3->m_mgconn != nc)
+        {
+        ESP_LOGI(TAG, "Canceling connection");
+        nc->flags |= MG_F_CLOSE_IMMEDIATELY;
+        break;
+        }
       if (*success == 0)
         {
         // Successful connection
-        if (MyOvmsServerV3)
-          {
-          ESP_LOGI(TAG, "Connection successful");
-          struct mg_send_mqtt_handshake_opts opts;
-          memset(&opts, 0, sizeof(opts));
-          //If no user/password is set avoid sending an empty string
-          opts.user_name = MyOvmsServerV3->m_user.empty() ? NULL : MyOvmsServerV3->m_user.c_str();
-          opts.password = MyOvmsServerV3->m_password.empty() ? NULL : MyOvmsServerV3->m_password.c_str();
-          opts.will_topic = MyOvmsServerV3->m_will_topic.c_str();
-          opts.will_message = "no";
-          opts.flags |= MG_MQTT_WILL_RETAIN;
-          opts.keep_alive = MyOvmsServerV3->m_updatetime_keepalive;
-          mg_set_protocol_mqtt(nc);
-          mg_send_mqtt_handshake_opt(nc, MyOvmsServerV3->m_clientid.c_str(), opts);
-          MyOvmsServerV3->m_connretry = MyOvmsServerV3->m_updatetime_probe; // Timeout for the MQTT handshake
-          }
-        else
-          {
-          ESP_LOGI(TAG, "Canceling connection");
-          nc->flags |= MG_F_CLOSE_IMMEDIATELY;
-          }
+        ESP_LOGI(TAG, "Connection successful");
+        struct mg_send_mqtt_handshake_opts opts;
+        memset(&opts, 0, sizeof(opts));
+        //If no user/password is set avoid sending an empty string
+        opts.user_name = MyOvmsServerV3->m_user.empty() ? NULL : MyOvmsServerV3->m_user.c_str();
+        opts.password = MyOvmsServerV3->m_password.empty() ? NULL : MyOvmsServerV3->m_password.c_str();
+        opts.will_topic = MyOvmsServerV3->m_will_topic.c_str();
+        opts.will_message = "no";
+        opts.flags |= MG_MQTT_WILL_RETAIN;
+        opts.keep_alive = MyOvmsServerV3->m_updatetime_keepalive;
+        mg_set_protocol_mqtt(nc);
+        mg_send_mqtt_handshake_opt(nc, MyOvmsServerV3->m_clientid.c_str(), opts);
+        MyOvmsServerV3->m_connretry = MyOvmsServerV3->m_updatetime_probe; // Timeout for the MQTT handshake
         }
       else
         {
         // Connection failed
         ESP_LOGW(TAG, "Connection failed");
-        if (MyOvmsServerV3)
-          {
-          MyOvmsServerV3->m_mgconn = NULL;
-          StandardMetrics.ms_s_v3_connected->SetValue(false);
-          StandardMetrics.ms_s_v3_peers->SetValue(0);
-          MyOvmsServerV3->SetStatus("Error: Connection failed", true, OvmsServerV3::WaitReconnect);
-          MyOvmsServerV3->m_connretry = 30;
-          MyOvmsServerV3->m_connection_counter = 0;
-          }
+        MyOvmsServerV3->m_mgconn = NULL;
+        StandardMetrics.ms_s_v3_connected->SetValue(false);
+        StandardMetrics.ms_s_v3_peers->SetValue(0);
+        MyOvmsServerV3->SetStatus("Error: Connection failed", true, OvmsServerV3::WaitReconnect);
+        MyOvmsServerV3->m_connretry = 30;
+        MyOvmsServerV3->m_connection_counter = 0;
         }
       }
       break;
     case MG_EV_MQTT_CONNACK:
       ESP_LOGD(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_CONNACK)");
+      if (!MyOvmsServerV3 || MyOvmsServerV3->m_mgconn != nc)
+        break;
       if (msg->connack_ret_code != MG_EV_MQTT_CONNACK_ACCEPTED)
         {
         ESP_LOGE(TAG, "Got MQTT connection error: %d\n", msg->connack_ret_code);
-        if (MyOvmsServerV3)
+        MyOvmsServerV3->Disconnect();
+        MyOvmsServerV3->m_connection_counter = 0;
+        if (msg->connack_ret_code == MG_EV_MQTT_CONNACK_SERVER_UNAVAILABLE)
           {
-          MyOvmsServerV3->Disconnect();
-          MyOvmsServerV3->m_connection_counter = 0;
-          if (msg->connack_ret_code == MG_EV_MQTT_CONNACK_SERVER_UNAVAILABLE)
-            {
-            // Server side issue:
-            MyOvmsServerV3->SetStatus("Server temporarily unavailable", true, OvmsServerV3::WaitReconnect);
-            MyOvmsServerV3->m_connretry = 30;
-            }
-          else
-            {
-            // Auth issue, user needs to fix config, suspend reconnect to avoid IP blocking:
-            MyOvmsServerV3->SetStatus("Authentication error (wrong user/password/client ID)", true, OvmsServerV3::Disconnected);
-            MyOvmsServerV3->m_connretry = -1;
-            MyNotify.NotifyStringf("alert", "server.v3.auth.failure",
-              "Incorrect server V3 login credentials or client ID (MQTT CONNACK return code 0x%02X)\n"
-              "V3 server connection suspended, verify configuration",
-              msg->connack_ret_code);
-            }
+          // Server side issue:
+          MyOvmsServerV3->SetStatus("Server temporarily unavailable", true, OvmsServerV3::WaitReconnect);
+          MyOvmsServerV3->m_connretry = 30;
+          }
+        else
+          {
+          // Auth issue, user needs to fix config, suspend reconnect to avoid IP blocking:
+          MyOvmsServerV3->SetStatus("Authentication error (wrong user/password/client ID)", true, OvmsServerV3::Disconnected);
+          MyOvmsServerV3->m_connretry = -1;
+          MyNotify.NotifyStringf("alert", "server.v3.auth.failure",
+            "Incorrect server V3 login credentials or client ID (MQTT CONNACK return code 0x%02X)\n"
+            "V3 server connection suspended, verify configuration",
+            msg->connack_ret_code);
           }
         }
       else
         {
-        if (MyOvmsServerV3)
-          {
-          MyOvmsServerV3->m_sendall = true;
-          MyOvmsServerV3->m_notify_info_pending = true;
-          MyOvmsServerV3->m_notify_error_pending = true;
-          MyOvmsServerV3->m_notify_alert_pending = true;
-          MyOvmsServerV3->m_notify_data_pending = true;
-          MyOvmsServerV3->m_notify_data_waitcomp = 0;
-          MyOvmsServerV3->m_notify_data_waittype = NULL;
-          MyOvmsServerV3->m_notify_data_waitentry = NULL;
-          StandardMetrics.ms_s_v3_connected->SetValue(true);
-          MyOvmsServerV3->SetStatus("OVMS V3 MQTT login successful", false, OvmsServerV3::Connected);
-          MyOvmsServerV3->m_connretry = 0;
-          MyOvmsServerV3->m_connect_jitter = -1; // reset: allow new jitter selection in next network phase
-          }
+        MyOvmsServerV3->m_sendall = true;
+        MyOvmsServerV3->m_notify_info_pending = true;
+        MyOvmsServerV3->m_notify_error_pending = true;
+        MyOvmsServerV3->m_notify_alert_pending = true;
+        MyOvmsServerV3->m_notify_data_pending = true;
+        MyOvmsServerV3->m_notify_data_waitcomp = 0;
+        MyOvmsServerV3->m_notify_data_waittype = NULL;
+        MyOvmsServerV3->m_notify_data_waitentry = NULL;
+        StandardMetrics.ms_s_v3_connected->SetValue(true);
+        MyOvmsServerV3->SetStatus("OVMS V3 MQTT login successful", false, OvmsServerV3::Connected);
+        MyOvmsServerV3->m_connretry = 0;
+        MyOvmsServerV3->m_connect_jitter = -1; // reset: allow new jitter selection in next network phase
         }
       break;
     case MG_EV_MQTT_SUBACK:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_SUBACK)");
       ESP_LOGI(TAG, "Subscription acknowledged");
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->NoteReceive();
         }
@@ -200,41 +191,41 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBLISH)");
       ESP_LOGI(TAG, "Incoming message %.*s: %.*s", (int) msg->topic.len,
              msg->topic.p, (int) msg->payload.len, msg->payload.p);
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->IncomingMsg(std::string(msg->topic.p,msg->topic.len),
                                     std::string(msg->payload.p,msg->payload.len));
         if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
           MyOvmsServerV3->NoteReceive();
-        }
-      if (msg->qos == 1)
-        {
-        mg_mqtt_puback(nc, msg->message_id);
-        }
-      else if (msg->qos == 2)
-        {
-        mg_mqtt_pubrec(nc, msg->message_id);
+        if (msg->qos == 1)
+          {
+          mg_mqtt_puback(nc, msg->message_id);
+          }
+        else if (msg->qos == 2)
+          {
+          mg_mqtt_pubrec(nc, msg->message_id);
+          }
         }
       break;
     case MG_EV_MQTT_PUBACK:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBACK)");
       ESP_LOGI(TAG, "Message publishing acknowledged (msg_id: %d)", msg->message_id);
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->NoteReceive();
         }
       break;
     case MG_EV_MQTT_PUBREL:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBREL)");
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->NoteReceive();
+        mg_mqtt_pubcomp(nc, msg->message_id);
         }
-      mg_mqtt_pubcomp(nc, msg->message_id);
       break;
     case MG_EV_MQTT_PUBREC:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBREC)");
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->NoteReceive();
         MyOvmsServerV3->IncomingPubRec(msg->message_id);
@@ -242,24 +233,25 @@ static void OvmsServerV3MongooseCallback(struct mg_connection *nc, int ev, void 
       break;
     case MG_EV_MQTT_PUBCOMP:
       ESP_LOGV(TAG, "OvmsServerV3MongooseCallback(MG_EV_MQTT_PUBCOMP)");
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->NoteReceive();
         }
       break;
     case MG_EV_MQTT_PINGRESP:
     case MG_EV_MQTT_UNSUBACK:
-      if (MyOvmsServerV3)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         MyOvmsServerV3->NoteReceive();
         }
       break;
     case MG_EV_CLOSE:
       ESP_LOGD(TAG, "OvmsServerV3MongooseCallback(MG_EV_CLOSE)");
-      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn)
+      if (MyOvmsServerV3 && MyOvmsServerV3->m_mgconn == nc)
         {
         // unexpected close event, schedule reconnect:
         MyOvmsServerV3->Disconnect();
+        MyOvmsServerV3->SetStatus("Connection lost, reconnecting", true, OvmsServerV3::WaitReconnect);
         MyOvmsServerV3->m_connretry = 60;
         MyOvmsServerV3->m_connection_counter = 0;
         }
@@ -1177,6 +1169,9 @@ void OvmsServerV3::Connect()
     return;
     }
 
+  if (m_mgconn)
+    Disconnect();
+
   SetStatus("Connecting...", false, Connecting);
   auto mglock = MongooseLock();
   struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
@@ -1599,6 +1594,7 @@ void OvmsServerV3::LivenessCheck()
     ESP_LOGE(TAG, "MQTT liveness timeout after %llds with no inbound traffic, reconnecting",
              (long long)silence);
     Disconnect();
+    SetStatus("Liveness timeout, reconnecting", true, WaitReconnect);
     m_connretry = 30;
     m_connection_counter = 0;
     }
@@ -1665,20 +1661,30 @@ void OvmsServerV3::Ticker1(std::string event, void* data)
     m_connretry--;
     ESP_LOGD(TAG, "Retry countdown: %d (counter=%d jitter=%d stable_wait=%d)",
              m_connretry, m_connection_counter, m_connect_jitter, m_conn_stable_wait);
-    if (m_connretry == 0 &&
-        m_connection_counter >= (m_conn_stable_wait + (m_connect_jitter<0?0:m_connect_jitter)))
+    if (m_connretry == 0)
       {
-      if (m_mgconn) Disconnect();
-      ESP_LOGI(TAG, "Retry timer elapsed -> reconnect (counter=%d jitter=%d)",
-               m_connection_counter, m_connect_jitter);
-      // If desired, pick a new jitter value for retries:
-      if (m_conn_jitter_max > 0 && m_connect_jitter >= 0)
+      if (m_mgconn)
         {
-        m_connect_jitter = esp_random() % (m_conn_jitter_max + 1);
-        ESP_LOGD(TAG, "Re-pick jitter for retry: %d", m_connect_jitter);
+        ESP_LOGW(TAG, "Connection timeout, reconnecting");
+        Disconnect();
+        SetStatus("Connection timeout, reconnecting", true, WaitReconnect);
+        m_connretry = 30;
+        m_connection_counter = 0;
+        return;
         }
-      Connect();
-      return;
+      if (m_connection_counter >= (m_conn_stable_wait + (m_connect_jitter<0?0:m_connect_jitter)))
+        {
+        ESP_LOGI(TAG, "Retry timer elapsed -> reconnect (counter=%d jitter=%d)",
+                 m_connection_counter, m_connect_jitter);
+        // If desired, pick a new jitter value for retries:
+        if (m_conn_jitter_max > 0 && m_connect_jitter >= 0)
+          {
+          m_connect_jitter = esp_random() % (m_conn_jitter_max + 1);
+          ESP_LOGD(TAG, "Re-pick jitter for retry: %d", m_connect_jitter);
+          }
+        Connect();
+        return;
+        }
       }
     }
 
