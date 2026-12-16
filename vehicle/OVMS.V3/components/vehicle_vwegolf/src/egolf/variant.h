@@ -72,6 +72,11 @@ constexpr float VWEGOLF_VARIANT_300_MIN_AH = 80.0f;
 
 const char* VWeGolfVariantSourceName(VWeGolfVariantSource source);
 
+// The stored automatic result (config xvg variant.detected) is "<variant> <source name>", e.g. "300 VIN".
+std::string VWeGolfVariantStoredText(int variant, VWeGolfVariantSource source);
+// Splits a stored result: returns the variant (0 if none), source_name gets the source name ("" if none).
+int VWeGolfVariantStoredParse(const std::string& text, std::string& source_name);
+
 // Nominal pack values; 0 for an unknown variant.
 float VWeGolfVariantNominalAh(int variant);
 float VWeGolfVariantNominalKwh(int variant);

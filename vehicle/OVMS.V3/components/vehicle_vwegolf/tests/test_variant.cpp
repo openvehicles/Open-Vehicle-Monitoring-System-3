@@ -124,6 +124,20 @@ static void test_variant_resolve() {
           VWeGolfVariantNominalKwh(0) == 0.0f, "nominal kWh 24.2 / 35.8 / 0");
 }
 
+static void test_variant_stored_text() {
+    printf("\ntest_variant_stored_text\n");
+    std::string source;
+    CHECK(VWeGolfVariantStoredText(300, VWeGolfVariantSource::Vin) == "300 VIN" &&
+          VWeGolfVariantStoredText(190, VWeGolfVariantSource::VinModelYear) == "190 VIN model year" &&
+          VWeGolfVariantStoredText(300, VWeGolfVariantSource::Capacity) == "300 capacity", "stored text: variant + source");
+    CHECK(VWeGolfVariantStoredParse("190 VIN model year", source) == 190 && source == "VIN model year",
+          "parse: variant and the source with spaces");
+    CHECK(VWeGolfVariantStoredParse("300 capacity", source) == 300 && source == "capacity", "parse: capacity proof");
+    source = "x";
+    CHECK(VWeGolfVariantStoredParse("", source) == 0 && source.empty(), "parse: nothing stored");
+    CHECK(VWeGolfVariantStoredParse("300", source) == 300 && source.empty(), "parse: no source");
+}
+
 static void test_variant_vehicle() {
     printf("\ntest_variant_vehicle\n");
     {
@@ -203,5 +217,6 @@ static void test_variant_vehicle() {
 void test_variant_all() {
     test_variant_from_vin();
     test_variant_resolve();
+    test_variant_stored_text();
     test_variant_vehicle();
 }

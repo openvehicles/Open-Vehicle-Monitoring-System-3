@@ -28,12 +28,11 @@
 #include <cstdio>
 #include <initializer_list>
 
+#include "egolf/uds.h"
+
 uint16_t VWeGolfIdentRequest(std::string& more) {
     more.clear();
-    for (uint16_t did : {VWEGOLF_DID_SW_VERSION, VWEGOLF_DID_HW_PART}) {
-        more.push_back((char)(did >> 8));
-        more.push_back((char)(did & 0xFF));
-    }
+    for (uint16_t did : {VWEGOLF_DID_SW_VERSION, VWEGOLF_DID_HW_PART}) AppendDid(more, did);
     return VWEGOLF_DID_SW_PART;
 }
 

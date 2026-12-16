@@ -25,6 +25,8 @@
 
 #include "egolf/variant.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 VWeGolfVariantResult VWeGolfVariantFromVin(const char* vin) {
@@ -82,6 +84,18 @@ const char* VWeGolfVariantSourceName(VWeGolfVariantSource source) {
         case VWeGolfVariantSource::Capacity:     return "capacity";
         default:                                 return "unknown";
     }
+}
+
+std::string VWeGolfVariantStoredText(int variant, VWeGolfVariantSource source) {
+    char text[32];
+    snprintf(text, sizeof(text), "%d %s", variant, VWeGolfVariantSourceName(source));
+    return text;
+}
+
+int VWeGolfVariantStoredParse(const std::string& text, std::string& source_name) {
+    const size_t space = text.find(' ');
+    source_name = space == std::string::npos ? "" : text.substr(space + 1);
+    return atoi(text.c_str());
 }
 
 float VWeGolfVariantNominalAh(int variant) {

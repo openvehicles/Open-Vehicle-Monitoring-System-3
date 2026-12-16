@@ -492,6 +492,95 @@ static void test_read_hold_cleared() {
     CHECK(r.v->test_wake_session() && !r.last_nm_is_release(), "the user's wakeup session is left alone");
 }
 
+// A request that could not be sent is reported as such (not as "no reply").
+static void test_read_tx_failure() {
+    printf("\ntest_read_tx_failure\n");
+    Rig r;
+    r.sec(&kKcan, 3);
+    r.cmd(false);
+    CHECK(r.until_request(20), "request queued");
+    auto q = r.request();
+    r.base()->m_test_poll_requests.erase("!v.xvg.health");
+    q->Fail(POLLSINGLE_TXFAILURE);
+    r.sec(&kKcan, 4);
+    OvmsWriter w;
+    r.v->test_obd_status_cmd(&w);
+    CHECK(w.out.find("Last read failed: transmit failed") != std::string::npos, "status: transmit failed");
+}
+
+// A read session sends only once the gate has been open VWEGOLF_OBD_GATE_REOPEN_ROUNDS rounds, as the poll list.
+static void test_read_gate_rounds() {
+    printf("\ntest_read_gate_rounds\n");
+    Rig r;
+    r.sec(&kKcan, 3);
+    r.cmd(false);
+    int waiting = 0;
+    bool early = false;
+    for (int i = 0; i < 20 && !r.request(); i++) {
+        r.sec(&kKcan);
+        OvmsWriter w;
+        r.v->test_obd_status_cmd(&w);
+        if (w.out.find("Send gate:       open, waiting to resume") != std::string::npos) {
+            waiting++;
+            early |= r.request() != nullptr;
+        }
+    }
+    CHECK(waiting == VWEGOLF_OBD_GATE_REOPEN_ROUNDS - 1 && !early, "nothing sent in the first open rounds");
+    CHECK(r.request() != nullptr, "sent in the round the poll list is installed");
+    r.answer(kReply);
+    r.sec(&kKcan, 5);
+    CHECK(r.v->test_read_phase() == 0 && r.can1.m_mode == CAN_MODE_OFF, "first read done, can1 stopped");
+
+    // A second read within VWEGOLF_OBD_MIN_INTERVAL_MS: the poll list stays out (rate limit), the session's request
+    // goes out after the same rounds all the same.
+    r.cmd(false);
+    waiting = 0;
+    bool sent_waiting = false;
+    for (int i = 0; i < 20 && !r.request(); i++) {
+        r.sec(&kKcan);
+        OvmsWriter w;
+        r.v->test_obd_status_cmd(&w);
+        if (w.out.find("Send gate:       open, waiting to resume") != std::string::npos) {
+            waiting++;
+            sent_waiting = r.request() != nullptr;
+        }
+    }
+    CHECK(sent_waiting && waiting == VWEGOLF_OBD_GATE_REOPEN_ROUNDS,
+          "second read: sent in the 3rd open round, poll list still held back");
+    r.answer(kReply);
+    OvmsWriter w;
+    r.v->test_obd_status_cmd(&w);
+    CHECK(r.v->test_read_phase() == 0 && w.out.find("car awake: 98.50 Ah") != std::string::npos,
+          "second read finished with its result");
+}
+
+// Another command still deciding: refused, its reservation left as it is.
+static void test_read_reserved() {
+    printf("\ntest_read_reserved\n");
+    Rig r;
+    r.sec(&kKcan, 3);
+    r.v->test_set_read_request(1 /*RESERVED*/);
+    CHECK(r.cmd(false).find("already in progress") != std::string::npos, "second command while one decides: refused");
+    CHECK(r.v->test_read_request() == 1 && r.v->test_read_phase() == 0, "reservation kept, no session started");
+    r.v->test_set_read_request(0);
+    CHECK(r.cmd(false).find("Reading") != std::string::npos, "reservation released: accepted");
+}
+
+// Without a read session, an automatic read that was not sent yet is dropped when charging ends.
+static void test_read_auto_dropped() {
+    printf("\ntest_read_auto_dropped\n");
+    Rig r;
+    r.sec(&kChgOn, VWEGOLF_STATE_ENTRY_SECS + VWEGOLF_HEALTH_CHARGING_SECS - 5);
+    r.poll_rounds = false;
+    for (int i = 0; i < 10 && r.v->test_health_want() == 0; i++) r.sec(&kChgOn);
+    CHECK(r.v->test_health_want() == 1 && r.request() == nullptr, "automatic read waiting");
+    r.sec(&kChgOff, 2);
+    CHECK(r.v->test_car_state() == VWEGOLF_AWAKE && r.v->test_health_want() == 0, "charge over: the read is dropped");
+    r.poll_rounds = true;
+    r.sec(&kKcan, 5);
+    CHECK(r.request() == nullptr, "nothing sent afterwards");
+}
+
 void test_read_all() {
     test_read_decoder_mode();
     test_read_asleep_without_wake();
@@ -510,4 +599,8 @@ void test_read_all() {
     test_read_joins_wakeup();
     test_read_auto_charge_ends();
     test_read_hold_cleared();
+    test_read_tx_failure();
+    test_read_gate_rounds();
+    test_read_reserved();
+    test_read_auto_dropped();
 }

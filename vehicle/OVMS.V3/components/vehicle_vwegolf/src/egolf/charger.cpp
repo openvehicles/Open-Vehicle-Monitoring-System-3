@@ -28,8 +28,7 @@
 #include <cmath>
 
 #include "egolf/bms.h"  // VWEGOLF_BMS_DID_MODE
-
-static inline uint16_t U16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
+#include "egolf/uds.h"
 
 // Plausible mains values. Voltages outside are a phase that is not connected (0 V) or has no value (510 / 511).
 static const float kMinAcVolts = 80.0f, kMaxAcVolts = 300.0f;

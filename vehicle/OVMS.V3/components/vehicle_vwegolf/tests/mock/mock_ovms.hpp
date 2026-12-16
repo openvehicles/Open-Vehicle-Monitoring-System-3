@@ -127,6 +127,12 @@ extern pcpapp MyPcpApp;
 
 // Real: main/ovms_utils.h.
 template<typename T> T Atomic_Get(volatile const T& variable) { return __atomic_load_n(&variable, __ATOMIC_SEQ_CST); }
+template<typename T> T Atomic_Swap(volatile T& variable, T newVal) {
+    return __atomic_exchange_n(&variable, newVal, __ATOMIC_SEQ_CST);
+}
+template<typename T> bool Atomic_SwapIf(volatile T& variable, T checkval, T newVal) {
+    return __atomic_compare_exchange_n(&variable, &checkval, newVal, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
 
 // Minimal user-notification stub (real OVMS: MyNotify.NotifyString). Records the last
 // notification so the climate tests can assert the failure notification fires.
@@ -283,6 +289,10 @@ struct OvmsMetricVector {
         mock_metric_registry()[name] = this;
     }
     bool IsDefined() const { return g_metrics.vectors.count(name) != 0; }
+    std::vector<T> AsVector() const {
+        auto it = g_metrics.vectors.find(name);
+        return it == g_metrics.vectors.end() ? std::vector<T>() : std::vector<T>(it->second.begin(), it->second.end());
+    }
     void SetValue(const std::vector<T>& v) {
         g_metrics.vectors[name] = std::vector<double>(v.begin(), v.end());
         g_metrics.writes[name]++;
@@ -457,8 +467,8 @@ struct OvmsConfig {
         if (it == store.end() || it->second.empty()) return def;
         return it->second == "yes" || it->second == "true" || it->second == "1";
     }
-    void SetParamValue(const char* param, const char* instance, const char* value) {
-        store[std::string(param) + "/" + instance] = value;
+    void SetParamValue(const std::string& param, const std::string& instance, const std::string& value) {
+        store[param + "/" + instance] = value;
     }
     void DeleteInstance(const std::string& param, const std::string& instance) {
         store.erase(param + "/" + instance);

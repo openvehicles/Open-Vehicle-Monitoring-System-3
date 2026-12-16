@@ -1029,17 +1029,15 @@ void OvmsVehicleVWeGolf::VariantUpdate() {
     const std::string stored = MyConfig.GetParamValue("xvg", "variant.detected", "");
     const VWeGolfVariantResult from_vin =
         VWeGolfVariantFromVin(m_vin_parts_received == 0x07 ? m_vin_buf : nullptr);
-    const size_t space = stored.find(' ');
-    const std::string stored_source = space == std::string::npos ? "" : stored.substr(space + 1);
+    std::string stored_source;
+    const int stored_variant = VWeGolfVariantStoredParse(stored, stored_source);
     const bool stored_by_capacity = stored_source == VWeGolfVariantSourceName(VWeGolfVariantSource::Capacity);
-    const VWeGolfVariantResult r =
-        VWeGolfVariantResolve(config, from_vin, atoi(stored.c_str()), stored_by_capacity);
+    const VWeGolfVariantResult r = VWeGolfVariantResolve(config, from_vin, stored_variant, stored_by_capacity);
 
     // Keep what the VIN says for the time after a module restart: 0x6B4 is sent on KCAN only, which may stay
     // asleep for hours (AC charging). Written only when it changes, and never over a 300 proven by capacity.
     if (from_vin.variant != VWEGOLF_VARIANT_UNKNOWN && !stored_by_capacity) {
-        char detected[32];
-        snprintf(detected, sizeof(detected), "%d %s", from_vin.variant, VWeGolfVariantSourceName(from_vin.source));
+        const std::string detected = VWeGolfVariantStoredText(from_vin.variant, from_vin.source);
         if (stored != detected) MyConfig.SetParamValue("xvg", "variant.detected", detected);
     }
 
@@ -1087,8 +1085,7 @@ void OvmsVehicleVWeGolf::VariantCapacityEvidence(float capacity_ah) {
         ESP_LOGW(TAG, "xvg variant is set to 190, but the battery reports %.1f Ah: only a 300 has more than %.0f Ah. "
                       "Check the setting (config set xvg variant auto)",
                  capacity_ah, VWEGOLF_VARIANT_300_MIN_AH);
-    char proof[32];
-    snprintf(proof, sizeof(proof), "%d %s", VWEGOLF_VARIANT_300, VWeGolfVariantSourceName(VWeGolfVariantSource::Capacity));
+    const std::string proof = VWeGolfVariantStoredText(VWEGOLF_VARIANT_300, VWeGolfVariantSource::Capacity);
     if (MyConfig.GetParamValue("xvg", "variant.detected", "") != proof) {
         ESP_LOGI(TAG, "Battery capacity %.1f Ah: only a 300 has more than %.0f Ah", capacity_ah,
                  VWEGOLF_VARIANT_300_MIN_AH);
@@ -1199,7 +1196,7 @@ void OvmsVehicleVWeGolf::UpdateCarState() {
     const bool fcan = m_fcan_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
 
     uint8_t want;
-    std::string reason;
+    const char* reason;
     if (StandardMetrics.ms_v_charge_inprogress->AsBool() && (kcan || fcan)) {
         want = VWEGOLF_CHARGING;
         reason = kcan ? "charging, KCAN" : "charging, FCAN (KCAN asleep)";
@@ -1220,26 +1217,33 @@ void OvmsVehicleVWeGolf::UpdateCarState() {
             m_car_state_pending = want;
             m_car_state_pending_secs = 0;
         }
-        if (++m_car_state_pending_secs < VWEGOLF_STATE_ENTRY_SECS) {
+        if (++m_car_state_pending_secs < VWEGOLF_STATE_ENTRY_SECS)
             next = VWEGOLF_AWAKE;  // not yet; leaves the other polling state at once
-            reason += ", pending";
-        }
     }
-    if (next == want) {
+    const bool pending = next != want;
+    if (!pending) {
         m_car_state_pending = VWEGOLF_OFF;
         m_car_state_pending_secs = 0;
     }
 
-    if (next != m_car_state) {
-        ESP_LOGI(TAG, "Car state: %s -> %s (%s)", VWeGolfCarStateName(m_car_state), VWeGolfCarStateName(next),
-                 reason.c_str());
+    const bool changed = next != m_car_state;
+    if (changed) {
+        ESP_LOGI(TAG, "Car state: %s -> %s (%s%s)", VWeGolfCarStateName(m_car_state), VWeGolfCarStateName(next),
+                 reason, pending ? ", pending" : "");
         m_car_state = next;
         m_state_metric->SetValue(VWeGolfCarStateName(next));
         PollSetState(next);  // queued for the poller task; ObdSyncPollState resends it if it got lost
-    } else if (reason != m_state_reason_metric->AsString()) {
-        ESP_LOGI(TAG, "Car state: %s (%s)", VWeGolfCarStateName(next), reason.c_str());
     }
-    if (reason != m_state_reason_metric->AsString()) m_state_reason_metric->SetValue(reason);
+    if (reason != m_state_reason || pending != m_state_reason_pending) {
+        m_state_reason = reason;
+        m_state_reason_pending = pending;
+        std::string text(reason);
+        if (pending) text += ", pending";
+        if (text != m_state_reason_metric->AsString()) {
+            if (!changed) ESP_LOGI(TAG, "Car state: %s (%s)", VWeGolfCarStateName(next), text.c_str());
+            m_state_reason_metric->SetValue(text);
+        }
+    }
     // Every second, not only on a change: the standard metric goes stale after 120 s otherwise.
     StandardMetrics.ms_v_env_aux12v->SetValue(m_car_state != VWEGOLF_OFF);
 }
@@ -1316,14 +1320,14 @@ bool OvmsVehicleVWeGolf::WakeKcanBus() {
     return true;
 }
 
-bool OvmsVehicleVWeGolf::StartWakeHold() {
+void OvmsVehicleVWeGolf::StartWakeHold() {
     // The car is awake already (KCAN active): no controller reset and no wake burst. Starts a wake session as
     // `wakeup` does, without its wake burst: Ticker1 then sends the NM request (spare node, reason "status") and,
     // while the car's own OCU is silent, the usual 0x5A7 frame once a second, until the session is released.
     // A session already running (e.g. a `wakeup`) is joined: its time starts again from here.
     if (m_wake_session) {
         m_wake_secs = 0;
-        return true;
+        return;
     }
     ESP_LOGI(TAG, "Wake hold: NM request as node 0x%02X", VWEGOLF_NM_WAKE_NODE);
     m_wake_nm.Start(vwegolf_nm::REASON_STATUS, WakeNowMs());
@@ -1331,7 +1335,6 @@ bool OvmsVehicleVWeGolf::StartWakeHold() {
     m_wake_secs = 0;
     m_wake_ocu_noted = false;
     m_wake_session = true;
-    return true;
 }
 
 void OvmsVehicleVWeGolf::SendWakeNm(bool release) {

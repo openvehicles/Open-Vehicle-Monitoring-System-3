@@ -138,6 +138,10 @@ struct VWeGolfBmsHealth {
     VWeGolfBmsParked parked;
 };
 
+// The battery health request: its first DID (74CB); `more` gets the request bytes of the others, 74BE last (its
+// value is taken as the rest of the reply).
+uint16_t VWeGolfBmsHealthRequest(std::string& more);
+
 // Parses the data after `62 74 CB` (the poller strips the response id and the first DID): 74CB, then the other
 // DIDs as they come (a control unit leaves out DIDs it does not support). False if 74CB is too short or its
 // cell-group count is not 88 (nothing usable then).

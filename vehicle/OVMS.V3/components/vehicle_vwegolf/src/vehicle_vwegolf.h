@@ -202,7 +202,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void SendOcuHeartbeat();
     void SendWakeNm(bool release);  // one NM frame of the `wakeup` session (or its last one)
     bool WakeKcanBus();             // false if the KCAN controller could not be restarted
-    bool StartWakeHold();           // car already awake: hold it with the NM request (read session)
+    void StartWakeHold();           // car already awake: hold it with the NM request (read session)
     void EndWakeSession(const char* why, bool release);
 
  protected:
@@ -239,6 +239,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t m_car_state_pending_secs = 0;
     OvmsMetricString* m_state_metric = nullptr;         // xvg.v.state
     OvmsMetricString* m_state_reason_metric = nullptr;  // xvg.v.state.reason
+    // Reason last published to it (static text, ", pending" appended if set): the text is built only on a change.
+    const char* m_state_reason = nullptr;
+    bool m_state_reason_pending = false;
 
     // Seconds since the car's own OCU was last seen: its KN frame 0x17F00067 (every 500 ms while it is
     // awake), an NM frame from its node 0x67 (OVMS never sends as 0x67), or a non-zero 0x5A7. While it
@@ -426,13 +429,14 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricFloat* m_socket_ac = nullptr;   // xvg.c.temp.socket.ac
     OvmsMetricFloat* m_socket_dc = nullptr;   // xvg.c.temp.socket.dc
 
-    // `xvg obd read [wake]`: a read session reads everything that is built (the battery health request, then the
-    // capacity history and all cells and modules) once, now. Without `wake` OVMS sends no wake or hold frame:
-    // charging, on or awake, it only sends the read requests on can1; asleep, the command refuses. With `wake` (not
-    // needed while charging or on): KCAN active -> the car is held awake (wake session) until the reads are done;
-    // KCAN idle (asleep, or awake on FCAN only) -> full wake, then the hold; release at the end. The command decides
-    // and wakes / holds itself (command task, as `wakeup`), with the guards checked right before; the session then
-    // runs in the events task (ObdReadTicker), the reads use the battery health request machinery.
+    // `xvg obd read [wake]` / `xvg obd ident [wake]`: a read session. `read` reads the battery data once, now (the
+    // battery health request, then the capacity history, insulation / limits and all cells and modules); `ident` reads
+    // the control unit identification. Without `wake` OVMS sends no wake or hold frame: charging, on or awake, it only
+    // sends the read requests on can1; asleep, the command refuses. With `wake` (not needed while charging or on): KCAN
+    // active -> the car is held awake (wake session) until the reads are done; KCAN idle (asleep, or awake on FCAN
+    // only) -> full wake, then the hold; release at the end. The command decides and wakes / holds itself (command
+    // task, as `wakeup`), with the guards checked right before; the session then runs in the events task
+    // (ObdReadTicker); the requests themselves are the automatic ones (ObdHealthQueue, ObdOneOffQueue, ObdCellsQueue).
     enum ObdReadPhase : uint8_t { READ_NONE, READ_WAKING, READ_RUNNING };
     enum ObdReadRequest : uint8_t {
         READ_REQ_NONE,
@@ -446,12 +450,12 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdReadTicker();                 // events task, start of ObdTicker1
     void ObdReadStart(uint8_t request);
     void ObdReadEnd(const char* result);
-    void ObdReadHealthDone(const char* result);  // health result of the session's read: history and cells follow
+    void ObdReadHealthDone(const char* result);  // health result of the session's read: the other parts follow
     void ObdReadCellsDone(const char* result);   // cells result of the session's read
     void ObdReadHistDone(const char* result);    // capacity history result of the session's read
     void ObdReadExtrasDone(const char* result);  // insulation / limits result of the session's read
     void ObdReadCheckDone();                     // all parts in: the read is complete
-    void ObdReadAddParts(const char* why);       // history and cells into the result; why = reason for missing ones
+    void ObdReadAddParts(const char* why);       // the other parts into the result; why = reason for missing ones
     // can1 and requests outside CHARGING: only for a read session, with the car awake or on.
     bool ObdReadAllowsCan1() const {
         return m_read_phase == READ_RUNNING && (m_car_state == VWEGOLF_AWAKE || m_car_state == VWEGOLF_ON);
@@ -467,13 +471,13 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint32_t m_read_wake_ms = 0;         // last time a read woke or held the car (15 min gap; command task)
     const char* m_read_how = "";         // "woken", "car awake", ... (log, status; set by the command)
     uint32_t m_read_first_n = 0;         // first health request number that belongs to this session
-    bool m_read_wait_parts = false;      // the session has its health result and waits for the cells and the history
+    bool m_read_wait_parts = false;      // the session has its health result and waits for the other parts
     uint32_t m_read_first_set = 0;       // first cell set number that belongs to this session
     uint32_t m_read_first_hist = 0;      // first history request number that belongs to this session
     uint32_t m_read_first_extras = 0;    // the same for the insulation / limits request
-    char m_read_extras[96] = "";        // the same for insulation / limits
     char m_read_cells[128] = "";         // the session's cells result, empty until it is in
     char m_read_hist[112] = "";          // the same for the capacity history
+    char m_read_extras[96] = "";         // the same for insulation / limits
     bool m_read_done = false;            // the session's read is complete (m_read_result)
     char m_read_result[384] = "";
     // Last finished session, for `xvg obd status` (another task): fixed buffers.
@@ -523,9 +527,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricInt* m_module_max_num = nullptr;        // xvg.b.module.max.num
     OvmsMetricInt* m_module_min_num = nullptr;        // xvg.b.module.min.num
 
-    // One one-off request to the BMS that follows the battery health request (capacity history, insulation / limits):
-    // wanted by the events task (Ticker1), queued and given up by ObdOneOffQueue (ObdGateTicker, poller task) once the
-    // battery health request is done, its callbacks only hand the reply over; ObdOneOffTake (events task) takes it.
+    // One one-off request to a control unit (capacity history, insulation / limits, the ident requests): wanted by the
+    // events task (Ticker1, read session), queued and given up by ObdOneOffQueue (ObdGateTicker, poller task) once the
+    // battery health request is done; its callbacks only hand the reply over; ObdOneOffTake (events task) takes it.
     struct ObdOneOff {
         ObdOneOff(const char* n, const char* w, uint32_t t = VWEGOLF_BMS_TX, uint32_t r = VWEGOLF_BMS_RX)
             : name(n), what(w), tx_id(t), rx_id(r) {}
@@ -543,14 +547,27 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
         volatile uint32_t queued_n = 0;  // requests queued so far (poller task)
         uint32_t result_n = 0;           // number of the request the current result belongs to
         uint32_t queued_ms = 0;
+        // Events task (status reads them): automatic read of this charge session done, uptime of the last usable
+        // result (0 = none since the module started), why the last read failed (empty after a success).
+        bool session = false;
+        volatile uint32_t ok_ms = 0;
+        char error[96] = "";
         void Want() { __atomic_store_n(&want, true, __ATOMIC_SEQ_CST); }
     };
     void ObdOneOffQueue(ObdOneOff& r, const char* gate_closed);
+    void ObdOneOffResult(ObdOneOff& r, void (OvmsVehicleVWeGolf::*apply)(const std::string&),
+                         void (OvmsVehicleVWeGolf::*failed)(const char*));
+    // Poller task: a one-off request may go out (with the gate open): with the poll list installed (not while the gate
+    // waits to resume), or for a read session once the gate has been open the usual rounds (the list's rate limit is
+    // about re-sending the list, not these requests).
+    bool ObdMaySend() const {
+        return m_obd_list_set || (m_read_phase != READ_NONE && m_obd_gate_open_rounds >= VWEGOLF_OBD_GATE_REOPEN_ROUNDS);
+    }
     // Events task: a result handed over? Then OK / failed (why in r.why, reply in r.rx); the caller applies it and then
-    // calls ObdOneOffDone.
+    // calls ObdOneOffDone (ObdOneOffResult does both).
     uint8_t ObdOneOffTake(ObdOneOff& r) const { return Atomic_Get(r.result); }
     static void ObdOneOffDone(ObdOneOff& r) {
-        r.rx.clear();
+        std::string().swap(r.rx);  // frees the reply buffer
         __atomic_store_n(&r.result, (uint8_t)HEALTH_RESULT_NONE, __ATOMIC_SEQ_CST);
     }
     // A wish that can't be served any more (charge ended, read session over, disabled) is dropped.
@@ -568,10 +585,13 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdHistFailed(const char* why);
     void ObdHistPublish();               // the % lists from the last read and the battery variant
     ObdOneOff m_hist_req{"!v.xvg.hist", "capacity history"};
-    bool m_hist_session = false;         // this charge session had its automatic read (events task)
-    VWeGolfBmsHistory m_hist;            // last read (events task; the status reads only its numbers)
-    volatile uint32_t m_hist_ms = 0;     // uptime of the last read (status; 0 = none since the module started)
-    char m_hist_error[96] = "";          // why the last read failed, empty after a success
+    // The numbers of the last read for the status (the lists are in the metrics).
+    struct ObdHistSummary {
+        int steps = 0;                     // filled quarters
+        int first = -1;                    // first quarter where the modules differ; -1 = none
+        float last_min = 0, last_max = 0;  // last quarter: lowest and highest module (Ah)
+    };
+    ObdHistSummary m_hist;
     OvmsMetricVector<float>* m_hist_cap[VWEGOLF_BMS_MODULES] = {};  // xvg.b.hist.cap.mod.01 ... .27
     OvmsMetricVector<float>* m_hist_soh[VWEGOLF_BMS_MODULES] = {};  // xvg.b.hist.soh.mod.01 ... .27
     OvmsMetricVector<float>* m_hist_min = nullptr;   // xvg.b.hist.cap.min
@@ -586,10 +606,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdExtrasApply(const std::string& data);
     void ObdExtrasFailed(const char* why);
     ObdOneOff m_extras_req{"!v.xvg.extras", "insulation and current limits"};
-    bool m_extras_session = false;       // this charge session had its automatic read (events task)
     VWeGolfBmsExtras m_extras;           // last usable reply (status)
-    volatile uint32_t m_extras_ms = 0;   // uptime of the last usable reply (status; 0 = none since the module started)
-    char m_extras_error[96] = "";        // why the last read failed, empty after a success
     OvmsMetricFloat* m_insulation[4] = {};  // xvg.b.insulation.sys.pos / .bat.pos / .sys.neg / .bat.neg (1E17-1E1A)
     OvmsMetricFloat* m_insulation_min = nullptr;  // xvg.b.insulation.min
     OvmsMetricFloat* m_limit[4] = {};    // xvg.b.limit.charge / .discharge / .charge.pred / .discharge.pred
@@ -607,8 +624,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
         {"!v.xvg.ident.charger", "charger (J1050) identification", VWEGOLF_CHARGER_TX, VWEGOLF_CHARGER_RX},
         {"!v.xvg.ident.gateway", "gateway (J533) identification", VWEGOLF_GATEWAY_TX, VWEGOLF_GATEWAY_RX}};
     char m_ident_text[VWEGOLF_IDENT_UNITS][96] = {};  // last result per unit (status; "" = not read in the last run)
-    volatile uint32_t m_ident_ms = 0;    // uptime of the last finished ident session (status; 0 = none)
-    volatile uint32_t m_ident_end_ms = 0;  // the same, for the reply check (CAN task)
+    volatile uint32_t m_ident_ms = 0;    // uptime of the last finished ident session (status, reply check; 0 = none)
     uint32_t m_read_first_ident[VWEGOLF_IDENT_UNITS] = {};  // first request number of each unit in this session
     bool m_read_ident[VWEGOLF_IDENT_UNITS] = {};            // the session has this unit's result
     uint8_t m_read_ident_ok = 0;                            // units that answered in this session
@@ -636,12 +652,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t m_health_attempts = 0;     // automatic attempts in this charge session
     uint16_t m_health_retry_at = 0;    // m_health_chg_secs when the retry is due (0 = no retry)
     time_t m_health_last = 0;          // wall clock of the last successful read (config xvg health.last)
-    uint32_t m_health_last_ms = 0;     // uptime of the last successful read (status)
+    uint32_t m_health_last_ms = 0;     // uptime of the last successful read of this boot (status; 0 = none)
     // Texts read by `xvg obd status` (another task) while the events task may rewrite them: fixed buffers, so a
     // concurrent read can at worst see a mixed text, never a freed one.
     char m_health_error[64] = "";      // why the last read failed, empty after a success
-    bool m_health_valid = false;       // m_health holds a read of this boot
-    VWeGolfBmsHealth m_health;
+    float m_health_capacity_ah = 0;    // pack capacity of the last successful read of this boot (m_health_last_ms)
     bool m_precise_valid = false;      // a precise SOH was ever read (config xvg soh.precise)
     float m_precise_soh = 0;
     char m_precise_date[16] = "";      // YYYY-MM-DD or "unknown"
@@ -700,7 +715,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // Poller task state.
     bool m_obd_list_set = false;             // poll list installed (= gate open)
     // The installed poll list: the poller keeps the pointer, so it is rebuilt only while no list is installed.
-    OvmsPoller::poll_pid_t m_obd_polls[CHARGE_REQS + 2] = {};  // + BMS mode, + end marker
+    // At most one entry per charge request (the BMS mode alone takes the pack request's place), + end marker.
+    OvmsPoller::poll_pid_t m_obd_polls[CHARGE_REQS + 1] = {};
     uint8_t m_obd_polls_charge = 0;          // the charge requests in it (bit mask)
     uint32_t m_obd_charge_polls_ms = 0;      // last round with requests to the charger units in the list
     uint8_t m_obd_gate_open_rounds = 0;

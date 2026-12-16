@@ -27,12 +27,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
-static inline uint16_t U16(const uint8_t* p) { return (uint16_t)((p[0] << 8) | p[1]); }
-
-static inline uint32_t U32(const uint8_t* p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
+#include "egolf/uds.h"
 
 static inline float Round1(float v) { return roundf(v * 10.0f) / 10.0f; }
 static inline float Round2(double v) { return (float)(round(v * 100.0) / 100.0); }
@@ -154,17 +151,25 @@ bool VWeGolfBmsParseEnergy(const uint8_t* data, size_t len, VWeGolfBmsEnergy& ou
     return true;
 }
 
+uint16_t VWeGolfBmsHealthRequest(std::string& more) {
+    more.clear();
+    for (uint16_t did : {VWEGOLF_BMS_DID_SOH_PRECISE, VWEGOLF_BMS_DID_MODE, VWEGOLF_BMS_DID_ENERGY,
+                         VWEGOLF_BMS_DID_CONTACTORS, VWEGOLF_BMS_DID_SHARES, VWEGOLF_BMS_DID_HOURS,
+                         VWEGOLF_BMS_DID_PARKED})
+        AppendDid(more, did);
+    return VWEGOLF_BMS_DID_HEALTH;
+}
+
 bool VWeGolfBmsParseHealth(const uint8_t* data, size_t len, VWeGolfBmsHealth& out) {
     out = VWeGolfBmsHealth{};
     const size_t health_len = 4 + VWEGOLF_BMS_CELL_GROUPS;
     if (data == nullptr || len < health_len || U16(data + 2) != VWEGOLF_BMS_CELL_GROUPS) return false;
 
     out.capacity_ah = U16(data) / 100.0f;
-    for (int i = 0; i < VWEGOLF_BMS_CELL_GROUPS; i++) {
-        out.cell_ah[i] = Round1(data[4 + i] * 0.6f);
-        if (out.weakest == 0 || out.cell_ah[i] < out.cell_ah[out.weakest - 1]) out.weakest = i + 1;
-        if (out.strongest == 0 || out.cell_ah[i] > out.cell_ah[out.strongest - 1]) out.strongest = i + 1;
-    }
+    for (int i = 0; i < VWEGOLF_BMS_CELL_GROUPS; i++) out.cell_ah[i] = Round1(data[4 + i] * 0.6f);
+    const VWeGolfBmsExtremes e = VWeGolfBmsFindExtremes(out.cell_ah, VWEGOLF_BMS_CELL_GROUPS);
+    out.weakest = e.min_num;
+    out.strongest = e.max_num;
 
     // The other DIDs follow, each with its id; a control unit leaves out DIDs it does not support. Stops at the
     // first unknown id (its length is unknown).
@@ -243,11 +248,7 @@ static uint16_t ValueDid(const Batch& b, int i) {
 uint16_t VWeGolfBmsBatchRequest(int batch, std::string& more) {
     const Batch b = BatchOf(batch);
     more.clear();
-    for (int i = 1; i < b.count; i++) {
-        const uint16_t did = ValueDid(b, i);
-        more.push_back((char)(did >> 8));
-        more.push_back((char)(did & 0xFF));
-    }
+    for (int i = 1; i < b.count; i++) AppendDid(more, ValueDid(b, i));
     return ValueDid(b, 0);
 }
 
@@ -295,10 +296,7 @@ VWeGolfBmsExtremes VWeGolfBmsFindExtremes(const float* values, int n) {
 
 uint16_t VWeGolfBmsExtrasRequest(std::string& more) {
     more.clear();
-    for (uint16_t did = VWEGOLF_BMS_DID_INSULATION + 1; did < VWEGOLF_BMS_DID_LIMITS + 4; did++) {
-        more.push_back((char)(did >> 8));
-        more.push_back((char)(did & 0xFF));
-    }
+    for (uint16_t did = VWEGOLF_BMS_DID_INSULATION + 1; did < VWEGOLF_BMS_DID_LIMITS + 4; did++) AppendDid(more, did);
     return VWEGOLF_BMS_DID_INSULATION;
 }
 
