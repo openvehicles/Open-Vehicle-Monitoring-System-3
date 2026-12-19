@@ -17,7 +17,8 @@
 // Logging
 // ---------------------------------------------------------------------------
 #define ESP_LOGE(tag, fmt, ...) fprintf(stderr, "[E][%s] " fmt "\n", tag, ##__VA_ARGS__)
-#define ESP_LOGW(tag, fmt, ...) fprintf(stderr, "[W][%s] " fmt "\n", tag, ##__VA_ARGS__)
+extern int g_log_warnings;  // ESP_LOGW calls so far (tests reset and check it)
+#define ESP_LOGW(tag, fmt, ...) (g_log_warnings++, fprintf(stderr, "[W][%s] " fmt "\n", tag, ##__VA_ARGS__))
 #define ESP_LOGI(tag, fmt, ...) fprintf(stdout, "[I][%s] " fmt "\n", tag, ##__VA_ARGS__)
 #define ESP_LOGD(tag, fmt, ...) do {} while(0)
 #define ESP_LOGV(tag, fmt, ...) do {} while(0)
@@ -387,6 +388,10 @@ struct OvmsVehicle {
     canbus* m_can1 = nullptr;
     canbus* m_can2 = nullptr;
     canbus* m_can3 = nullptr;
+
+    // Scheduled climate restart state of the real OvmsVehicle (protected there).
+    bool m_climate_restart = false;
+    int  m_climate_restart_ticker = 0;
 
     // Allocate a real canbus per registered bus so the command/wake/heartbeat paths
     // (which call m_canN->WriteStandard/WriteExtended/GetErrorState) have a live object

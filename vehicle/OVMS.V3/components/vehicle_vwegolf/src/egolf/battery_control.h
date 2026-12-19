@@ -219,9 +219,13 @@ inline bool decodeTimer(const uint8_t* rec, uint16_t len, Timer& out) {
 
 // TimerState (func 0x13): 2-byte body {enabledMask, 0x00}; bit i => timer (i+1)
 // programmed/enabled. [FW+WIRE]
+// Writes carry only the bits of timers 1-3: the e-Golf has three departure timers (the car's own
+// screen offers three, and the BCU's FunctionList has no timer 4 function, 0x17), so a timer 4 bit
+// is never written. Reads keep all four bits.
+constexpr uint8_t kTimerMaskWritable = 0x07;
 inline size_t encodeTimerState(uint8_t* out, size_t cap, uint8_t enabledMask) {
   if (cap < 2) return 0;
-  out[0] = (uint8_t)(enabledMask & 0x0F); out[1] = 0x00; return 2;
+  out[0] = (uint8_t)(enabledMask & kTimerMaskWritable); out[1] = 0x00; return 2;
 }
 inline bool timerEnabled(uint8_t stateByte, uint8_t slot /*1..4*/) {
   return (slot >= 1 && slot <= 4) && (stateByte & (1u << (slot - 1))) != 0;
@@ -280,13 +284,15 @@ inline bool decodePowerProviderRA2(const uint8_t* rec, uint16_t len, PowerProvid
 // Two-byte body. PROVEN on the wire (command id 0x17332501): {0x00,0x01} starts
 // the immediate/global profile (profile 0), {0x00,0x00} stops it.
 //
-// The byte model for NON-global (timer) profiles is UNRESOLVED -- two RE sources
-// disagree and no capture exercises it:
-//   * OCU firmware:  {0x00, bitmap}    bit0=profile0, bits 1..3=timer 1..3
-//   * MIB2 firmware: {profileId, ctl}  byte0 selects the profile, byte1 = 0/1
-// Both collapse to {0x00,0x01}/{0x00,0x00} for the global case, which is all the
-// captures show. Only the proven global start/stop is exposed, plus a raw builder;
-// neither timer model is baked in.
+// Byte model: {profileId, ctl} -- byte0 selects the profile, byte1 = 1 start / 0
+// stop. Used by the MIB2 firmware and by the OCU's baphandler 3.81.81
+// (bap_handle_immediately_control_stm), which sends it as a BAP method (SetGet,
+// answered by Processing 39 58 / Result 49 58). [FW] (An earlier OCU reading of
+// {0x00, bitmap} is superseded.) Only profile 0 is proven on the wire, so only the
+// global start/stop is exposed, plus a raw builder.
+//
+// The trigger always acts on what profile 0 is armed for: cabin climate (op 0x06)
+// or charge (op 0x01).
 inline void buildOperationModeRaw(uint8_t (&body)[2], uint8_t b0, uint8_t b1) {
   body[0] = b0;
   body[1] = b1;
@@ -307,10 +313,11 @@ inline void buildClimateStop(uint8_t (&body)[2])  { buildOperationModeRaw(body, 
 //   [3]  minChargeLevel (%)                       [WIRE]
 //   [4-5] minRange (LE u16)                        [RE]
 //   [6]  targetChargeLevel (%)                    [WIRE]
-//   [7]  targetChargeDuration                       [RE]
-//   [8-9] targetChargeRange (LE u16)                [RE]
-//   [10] unitRange                                  [RE]
-//   [11] rangeCalculationSetup                      [RE]
+//   [7-8] targetChargeDuration (LE u16)             [RE]
+//   [9-10] targetChargeRange (LE u16)               [RE]
+//   [11] unitRange (high nibble) | rangeCalculationSetup (low nibble)  [RE]
+//        (widths of [7..11] per baphandler bap_send_profile_setget; all bytes are
+//        still read and written verbatim, so the RMW is unaffected)
 //   [12] temperature (raw; see tempToRaw)          [WIRE]
 //   [13] temperatureUnit                            [RE]
 //   [14] leadTime                                   [RE]
@@ -330,10 +337,10 @@ struct Profile {
   uint8_t minChargeLevel = 0;
   uint16_t minRange = 0;
   uint8_t targetChargeLevel = 0;
-  uint8_t targetChargeDuration = 0;
+  uint16_t targetChargeDuration = 0;
   uint16_t targetChargeRange = 0;
-  uint8_t unitRange = 0;
-  uint8_t rangeCalculationSetup = 0;
+  uint8_t unitRange = 0;              // [11] high nibble
+  uint8_t rangeCalculationSetup = 0;  // [11] low nibble
   uint8_t temperatureRaw = 0;
   uint8_t temperatureUnit = 0;
   uint8_t leadTime = 0;
@@ -364,6 +371,10 @@ struct ArrayResult {
   bool complete = false;     // decoded all `declared` records
   bool truncated = false;    // stopped because out[] (maxOut) filled first
   bool malformed = false;    // stopped on a bad record / header (or header too short)
+  // Record type from the header, the same for every element: 0 = full RA0 record, 6 = compact RA6
+  // (only operation, operation2, maxCurrent and targetChargeLevel are real, the rest is zero -- never a
+  // list entry or a read-modify-write base).
+  uint8_t recordAddr = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -380,8 +391,11 @@ struct ArrayResult {
 //   [4] elementCount   (2 bytes, LE, if LargeIdx=1)
 //   then, per element: [position (1 or 2 bytes) if PosTransmit] + record
 //
-// This decoder handles RecordAddr=0 (the 20-byte full record). Only the full
-// format has been observed; compact (RecordAddr=6, 4 bytes) elements are skipped.
+// This decoder handles RecordAddr=0 (the 20-byte full record) and RecordAddr=6
+// (4 bytes: operation, operation2, maxCurrent, targetChargeLevel); the record type
+// comes back in ArrayResult::recordAddr. Only the full format has been observed;
+// baphandler decodes RA0..RA7, but only ever writes RA0. Any other record type is
+// not modeled and the array is reported malformed (count 0).
 // The global "Optionen"/immediate profile is element 0; it holds the climate
 // target temperature and global charge limits.
 //

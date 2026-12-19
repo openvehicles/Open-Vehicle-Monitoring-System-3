@@ -222,7 +222,7 @@ void OvmsVehicleSmartEQ::Ticker60(uint32_t ticker)
     {
     float can12V = (mt_evc_dcdc->GetElemValue(1) + mt_evc_dcdc->GetElemValue(3) + mt_evc_dcdc->GetElemValue(4)) / 3;   // DCDC 12V
     // check for 12V voltage difference between CAN and ADC when the car is rebooted, to detect if ADC factor recalibration is needed
-    if(m_check12vadc && can12V >= 13.1f)
+    if(m_check12vadc && can12V >= m_12v_chg_threshold)
       {
       float adc12V = StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f);
       float diff = fabs(can12V - adc12V);      
@@ -236,7 +236,7 @@ void OvmsVehicleSmartEQ::Ticker60(uint32_t ticker)
       m_check12vadc = false;
       }
     // if ADC factor recalculation is enabled, then check if it's time to recalculate the factor
-    if (m_enable_calcADCfactor && m_ADCfactor_recalc && can12V >= 13.1f) 
+    if (m_enable_calcADCfactor && m_ADCfactor_recalc && can12V >= m_12v_chg_threshold) 
       {
       if (--m_ADCfactor_recalc_timer == 0) 
         {
