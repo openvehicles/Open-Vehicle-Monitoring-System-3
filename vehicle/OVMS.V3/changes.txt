@@ -1,6 +1,12 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Server V3 (MQTT):
+    - Emit V3-specific app connection events alongside `app.connected`/`app.disconnected` and listen
+      only to `server.v3.app.*` so V2 app connects do not trigger V3 metric transmissions.
+  New events:
+    server.v3.app.connected          -- one or more remote V3/MQTT apps have connected
+    server.v3.app.disconnected       -- no remote V3/MQTT apps are currently connected
 - Server V2 (MP):
     - Emit V2-specific app connection events alongside `app.connected`/`app.disconnected`.and listen
       only to `server.v2.app.*` so V3 app connects do not trigger V2 metric transmissions.

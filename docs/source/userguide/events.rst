@@ -109,6 +109,8 @@ server.v2.disconnected                        V2 server connection has been lost
 server.v2.stopped                             V2 server has been stopped
 server.v2.waitnetwork                         V2 server connection is waiting for network
 server.v2.waitreconnect                       V2 server is pausing before re-connection
+server.v3.app.connected                       One or more remote V3/MQTT Apps have connected
+server.v3.app.disconnected                    No remote V3/MQTT Apps are currently connected
 server.v3.authenticating                      V3 server connection is authenticating
 server.v3.connected                           V3 server connection established online
 server.v3.connecting                          V3 server connection in progress
