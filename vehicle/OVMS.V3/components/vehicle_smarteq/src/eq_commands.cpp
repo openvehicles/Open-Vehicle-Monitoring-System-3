@@ -423,7 +423,7 @@ void OvmsVehicleSmartEQ::xsq_calc_adc(int verbosity, OvmsWriter* writer, OvmsCom
       } 
         
     float can12V = (smarteq->mt_evc_dcdc->GetElemValue(1) + smarteq->mt_evc_dcdc->GetElemValue(3) + smarteq->mt_evc_dcdc->GetElemValue(4)) / 3;   // DCDC 12V
-    if (can12V < 13.1f) 
+    if (can12V < smarteq->m_12v_chg_threshold) 
       {
       writer->puts("Error: vehicle 12V is not charging, 12V voltage is not stable for ADC calibration!");
       return;
@@ -691,12 +691,12 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
     if (PRESET_VERSION == PRESET_VERSION_12VREF) 
     {
       map_vehicle["12v.ref"] = "12.6";
-      map_vehicle["12v.alert"] = "0.9";
+      map_vehicle["12v.alert"] = "1.0";
       changed = true;
     }
     if (map_vehicle.find("12v.alert") == map_vehicle.end())
       {
-      map_vehicle["12v.alert"] = "0.9";
+      map_vehicle["12v.alert"] = "1.0";
       changed = true;
       }
     if (need_stream)
@@ -727,13 +727,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
     if (map_net.find("wifi.bad.reconnect") == map_net.end())
       { map_net["wifi.bad.reconnect"] = "yes"; changed = true; }
     if (map_net.find("modem.prefer.on") == map_net.end())
-      { map_net["modem.prefer.on"] = "yes"; changed = true; }
-    if (map_net.find("modem.sq.good") == map_net.end())
-      {
-      map_net["modem.sq.good"] = "-105";
-      map_net["modem.sq.bad"] = "-110";
-      changed = true;
-      }    
+      { map_net["modem.prefer.on"] = "yes"; changed = true; } 
     if (map_net.erase("type") > 0)
       changed = true;
     if (map_net.find("net.type") == map_net.end())
@@ -875,7 +869,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandSetDefault(int verbosi
   auto map_vehicle = MyConfig.GetParamMap("vehicle");
   map_vehicle["stream"] = "10";
   map_vehicle["12v.ref"] = "12.6";
-  map_vehicle["12v.alert"] = "0.9";  
+  map_vehicle["12v.alert"] = "1.0";
   MyConfig.SetParamMap("vehicle", map_vehicle);
 
   // ota section
@@ -891,8 +885,6 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandSetDefault(int verbosi
   map_net["wifi.ap2client.timeout"] = "10";
   map_net["wifi.bad.reconnect"] = "yes";
   map_net["modem.prefer.on"] = "yes";
-  map_net["modem.sq.good"] = "-105";
-  map_net["modem.sq.bad"] = "-110";
   map_net.erase("wifi.sq.good");
   map_net.erase("wifi.sq.bad");
   MyConfig.SetParamMap("network", map_net);

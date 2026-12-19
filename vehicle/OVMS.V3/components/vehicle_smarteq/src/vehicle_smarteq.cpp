@@ -330,6 +330,9 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     m_12v_trickle_park_days = map->GetValueInt("12v.trickle.park.days", 0);
     m_12v_trickle_park_time = map->GetValueInt("12v.trickle.park.duration", 10);
     m_12v_trickle_charging  = map->GetValueFloat("12v.trickle.charging", 12.0f);
+    m_12v_chg_threshold     = map->GetValueFloat("12v.chg.threshold", 13.1f);
+    if (m_12v_chg_threshold < 12.70f) m_12v_chg_threshold = 12.70f;
+    if (m_12v_chg_threshold > 14.30f) m_12v_chg_threshold = 14.30f;
     std::string park_hhmm   = map->GetValue("12v.trickle.park.time", "12:00");
     int park_h = 12, park_m = 0;
     if (!park_hhmm.empty() && sscanf(park_hhmm.c_str(), "%d:%d", &park_h, &park_m) == 2 &&

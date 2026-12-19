@@ -440,9 +440,11 @@ void OvmsVehicleSmartEQ::WebCfgADC(PageEntry_t& p, PageContext_t& c) {
 
   if (c.method == "POST") {
     // Process form submission
-    map["calc.adcfactor"] = (c.getvar("calcADCfactor") == "yes") ? "yes" : "no";
-    map_adc["factor12v"]  = c.getvar("adc_factor");
-    onboard_12v           = c.getvar("onboard_12v");
+    map["calc.adcfactor"]     = (c.getvar("calcADCfactor") == "yes") ? "yes" : "no";
+    map["12v.chg.threshold"]  = c.getvar("chg_threshold_12v");
+    map_adc["factor12v"]      = c.getvar("adc_factor");
+    onboard_12v               = c.getvar("onboard_12v");
+
     if (is_calc_request) {
       std::string cmd = "xsq calcadc";
       if (!onboard_12v.empty()) {
@@ -464,7 +466,12 @@ void OvmsVehicleSmartEQ::WebCfgADC(PageEntry_t& p, PageContext_t& c) {
       map_adc = MyConfig.GetParamMap("system.adc");
       if (map_adc["factor12v"].empty())
         map_adc["factor12v"] = "195.7";
-      if (sq->mt_evc_dcdc && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= 13.1f) {
+      if (map["12v.chg.threshold"].empty()) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%.2f", sq->m_12v_chg_threshold);
+        map["12v.chg.threshold"] = buf;
+      }
+      if (sq->mt_evc_dcdc && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= sq->m_12v_chg_threshold) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%.3f", StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f));  // DCDC voltage
         onboard_12v = buf;
@@ -474,33 +481,59 @@ void OvmsVehicleSmartEQ::WebCfgADC(PageEntry_t& p, PageContext_t& c) {
       if (sq->mt_adc_factor_history)
         adc_history = sq->mt_adc_factor_history->AsString();
     }
-    else if (error.empty()) {
-      if (map_adc["factor12v"].empty())
-        map_adc.erase("factor12v");
-      MyConfig.SetParamMap("system.adc", map_adc);
-      MyConfig.SetParamMap("xsq", map);
-
-      // Success response
-      info = "<p>ADC settings updated successfully</p>";
-      c.head(200);
-      header_sent = true;
-      c.alert("success", info.c_str());
-      MyWebServer.OutputHome(p, c);
-      c.done();
-      return;
-    }
     else {
-      // Error response
-      error = "<p class=\"lead\">Error!</p><ul class=\"errorlist\">" + error + "</ul>";
-      c.head(400);
-      header_sent = true;
-      c.alert("danger", error.c_str());
+      auto validFloat = [&](const std::string& s, double minv, double maxv, const char* fname)->bool {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        double v = strtod(s.c_str(), &end);
+        if (end == s.c_str() || *end != '\0' || v < minv || v > maxv) {
+          error += std::string("<li>Invalid ") + fname + "</li>";
+          return false;
+        }
+        return true;
+      };
+      if (!validFloat(map["12v.chg.threshold"], 12.70, 14.30, "12V charge threshold"))
+        map["12v.chg.threshold"] = "13.10";
+
+      if (error.empty()) {
+        float new_chg_thresh = atof(map["12v.chg.threshold"].c_str());
+        char tbuf[16];
+        snprintf(tbuf, sizeof(tbuf), "%.2f", new_chg_thresh);
+        map["12v.chg.threshold"] = tbuf;
+
+        if (map_adc["factor12v"].empty())
+          map_adc.erase("factor12v");
+        MyConfig.SetParamMap("system.adc", map_adc);
+        MyConfig.SetParamMap("xsq", map);
+        sq->m_12v_chg_threshold = new_chg_thresh;
+
+        // Success response
+        info = "<p>ADC settings updated successfully</p>";
+        c.head(200);
+        header_sent = true;
+        c.alert("success", info.c_str());
+        MyWebServer.OutputHome(p, c);
+        c.done();
+        return;
+      }
+      else {
+        // Error response
+        error = "<p class=\"lead\">Error!</p><ul class=\"errorlist\">" + error + "</ul>";
+        c.head(400);
+        header_sent = true;
+        c.alert("danger", error.c_str());
+      }
     }
   } else {
     // Fill in defaults for GET request if empty:
     if (map_adc["factor12v"].empty())
       map_adc["factor12v"] = "195.7";
-    if (sq->mt_evc_dcdc && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= 13.1f) {
+    if (map["12v.chg.threshold"].empty()) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%.2f", sq->m_12v_chg_threshold);
+      map["12v.chg.threshold"] = buf;
+    }
+    if (sq->mt_evc_dcdc && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= sq->m_12v_chg_threshold) {
       char buf[16];
       snprintf(buf, sizeof(buf), "%.3f", StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f));  // DCDC voltage
       onboard_12v = buf;
@@ -517,6 +550,8 @@ void OvmsVehicleSmartEQ::WebCfgADC(PageEntry_t& p, PageContext_t& c) {
   if (c.method == "POST") {
     if (map_adc["factor12v"].empty())
       map_adc["factor12v"] = "195.7";
+    if (map["12v.chg.threshold"].empty())
+      map["12v.chg.threshold"] = "13.10";
     if (onboard_12v.empty())
       onboard_12v = "12.500";
   }
@@ -536,6 +571,8 @@ void OvmsVehicleSmartEQ::WebCfgADC(PageEntry_t& p, PageContext_t& c) {
   c.fieldset_start("ADC Settings");
   c.input_checkbox("Auto-recalculate ADC factor", "calcADCfactor", strtobool(map["calc.adcfactor"]),
       "<p>Recalculate ADC factor once per 12V charge by DC/DC with CAN 12V measurement value</p>");
+  c.input_slider("12V charge threshold", "chg_threshold_12v", 3, "V", -1, atof(map["12v.chg.threshold"].c_str()), 13.10, 12.70, 14.30, 0.05,
+      "<p>12V voltage threshold to detect active 12V charging and stable DC-DC voltage for ADC calibration (default: 13.10V). Sets <code>[xsq] 12v.chg.threshold</code>.</p>");
   if (!adc_history.empty()) {
     c.input_text("ADC factor history", "adc_history", adc_history.c_str(), "no history",
       "<p>Last 5 values, most recent last</p>");
@@ -616,6 +653,7 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     map["12v.charge"]          = (c.getvar("charge12v") == "yes") ? "yes" : "no";
     map["dcdc.log"]            = (c.getvar("dcdclog") == "yes") ? "yes" : "no";
     map["12v.trickle.charging"]       = c.getvar("trickle_charging");
+    map["12v.chg.threshold"]          = c.getvar("chg_threshold_12v");
     map_veh["12v.ref"]                = c.getvar("ref12V");
     map_veh["12v.alert"]              = c.getvar("alert12V");
     map["12v.trickle.time"]           = c.getvar("trickle_time");
@@ -646,6 +684,7 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     };
 
     if (!validFloat(map["12v.trickle.charging"], 11.20, 12.60, "12V trickle charge threshold")) map["12v.trickle.charging"] = "12.00";
+    if (!validFloat(map["12v.chg.threshold"], 12.70, 14.30, "12V charge threshold")) map["12v.chg.threshold"] = "13.10";
     if (!validFloat(map_veh["12v.ref"], 12.00, 13.05, "12V reference voltage")) map_veh["12v.ref"] = "12.60";
     if (!validFloat(map_veh["12v.alert"], 0.10, 3.00, "12V alert threshold")) map_veh["12v.alert"] = "1.60";
     if (!validFloat(map["12v.trickle.time"], 5, 30, "Trickle charge duration")) map["12v.trickle.time"] = "10";
@@ -711,11 +750,14 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
       sq->m_12v_trickle_park_time = park_duration;
 
       float new_trickle_chg = atof(map["12v.trickle.charging"].c_str());
+      float new_chg_thresh = atof(map["12v.chg.threshold"].c_str());
       float new_ref = atof(map_veh["12v.ref"].c_str());
       float new_alert = atof(map_veh["12v.alert"].c_str());
 
       snprintf(tbuf, sizeof(tbuf), "%.2f", new_trickle_chg);
       map["12v.trickle.charging"] = tbuf;
+      snprintf(tbuf, sizeof(tbuf), "%.2f", new_chg_thresh);
+      map["12v.chg.threshold"] = tbuf;
       map.erase("charge12v.threshold");
 
       snprintf(tbuf, sizeof(tbuf), "%.2f", new_ref);
@@ -726,6 +768,7 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
       MyConfig.SetParamMap("xsq", map);
       MyConfig.SetParamMap("vehicle", map_veh);
       sq->m_12v_trickle_charging = new_trickle_chg;
+      sq->m_12v_chg_threshold = new_chg_thresh;
       sq->m_ref12V = new_ref;
       sq->m_alert12V = new_alert;
 
@@ -757,6 +800,11 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
     map["12v.trickle.park.duration"] = "10";
   if (map["12v.trickle.charging"].empty())
     map["12v.trickle.charging"] = "12.00";
+  if (map["12v.chg.threshold"].empty()) {
+    char tbuf[16];
+    snprintf(tbuf, sizeof(tbuf), "%.2f", sq->m_12v_chg_threshold);
+    map["12v.chg.threshold"] = tbuf;
+  }
   if (map_veh["12v.ref"].empty())
     map_veh["12v.ref"] = "12.60";
   if (map_veh["12v.alert"].empty())
@@ -902,6 +950,9 @@ void OvmsVehicleSmartEQ::WebCfgTrickle(PageEntry_t& p, PageContext_t& c) {
   c.input_slider("Start 12V trickle charge at", "trickle_charging", 3, "V", -1, atof(map["12v.trickle.charging"].c_str()), 12.00, 11.50, 12.50, 0.05,
     "<p>Voltage threshold to initiate 12V trickle charging (default: 12.00V). Sets <code>[xsq] 12v.trickle.charging</code>.</p>"
     "<p>Note: This value must be fallen below for 10 minutes before trickle charging begins.</p>");
+
+  c.input_slider("12V charge threshold", "chg_threshold_12v", 3, "V", -1, atof(map["12v.chg.threshold"].c_str()), 13.10, 12.70, 14.30, 0.05,
+    "<p>12V voltage threshold to detect active 12V charging / DC-DC activity (default: 13.10V). Sets <code>[xsq] 12v.chg.threshold</code>.</p>");
 
   c.input_checkbox("Enable DCDC charging log", "dcdclog", strtobool(map["dcdc.log"]),
     "<p>Opt in to send a DCDC history log record (<code>XSQ-DCDC-charging</code>) every minute while 12V charging is active.</p>");

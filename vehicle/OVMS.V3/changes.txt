@@ -1,6 +1,11 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
+    with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
+    in the ADC (`/xsq/adc`) and Trickle Charge (`/xsq/trickle`) web UI pages.
+  New config:
+    [xsq] 12v.chg.threshold           -- 12V charging detection & ADC calibration voltage threshold (12.70–14.30 V, default: 13.10 V)
 - VW e-Golf: remote climate, charge start / stop and charge current commands run one at a time. A
     command sent while another is still running is refused with an alert on xvg.climate /
     xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
