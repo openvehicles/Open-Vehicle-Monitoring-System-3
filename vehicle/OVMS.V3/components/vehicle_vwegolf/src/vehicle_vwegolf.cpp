@@ -552,30 +552,17 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             tmp_u8 = ((uint8_t)(d[5] & 0xc) >> 2) |
                      0;  // Faktor 1 Offset 0, Minimum 0, Maximum 3 [] Initial 0
             tmp_u8 = (uint8_t)tmp_u8;
-            // Charge port open = cable physically present (ChargeType != 0).
-            // The framework's status display gates on ms_v_door_chargeport — without it,
-            // the "Not charging" fallback always shows regardless of charge_inprogress.
+            // Active HV mode, NOT the cable: 0 idle (also after a finished charge with the cable
+            // still plugged in), 1 AC charging, 2 DC charging, 3 parking climate (also without a
+            // cable). So it only sets the charge type; the charge port comes from the plug status
+            // in d[6] below.
             switch (tmp_u8) {
-                case 0x0: {
-                    // No connector — do not overwrite last known type with "undefined".
-                    // NOTE: CCS DC charging also reads 0 here; the CCS indicator is
-                    // elsewhere in the frame and not yet identified.
-                    StdMetrics.ms_v_door_chargeport->SetValue(false);
-                    break;
-                }
                 case 0x1: {
                     StdMetrics.ms_v_charge_type->SetValue("type2");
-                    StdMetrics.ms_v_door_chargeport->SetValue(true);
                     break;
                 }
                 case 0x2: {
                     StdMetrics.ms_v_charge_type->SetValue("ccs");
-                    StdMetrics.ms_v_door_chargeport->SetValue(true);
-                    break;
-                }
-                case 0x3: {
-                    // Cable connected, charge complete or not needed (e.g. 100% SoC).
-                    StdMetrics.ms_v_door_chargeport->SetValue(true);
                     break;
                 }
                 default:
@@ -651,21 +638,22 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             tmp_u8 = ((uint8_t)(d[6] & 0x30) >> 4) |
                      0;  // Faktor 1 Offset 0, Minimum 0, Maximum 3 [] Initial 0
             tmp_u8 = (uint8_t)tmp_u8;
+            // Plug status: charge port "open" = a cable is plugged in, locked or not. The framework's
+            // status display gates on ms_v_door_chargeport — without it, the "Not charging" fallback
+            // always shows regardless of charge_inprogress.
             switch (tmp_u8) {
                 case 0x0: {
-                    // plug status init
+                    // plug status init (the first 0x594 after a wake): keep the last state
                     break;
                 }
                 case 0x1: {
                     // no plug detected
+                    StdMetrics.ms_v_door_chargeport->SetValue(false);
                     break;
                 }
-                case 0x2: {
-                    // plug detected but not locked
-                    break;
-                }
-                case 0x3: {
-                    // eplug detected and locked
+                case 0x2:    // plug detected but not locked (also while the lock moves)
+                case 0x3: {  // plug detected and locked
+                    StdMetrics.ms_v_door_chargeport->SetValue(true);
                     break;
                 }
             }
