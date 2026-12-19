@@ -52,6 +52,7 @@ xhi.b.range.user                         134.56km                 Current maximu
 xhi.b.soc.bms                            78.5%                    Internal BMS SOC
 xhi.c.state                              128                      Charge state flags
 xhi.e.state                              13                       General/ignition state flags
+xhi.sleep                                no                       Sleep mode active (polling stopped)
 ======================================== ======================== ============================================
 
 
@@ -69,6 +70,11 @@ xhi notify.charge.delay.type2            3              Seconds   … same for A
 xhi range.ideal                          200            km        Ideal range of new battery
 xhi range.user                           200            km        Typical maximum user range (updated automatically)
 xhi range.smoothing                      10                       Number of SOC samples, 10=~5% SOC, 0=disable
+xhi sleep.enable                         yes                      Stop polling while the car is off, see :ref:`ioniqvfl-sleep-mode`
+xhi sleep.v12on                          13.3           V         12V level indicating the car is on or charging
+xhi sleep.v12off                         13.0           V         12V level indicating the DC/DC converter is off
+xhi sleep.v12rise                        0.4            V         12V rise within 60 seconds that also wakes up the polling
+xhi sleep.delay                          120            Seconds   Time below ``sleep.v12off`` before polling is stopped
 xhi tpms.pressure.warn                   230            kPa       Tyre warning at/below this pressure
 xhi tpms.pressure.alert                  220            kPa       Tyre alert at/below this pressure
 xhi tpms.temp.warn                       90             °C        Tyre warning at/above this temperature
@@ -78,6 +84,42 @@ xhi tpms.temp.alert                      100            °C        Tyre alert at
 The web UI features a configuration page for this in the vehicle menu.
 
 .. [1] Setting ``ctp.soclimit`` does not imply an automatic charge stop, there is currently no charge control.
+
+
+.. _ioniqvfl-sleep-mode:
+
+----------
+Sleep Mode
+----------
+
+The module needs to send requests (polls) to the car to get data, as the Ioniq has no CAN
+broadcast traffic on the OBD port. Without sleep mode, the battery status is polled every second
+even while the car is parked, which keeps the car's control units awake and drains the 12V battery.
+
+With sleep mode enabled (default), the module stops all polling while the car is switched off
+and not charging. No CAN frames are sent while sleeping.
+
+The car state is detected from the 12V level: while the car is switched on (READY) or charging,
+the DC/DC converter charges the 12V battery well above 13 V. When parked, the voltage drops
+back to about 12–12.8 V.
+
+- **Sleep:** the 12V level stays below ``sleep.v12off`` for ``sleep.delay`` seconds, the ignition is
+  off and no charge is in progress. The log shows ``SleepGate: SLEEP``.
+- **Wakeup:** the 12V level reaches ``sleep.v12on``, or rises by ``sleep.v12rise`` within 60 seconds,
+  or the ignition is on or a charge is in progress. The log shows ``SleepGate: WAKE``.
+- After a module boot, polling stays active for 120 seconds to detect the vehicle state.
+
+The metric ``xhi.sleep`` shows if the module is currently sleeping. While sleeping, the app shows
+the last known values (SOC etc.).
+
+.. note::
+  Sleep mode depends on a plausible 12V reading. Check ``metrics list v.b.12v`` while the car is
+  READY and while it's parked. If the READY value stays below ``sleep.v12on``, calibrate the 12V
+  measurement (``config set system adc.factor12v …``) or lower the thresholds. The rise detection
+  (``sleep.v12rise``) works independently of the calibration.
+
+To disable sleep mode and poll continuously as before, use ``config set xhi sleep.enable no``
+or uncheck the option on the web configuration page.
 
 
 ----------

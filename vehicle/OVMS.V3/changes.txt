@@ -1,6 +1,20 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Hyundai Ioniq vFL: sleep mode, all polling stops while the car is switched off and not charging,
+    so the OVMS no longer keeps the car's control units awake. The car state is detected from the
+    12V level (the DC/DC converter charges the 12V battery while the car is on or charging).
+    Polling resumes on a 12V level above the wakeup threshold or a quick 12V rise. Enabled by
+    default; to restore continuous polling: config set xhi sleep.enable no
+    Settings are also available on the Features page (Hyundai Ioniq vFL → Features → Sleep Mode).
+  New metric:
+    xhi.sleep                         -- Sleep mode active (polling stopped)
+  New config:
+    [xhi] sleep.enable                -- Stop polling while the car is off (bool, default: yes)
+    [xhi] sleep.v12on                 -- 12V wakeup level (V, default: 13.3)
+    [xhi] sleep.v12off                -- 12V sleep level (V, default: 13.0)
+    [xhi] sleep.v12rise               -- 12V rise within 60 s that wakes up polling (V, default: 0.4)
+    [xhi] sleep.delay                 -- Seconds below the sleep level before polling stops (default: 120)
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
