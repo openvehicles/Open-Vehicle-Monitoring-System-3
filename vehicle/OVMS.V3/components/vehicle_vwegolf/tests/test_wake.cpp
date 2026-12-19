@@ -20,6 +20,7 @@ extern int tests_passed;
 
 static const uint32_t kNmId     = 0x1B00007D;  // spare node 0x7D
 static const uint32_t kBcuSts   = 0x17332510;
+static const uint8_t  kWindows  = bap::egolf::PO2_WINDOW_HEATERS;
 
 static bool same(const uint8_t* a, std::initializer_list<uint8_t> b) {
     size_t i = 0;
@@ -138,6 +139,8 @@ void test_batctrl_nm_reasons() {
         {"charge current -> 84 / 14", [](OvmsVehicleVWeGolf* v) { return v->CommandSetChargeCurrent(16) == Success; }, 0x84, 0x14},
         {"profile list -> 83 / 14", [](OvmsVehicleVWeGolf* v) { return v->test_batctrl().ListProfiles(); }, 0x83, 0x14},
         {"timer list -> 82 / 14", [](OvmsVehicleVWeGolf* v) { return v->test_batctrl().ListTimers(); }, 0x82, 0x14},
+        {"window heating on -> 88 / 24", [](OvmsVehicleVWeGolf* v) { return v->test_batctrl().WindowHeat(true, kWindows); }, 0x88, 0x24},
+        {"window heating off -> 89 / 24", [](OvmsVehicleVWeGolf* v) { return v->test_batctrl().WindowHeat(false, kWindows); }, 0x89, 0x24},
     };
     for (auto& c : cases) {
         auto* v = make_vehicle();

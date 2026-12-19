@@ -24,6 +24,20 @@ Open Vehicle Monitor System v3 - Change log
     xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
     re-arming the car's profile under the running one. A command that times out while the car still
     reports it as processing says so in its failure alert.
+- VW e-Golf: remote window heating as a command of its own, as in the car's own remote control.
+    "xvg windowheat on|off" heats the windscreen and the rear window, also while climate runs.
+    "front" or "rear" switches one window only (experimental). A command is done when the car reports
+    the heater as running (on) or stopped (off). If the heaters are already in the requested state,
+    the command is done at once and OVMS sends nothing to the car. If the car starts only some of the
+    heaters, an info notification on xvg.climate names the others. Climate and charge starts clear the
+    window heating setting in the car's profile 0. The profile 0 setting "frontwindow" ("fw") is
+    removed; use xvg windowheat. If the car accepts a climate, charge or window heating start and then
+    reports it as failed, the command ends at once with "not started by the car". OVMS no longer sends
+    it again until the timeout.
+  New command:
+    xvg windowheat on|off [both|front|rear]           -- remote window heating (default both)
+  Removed command option:
+    xvg charge profile set 0 frontwindow|fw on|off    -- replaced by xvg windowheat
 - Nissan Leaf: lock and unlock check the vehicle PIN (config password/pin), for every model year.
     They are refused when no PIN is set.
 - Nissan Leaf (not ZE1): body commands through the BCM on the CAR bus.
