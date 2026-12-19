@@ -2,7 +2,7 @@ set(srcs)
 set(include_dirs)
 
 if (CONFIG_OVMS_VEHICLE_NISSANLEAF)
-  list(APPEND srcs "src/nl_web.cpp" "src/vehicle_nissanleaf.cpp" )
+  list(APPEND srcs "src/nl_body.cpp" "src/nl_web.cpp" "src/vehicle_nissanleaf.cpp" )
   list(APPEND include_dirs "src")
 endif ()
 

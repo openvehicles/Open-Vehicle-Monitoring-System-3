@@ -99,6 +99,8 @@ sd.mounted                                    The SD card is mounted and ready t
 sd.remove                                     The SD card has just been removed
 sd.unmounted                                  The SD card has completed unmounting
 sd.unmounting                                 The SD card is currently unmounting
+server.v2.app.connected                       One or more remote V2 Apps have connected
+server.v2.app.disconnected                    No remote V2 Apps are currently connected
 server.v2.authenticating                      V2 server connection is authenticating
 server.v2.connected                           V2 server connection established online
 server.v2.connecting                          V2 server connection in progress

@@ -163,6 +163,7 @@ The dedicated web page provides monitoring, settings, and manual controls:
   - *12V Reference Voltage* (``[vehicle] 12v.ref``, 12.20–13.05 V, default: 12.60 V).
   - *12V Alert Threshold* (``[vehicle] 12v.alert``, 0.50–2.50 V, default: 1.60 V).
   - *Start 12V trickle charge at* (``[xsq] 12v.trickle.charging``, 11.50–12.50 V, default: 12.00 V).
+  - *12V charge threshold* (``[xsq] 12v.chg.threshold``, 12.70–14.30 V, default: 13.10 V, also available in ``/xsq/adc``).
   - *Park Time Trickle Charge:*
     - *Trickle after park days* (``[xsq] 12v.trickle.park.days``, 0 = disabled, 1–60 days, default: 0).
     - *Scheduled time* (``[xsq] 12v.trickle.park.time``, local time ``HH:MM``, default: ``12:00``).
@@ -280,6 +281,26 @@ xsq.bms.id.mfr                         BMS Manufacturer Identification Code
 xsq.12v.trickle.count                  12V trickle charge counted in 24h, reset to 0 after 24h. Alert if count == 3 in 24h [count] - persistent
 xsq.12v.undervolt.history              12V undervoltage history vector (<12V>)
 =========================== ==============
+
+------------------------------------------------
+12V charging threshold ([xsq] 12v.chg.threshold):
+------------------------------------------------
+
+The configuration parameter ``[xsq] 12v.chg.threshold`` (default: ``13.10`` V) defines the
+12V voltage threshold used to detect active 12V charging and stable DC-DC converter output:
+
+- **12V charging state detection:** ``Is12VchargeEQ()`` considers 12V charging active when
+  ``v.b.12v.voltage`` or (with active CAN polling) ``v.c.12v.voltage`` reaches or exceeds
+  ``[xsq] 12v.chg.threshold`` (in addition to the CAN 12V charging flag). This state drives
+  ``v.e.charging12v``, ``v.e.aux12v``, DCDC logging, and 12V undervoltage alert handling.
+- **12V ADC calibration:** Automatic ADC factor checks/recalibration, the ``xsq calcadc``
+  shell command, and the ADC web UI pre-fill (``/xsq/adc``) require the CAN/DCDC 12V voltage
+  to be at or above ``[xsq] 12v.chg.threshold`` before accepting it as a stable calibration
+  reference.
+
+The threshold can be configured persistently via the **12V charge threshold** slider (12.70–14.30 V)
+in both **ADC Calc** (``/xsq/adc``) and **12V trickle charge** (``/xsq/trickle``) in the web UI,
+or via ``config set xsq 12v.chg.threshold <V>``.
 
 -------------------------
 Using xsq ddt4all:

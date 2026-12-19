@@ -40,6 +40,13 @@
 #define VWEGOLF_NM_WAKE_NODE       0x7D  // spare node id (verified unused in captures)
 #define VWEGOLF_BATCTRL_WAKE_SECS  20    // max seconds to sustain the NM-wake bridge
 #define VWEGOLF_BATCTRL_RETRY_SECS 2     // backstop: re-send a step only if its reply is lost this long
+// The profile-array replies are slow: the arm write's ack (49 59 bx) took up to 1.35 s on-car,
+// and the 119-byte profile 0 read reply (17 segments at ~50 ms, interleaved with other BCU arrays)
+// took 1.85 s. The 1 Hz backstop counts whole ticks, so a 2 s wait can fire
+// after only ~1 s and re-send under a reply still arriving. Wait longer (effective 2-3 s) for the profile
+// read, the arm ack, and the same write ack a profile edit or a charge current change without a running
+// charge waits for (see Ticker1).
+#define VWEGOLF_BATCTRL_ARRAY_REPLY_SECS 3
 // Lost-reply backstop toggle. 1 = re-send the current step if its reply is lost (robust: replies and
 // frames can be dropped on the comfort bus). 0 = single-shot (send each step once, never re-send),
 // which distinguishes a slow BCU from a bus-swallowed frame.
@@ -89,7 +96,8 @@ class VWeGolfBatteryControl {
 
     // Entry points — each arms the wake bridge and kicks the first wake, then returns immediately
     // (true = request accepted); the sequence runs event-driven as the BCU responds. Only ONE command
-    // runs at a time (see BcOp); on the car climate and charge can be active simultaneously.
+    // runs at a time (see BcOp): a new one is refused (false, with a notification) while another is
+    // still in flight, like the OCU's work queue. On the car climate and charge can be active together.
     bool Climate(bool enable);             // remote pre-heat / pre-cool  (on-car validated)
     bool Charge(bool enable);              // remote charge start / stop  (on-car validated on a 2020 e-Golf.
                                            // The immediate charge trigger has no factory reference — the
@@ -220,6 +228,24 @@ class VWeGolfBatteryControl {
     // Shared entry: reset command state, select the op, kick the wake. enable = on/off for
     // climate/charge (ignored/true for set-current); param = clamped amps for BC_SET_CURRENT.
     bool Begin(BcOp op, bool enable, uint16_t param);
+    // Name of an op / of the in-flight op, for log lines and notifications.
+    static const char* OpName(BcOp op);
+    const char* OpName() const { return OpName(m_op); }
+    // A command is in flight. CP_DONE counts: its outcome (failure alert, list / timer result) is only
+    // published by the next Ticker1, and a new command would overwrite it. A command always holds the wake
+    // bridge until Ticker1 ends it, so a phase left without one can't block later commands.
+    bool Busy() const { return m_phase != CP_IDLE && m_wake_hold > 0; }
+    // Refuse a remote command (climate / charge / charge current) while another is in flight: log + notify
+    // on xvg.climate (climate) or xvg.charge.
+    bool RefuseBusy(BcOp op);
+    // Entry for the remote commands: start it, or while busy, accept a repeat of the very command in flight
+    // without starting it again (e.g. the scheduled climate restart re-sends ON every 10 s until v.e.hvac is
+    // on), and refuse any other one with RefuseBusy().
+    bool StartRemote(BcOp op, bool enable, uint16_t param);
+    // Ops that arm profile 0 and fire the OperationMode trigger, confirmed by the 49 58 echo.
+    bool isTriggerOp() const { return m_op == BC_CLIMATE || m_op == BC_CHARGE; }
+    // The in-flight command fires the trigger: climate / charge, or a charge current change while charging.
+    bool SendsTrigger() const { return isTriggerOp() || (m_op == BC_SET_CURRENT && m_apply); }
 
     // Command progress. The BCU's replies advance it; Ticker1 only holds the wake + backstops.
     enum ClimatePhase : uint8_t {
@@ -240,7 +266,10 @@ class VWeGolfBatteryControl {
     bool TxFrame(const uint8_t* frame, uint8_t dlc);  // one BAP frame -> BCU command id (0x17332501)
     bool SendHandshake();   // channel-open GETs "19 42" + "19 41"
     bool SendProfileGet();  // GET ProfilesArray "19 59" (reply drives the arm)
-    bool SendArm();         // RA0 read-modify-write: arm the global profile 0 for climate
+    bool SendArm();         // RA0 read-modify-write: arm the global profile 0 for the in-flight op
+    // Log-only check of a pos-0 record (RA0 / RA6) the BCU reports to OVMS while a trigger op is in flight,
+    // against what SendArm() wrote. Never gates the trigger: the arm echo itself carries no record.
+    void LogArmedProfile(const bap::Element& el);
     bool SendTrigger(bool on);  // OperationMode immediate "29 58 00 <flag>"
     bool SendProfileSetWrite();  // BC_PROFILE_SET: apply m_prof_edit onto m_prof_base and write it back
 
@@ -390,6 +419,8 @@ class VWeGolfBatteryControl {
     ClimatePhase m_phase       = CP_IDLE;
     BcOp    m_op            = BC_CLIMATE;  // which operation the in-flight command performs
     uint8_t m_param         = 0;      // BC_SET_CURRENT: clamped charge-current limit (amps)
+    uint8_t m_armed_op     = 0;      // operation / operation2 profile 0 holds after SendArm() (written
+    uint8_t m_armed_op2     = 0;      // or already there), for LogArmedProfile()
     bool    m_enable        = false;  // requested on/off for the in-flight command
     bool    m_bcu_seen      = false;  // BCU (0x17332510) heard since this command's wake
     bool    m_have_profile0 = false;  // global profile 0 read back this command cycle (the arm gate)
@@ -397,6 +428,7 @@ class VWeGolfBatteryControl {
     bool    m_apply         = false;  // BC_SET_CURRENT while charging: re-fire the start after the write
                                       // so the RUNNING charge picks up the new current (else it ignores it)
     bool    m_confirmed     = false;  // BCU echoed "49 58 <flag>" matching the request
+    bool    m_processing    = false;  // BCU sent Processing "39 58" for our trigger (CP_CONFIRM)
     bool    m_error         = false;  // BCU returned a BAP ERROR response to the request
     int16_t m_error_code    = -1;     // that error's code (first body byte), -1 = none sent
     bool    m_tx_fail       = false;  // a CAN write failed and the BCU was never heard
