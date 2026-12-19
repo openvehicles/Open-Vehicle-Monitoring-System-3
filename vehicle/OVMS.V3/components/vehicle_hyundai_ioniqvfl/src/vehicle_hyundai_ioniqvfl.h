@@ -48,6 +48,7 @@ class OvmsVehicleHyundaiVFL : public OvmsVehicle
     void MetricModified(OvmsMetric* metric) override;
 
   protected:
+    void Ticker1(uint32_t ticker) override;
     void Ticker60(uint32_t ticker);
 
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
@@ -101,6 +102,23 @@ class OvmsVehicleHyundaiVFL : public OvmsVehicle
 
     // Charge phase detection:
     float               m_charge_lastsoc = 0;
+
+    // Sleep mode: stop polling while the car is off (12V not charged by LDC):
+    void UpdateSleepGate();
+    void SleepEnter(float v12);
+    void SleepLeave(float v12, const char *reason);
+    bool                m_cfg_sleep_enable = true;
+    float               m_cfg_sleep_v12on = 13.3;     // V: LDC active => car awake
+    float               m_cfg_sleep_v12off = 13.0;    // V: LDC inactive
+    float               m_cfg_sleep_v12rise = 0.4;    // V: rise within window => wake
+    int                 m_cfg_sleep_delay = 120;      // s: low voltage time before sleep
+    bool                m_sleeping = false;
+    bool                m_v12_high = false;
+    uint32_t            m_v12_low_since = 0;
+    float               m_v12_min = 99;
+    uint32_t            m_v12_min_time = 0;
+    uint32_t            m_wake_until = 0;
+    OvmsMetricBool      *m_xhi_sleep = NULL;
 };
 
 #endif // __VEHICLE_HYUNDAI_IONIQVFL_H__
