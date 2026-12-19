@@ -160,6 +160,9 @@ Furthermore to make it compatible with climate control:
 * When climate control is started while charging you have to turn off climate control first before you can stop charging
 * Enabling climate control while plugged in will cause the car to start charging again
 * To avoid climate preconditioning from starting when using the charge start command while unplugged the flag "climatise on battery" is cleared
+* Climate, charge start / stop and charge current commands run one at a time, as each one goes through the same
+  profile in the car. A command sent while another is still running (usually a few seconds) is refused with an
+  alert, e.g. "Charge refused: a Climate command is still running — try again shortly"
 
 Charge current limit accepts any whole amp value from 2A to 32A (32A = Max). The car's own screen only
 offers 5A, 10A, 13A and Max and shows any other value as 10A (display only); the car charges with the

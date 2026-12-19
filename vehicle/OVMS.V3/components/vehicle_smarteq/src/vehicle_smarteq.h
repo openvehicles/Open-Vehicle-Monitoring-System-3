@@ -248,9 +248,11 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool canCANbusActive() { return !m_disable_write_alert && ((m_enable_write) ||
                                      (m_enable_write_caron && (IsOnEQ() || IsChargingEQ())) || 
                                      (m_enable_write_caroff && !IsOnEQ()) ); }
-    bool Is12VchargeEQ() { return StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f) >= 13.1f || 
-                                  (m_can_active && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= 13.1f ) || 
-                                  (m_can_active && can_charging12v); }
+    bool Is12VchargeEQ() {
+      return StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f) >= m_12v_chg_threshold ||
+             (m_can_active && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= m_12v_chg_threshold) ||
+             (m_can_active && can_charging12v);
+    }
 
   // =========================================================================
   // protected
@@ -486,6 +488,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     int m_12v_trickle_park_min = 0;         // scheduled minute (0..59) for park-time 12V trickle charge
     int m_12v_trickle_park_time = 10;       // park-time 12V trickle charge duration in minutes (5..30)
     float m_12v_trickle_charging = 12.0f;   // threshold voltage for 12V trickle charge starting (default: 12.0V)
+    float m_12v_chg_threshold = 13.1f;      // threshold voltage for 12V charging detection and ADC calibration (default: 13.1V)
     float m_front_pressure = 225.0f;        // Front Tire Pressure
     float m_rear_pressure = 255.0f;         // Rear Tire Pressure
     float m_pressure_warning = 40.0f;       // Pressure Warning

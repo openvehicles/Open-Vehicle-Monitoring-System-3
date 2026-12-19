@@ -929,7 +929,7 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
         case 0x32A:  // LH_EPS_01: steering
         {
             // d[5] bits 1-2: steering side. 1 = left-hand drive (seen on-car), 2 = right-hand drive (OEM
-            // OCU firmware; confirmed on a UK RHD car 2026-11-25: the driver's window showed as fr). Other
+            // OCU firmware; confirmed on a UK RHD car: the driver's window showed as fr). Other
             // values keep the last known side.
             if (p_frame->FIR.B.DLC < 6) break;
             const uint8_t side = (d[5] >> 1) & 0x3;
@@ -978,7 +978,7 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
 
 // v.e.locked: the locking mode (0x583 d[7]) is locked and every door reports itself locked. On a car
 // locked from inside, pulling a door's inside handle unlocks only that door while the mode stays
-// locked (on-car 2026-11-22); the mode alone would then still read "locked".
+// locked (seen on the car); the mode alone would then still read "locked".
 void OvmsVehicleVWeGolf::UpdateLocked() {
     if (m_lock_mode < 0) return;
     bool locked = m_lock_mode == 1;
@@ -1239,6 +1239,13 @@ void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool enable) {
     // Delegated to the self-contained BatteryControl controller (vehicle_vwegolf_bat_ctrl.cpp):
     // spare-node NM wake + BAP command over KCAN, independent of the OCU 0x5A7 heartbeat.
+    if (!enable) {
+        // Stop the scheduled climate restart, as OvmsVehicle::CommandClimateControl does (this override
+        // replaces it): otherwise the restart switches climate back on within 10 s. Also when the OFF
+        // itself is refused as busy, so the restart doesn't keep switching it on.
+        m_climate_restart = false;
+        m_climate_restart_ticker = 0;
+    }
     return m_batctrl.Climate(enable) ? Success : Fail;
 }
 

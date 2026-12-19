@@ -4,7 +4,7 @@ OVMS Home Assistant Integration
 Overview
 --------
 
-The Open Vehicle Monitoring System (OVMS) integration for Home Assistant connects your electric vehicle to your smart home via MQTT, creating a seamless monitoring and control experience. This integration automatically discovers all vehicle metrics published by your OVMS module and creates appropriate entities in Home Assistant.
+The Open Vehicle Monitoring System (OVMS) integration for Home Assistant connects your electric vehicle to your smart home via MQTT, creating a seamless monitoring and control experience. This integration creates Home Assistant entities for the vehicle metrics your OVMS module publishes, as they arrive.
 
 Features
 --------
@@ -26,7 +26,7 @@ The integration operates through these components:
 3. The integration automatically:
 
    * Transforms MQTT messages into appropriate Home Assistant entities
-   * Creates sensors, binary sensors, device trackers, and switches
+   * Creates sensors, binary sensors, switches, locks and a device tracker
    * Categorizes entities by function (battery, climate, etc.)
    * Maintains real-time state based on MQTT updates
    * Provides services for sending commands back to your vehicle
@@ -79,25 +79,24 @@ Optimization Tips
 
 To reduce data usage:
 
-* **Don't use the V3 (MQTT) protocol if data usage is a concern**. MQTT needs significantly more bandwidth than the MP protocol used by V2.
+* **MQTT (server V3) needs significantly more bandwidth than the MP protocol used by V2.** This integration needs V3, so if data usage is a concern, tune V3 as described below.
 * Don't activate the App's background service mode (currently only applies to Android).
 * Don't activate GPS Streaming Mode (feature #8).
-* Reduce the general update intervals (web UI: Config → Server V2/V3).
+* Use longer update intervals (web UI: Config → Server V2/V3). They are the seconds between updates, so a higher value sends less.
 
 For MQTT-specific optimization:
 
 * Configure appropriate update intervals in your OVMS module
-* Use QoS level 0 for non-critical metrics
-* Use QoS level 1 for commands.
-* Consider disabling metrics you don't need in your OVMS configuration
+* The module publishes metrics with QoS 0. The integration's QoS setting (default 1) applies to its own subscriptions and commands.
+* Leave out metrics you don't need with the module's ``server.v3`` settings ``metrics.include`` and ``metrics.exclude``
 * For large deployments, use a dedicated MQTT broker with optimized settings
 
-Prerequisites for using the Home Assistant HACS integration
------------------------------------------------------------
+Prerequisites
+-------------
 
-* Home Assistant (2025.2.5 or newer)
-* MQTT integration configured in Home Assistant, or any external MQTT Broker that supports MQTTv3.1 (or newer). EMQX are confirmed to be working well.
-* OVMS module with firmware 3.3.001 or newer recommended
+* Home Assistant 2026.8.0 or newer
+* An MQTT broker that supports MQTT 5, such as Mosquitto or EMQX, and that both the module and Home Assistant can reach. The integration connects to it itself, with the details you enter during setup.
+* OVMS module firmware 3.3.004 or newer recommended: from that version the module tells the integration each metric's unit
 * OVMS Server V3 enabled
 
 Installation
@@ -115,71 +114,55 @@ In your OVMS web UI:
 2. Configure the following settings::
 
       Server: Your MQTT broker address
-      Port: 1883 (mqtt://), 8083 (ws://), 8883 (mqtts://), or 8084 (wss://)
+      Port: 1883, or 8883 with TLS
       Username/Password: If required by your broker
-      Topic Prefix: ovms (default, can be customized)
-      Enable Auto-Start: YES
+      Topic Prefix: leave empty for the default, ovms/<username>/<vehicle id>/
 
-3. Save your configuration
+3. Save your configuration and start the server. To start it with the module, tick **Start server V3** under **Config → Autostart**.
+
+The module connects with plain MQTT or MQTT over TLS, not over WebSockets. A topic prefix you enter replaces the whole default: ``ovms`` would give topics such as ``ovmsmetric/v/b/soc``. If you set one, end it with ``/`` and choose a matching topic structure in the integration.
 
 2. Configure MQTT Broker Permissions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Ensure your MQTT broker permits these operations::
+The module and Home Assistant both publish and subscribe under the vehicle's topics: metrics, commands, command responses and metric requests. If your broker has access control, give both users read and write access to::
 
-   Subscribe Permissions:
-   - ovms/# (For all OVMS topics)
-   - homeassistant/# (For testing connection)
+   ovms/<username>/<vehicle id>/#
 
-   Publish Permissions:
-   - ovms/+/+/client/rr/command/# (For sending commands)
-   - ovms/+/+/status (For publishing status)
+With a topic prefix of your own, give access to that prefix followed by ``#`` instead. Home Assistant also needs read and write access to ``homeassistant/#`` for the connection test during setup.
 
-3. Install the HACS Integration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+3. Install the Integration
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-HACS Installation (Recommended)
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Marketplace Installation (Recommended)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-1. In Home Assistant, go to **HACS → Integrations**
-2. Click on **+ Explore & Download Repositories**
-3. Search for **OVMS Home Assistant**
-4. Install the integration
-5. Restart Home Assistant
-
-Adding the HACS integration as a Custom Repository
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-If the integration is not available in the HACS store:
-
-1. In Home Assistant, go to **HACS → Integrations**
-2. Click the three dots in the upper right corner
-3. Select **Custom repositories**
-4. Enter the following information:
-   
-   * Repository URL: ``https://github.com/enoch85/ovms-home-assistant``
-   * Category: **Integration**
-   
-5. Click **Add**
-6. The OVMS integration will now appear in your HACS Integrations list
-7. Click on it and select **Download**
-8. Restart Home Assistant after installation
-
-Manual Installation of the HACS integration
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-1. Download the repository as a ZIP file
-2. Extract it and copy the ``custom_components/ovms`` folder to your Home Assistant's ``custom_components`` directory
+1. In Home Assistant 2026.11 or newer, go to **Settings → Marketplace** and search for **OVMS Home Assistant**. On older versions, search for it in **HACS** instead.
+2. Download the integration
 3. Restart Home Assistant
 
-4. Set Up the HACS Integration
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Manual Installation
+^^^^^^^^^^^^^^^^^^^
+
+1. Download ``ovms.zip`` from the latest release at https://github.com/enoch85/ovms-home-assistant/releases
+2. Extract it and copy its ``ovms`` folder into the ``custom_components`` folder of your Home Assistant configuration
+3. Restart Home Assistant
+
+4. Set Up the Integration
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 1. In Home Assistant, go to **Settings → Devices & Services → Integrations**
 2. Click on **+ Add integration** and search for **OVMS**
-3. Enter MQTT broker details and connection information
-4. Configure topic structure to match your OVMS settings
-5. Select your vehicle ID when prompted
+3. Enter the broker's address and your broker username and password. Leave the port empty to let the integration find it.
+4. Choose the topic structure that matches the module (the default fits a module with an empty topic prefix), and enter the module's server username as **MQTT Username in Topic**
+5. Enter the vehicle ID, as set under **Config → Vehicle** on the module. The integration suggests the ones it found.
+
+Dashboard
+---------
+
+.. image:: homeassistant-dashboard.jpg
+
+`Dashboard examples <https://github.com/enoch85/ovms-home-assistant/blob/main/custom-cards/dashboard.md>`_ for any car, each card with its YAML: the car with its battery, range and tire pressures, a map with the last day's trail, and `ApexCharts Card <https://github.com/RomRider/apexcharts-card>`_ charts of the battery and range, charging and the electricity price, the tire pressures and every cell.
 
 Available Services
 ------------------
@@ -191,6 +174,8 @@ The integration provides several services to control your vehicle:
 * **ovms.control_climate**: Control the vehicle's climate system
 * **ovms.control_charging**: Control the vehicle's charging functions
 
+Further actions are ``ovms.homelink``, ``ovms.climate_schedule``, ``ovms.tpms_map``, ``ovms.aux_monitor`` and ``ovms.refresh_metrics``. What each command does depends on what your vehicle supports.
+
 MQTT Topic Structure
 --------------------
 
@@ -200,6 +185,8 @@ The integration supports these MQTT topic structures:
 * Alternative: ``ovms/client/vehicle_id/...``
 * Simple: ``ovms/vehicle_id/...``
 * Custom: Define your own structure with placeholders
+
+With an empty topic prefix, the module uses the default structure.
 
 Secure MQTT with TLS
 --------------------
@@ -227,6 +214,8 @@ In the OVMS web UI:
 4. Configure authentication if required
 5. Save and restart the MQTT service
 
+Home Assistant checks the broker's certificate as well. If your broker uses a certificate from a private CA, either make Home Assistant trust that CA, or turn off **Verify SSL/TLS Certificate** when you set up the integration. Locking and unlocking from Home Assistant needs TLS with a verified certificate: over plain MQTT, or with that check turned off, the lock entity refuses both and the integration offers no stored PIN.
+
 Troubleshooting
 ---------------
 
@@ -244,6 +233,7 @@ If no entities are created:
    *Warning! The debug output is substantial. It may fill your disk if you are not careful, don't leave it turned on.*
 
 4. Verify ACL permissions in your MQTT broker
+5. Run the ``ovms.refresh_metrics`` action to ask the module to send all its metrics again
 
 Additional Resources
 --------------------
@@ -251,15 +241,15 @@ Additional Resources
 For advanced usage, dashboard examples, and technical details, refer to the full documentation at:
 https://github.com/enoch85/ovms-home-assistant
 
-Manual Configuration (non HACS)
--------------------------------
+Manual Configuration (without the integration)
+----------------------------------------------
 
 As an alternative to using the integration, you can manually configure Home Assistant to work with OVMS using MQTT sensors defined in your configuration.yaml file. This approach gives you more control over which metrics are tracked and how they are displayed.
 
 1. Setup MQTT Broker Connection
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-This can be either an external broker or the built-in MQTT broker in Home Assistant.
+Set up Home Assistant's MQTT integration with your broker, for example Mosquitto.
 
 2. Configure OVMS
 ~~~~~~~~~~~~~~~~~
@@ -274,27 +264,28 @@ Add MQTT sensors to your configuration.yaml file. Example sensors::
    mqtt:
      binary_sensor:
        - name: "OVMS 12V Battery Alert"
-         state_topic: "ovms/CAR/UNIQUEID/metric/v/b/12v/voltage/alert"
+         state_topic: "ovms/USERNAME/VEHICLEID/metric/v/b/12v/voltage/alert"
+         payload_on: "yes"
+         payload_off: "no"
          icon: mdi:car-battery
      sensor:
        - name: "OVMS GPS Latitude"
-         state_topic: "ovms/CAR/UNIQUEID/metric/v/p/latitude"
+         state_topic: "ovms/USERNAME/VEHICLEID/metric/v/p/latitude"
          icon: mdi:latitude
        - name: "OVMS GPS Longitude"
-         state_topic: "ovms/CAR/UNIQUEID/metric/v/p/longitude"
+         state_topic: "ovms/USERNAME/VEHICLEID/metric/v/p/longitude"
          icon: mdi:longitude
-       - name: "OVMS GPS Signal Strength"
-         state_topic: "ovms/CAR/UNIQUEID/metric/v/p/gpssq"
-         device_class: signal_strength
+       - name: "OVMS GPS Signal Quality"
+         state_topic: "ovms/USERNAME/VEHICLEID/metric/v/p/gpssq"
          unit_of_measurement: '%'
        - name: "OVMS GPS Time Updated"
-         state_topic: "ovms/CAR/UNIQUEID/metric/v/p/gpstime"
-         value_template: '{{ value_json | timestamp_local }}'
+         state_topic: "ovms/USERNAME/VEHICLEID/metric/v/p/gpstime"
+         value_template: "{{ as_datetime(value | replace(' UTC', '+00:00')) }}"
          device_class: timestamp
        - name: "OVMS 12V Battery"
-         state_topic: "ovms/CAR/UNIQUEID/metric/v/b/12v/voltage"
+         state_topic: "ovms/USERNAME/VEHICLEID/metric/v/b/12v/voltage"
          value_template: '{{ value | round(1) }}'
          icon: mdi:car-battery
          unit_of_measurement: 'V'
 
-Replace "CAR/UNIQUEID" with your actual vehicle identifier. Add additional sensors based on the metrics available from your vehicle.
+Replace ``USERNAME`` with the module's server username and ``VEHICLEID`` with its vehicle ID. The GPS time template works when the module's time zone is UTC. Add additional sensors based on the metrics available from your vehicle.
