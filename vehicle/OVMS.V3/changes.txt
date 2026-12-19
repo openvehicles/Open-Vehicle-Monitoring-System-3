@@ -6,6 +6,20 @@ Open Vehicle Monitor System v3 - Change log
     xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
     re-arming the car's profile under the running one. A command that times out while the car still
     reports it as processing says so in its failure alert.
+- Nissan Leaf: lock and unlock check the vehicle PIN (config password/pin), for every model year.
+    They are refused when no PIN is set.
+- Nissan Leaf (not ZE1): body commands through the BCM on the CAR bus.
+    Lock and unlock use them with the model year set to 2013, 2014 or 2015.
+  New commands:
+    xnl chargeport                     -- Open the charge port lid
+    xnl horn                           -- Sound the horn
+    xnl flash                          -- Flash the exterior lights
+    xnl buzzer                         -- Sound the key warning buzzer
+  New config:
+    [xnl] control.enabled (bool, default no) -- Master switch for the body commands
+  New notification:
+    [alert] v-nissanleaf.lock.status   -- Lock or unlock not confirmed by the lock state (0x60d),
+                                          or alarm still armed after an unlock
 - VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
     failure alert and the log, e.g. "rejected by the battery control unit: start refused, charge
     plug not locked (error 0x42)" for a charge start with the cable unplugged or not locked; codes
