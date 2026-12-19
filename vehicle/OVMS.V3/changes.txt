@@ -1,6 +1,12 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Server V2 (MP):
+    - Emit V2-specific app connection events alongside `app.connected`/`app.disconnected`.and listen
+      only to `server.v2.app.*` so V3 app connects do not trigger V2 metric transmissions.
+  New events:
+    server.v2.app.connected          -- one or more remote V2 apps have connected
+    server.v2.app.disconnected       -- no remote V2 apps are currently connected
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders

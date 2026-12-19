@@ -48,6 +48,9 @@ static const char *TAG = "ovms-server-v2";
 #include "ovms_boot.h"
 #include <iomanip>  // für std::fixed, std::setprecision
 #include <cmath>    // für std::isnan
+#include <lwip/sockets.h>
+#include <lwip/inet.h>
+#include <netdb.h>
 #if CONFIG_MG_ENABLE_SSL
 #include "ovms_tls.h"
 #endif
@@ -184,7 +187,7 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
 #ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
     case MG_EV_POLL:
       {
-      if (MyOvmsServerV2)
+      if (MyOvmsServerV2 && MyOvmsServerV2->m_mgconn == nc)
         {
         // Check for completed async Javascript jobs:
         MyOvmsServerV2->CheckDuktapeJobsCompleted();
@@ -196,38 +199,38 @@ static void OvmsServerV2MongooseCallback(struct mg_connection *nc, int ev, void 
       {
       int *success = (int*)p;
       ESP_LOGD(TAG, "OvmsServerV2MongooseCallback(MG_EV_CONNECT=%d)",*success);
+      if (!MyOvmsServerV2 || MyOvmsServerV2->m_mgconn != nc)
+        {
+        ESP_LOGD(TAG, "Canceling stale connection");
+        nc->flags |= MG_F_CLOSE_IMMEDIATELY;
+        break;
+        }
       if (*success == 0)
         {
         // Successful connection
         ESP_LOGI(TAG, "Connection successful");
-        if (MyOvmsServerV2)
-          {
-          MyOvmsServerV2->SendLogin(nc);
-          }
+        MyOvmsServerV2->SendLogin(nc);
         }
       else
         {
         // Connection failed
         ESP_LOGW(TAG, "Connection failed");
-        if (MyOvmsServerV2)
-          {
-          MyOvmsServerV2->m_mgconn = NULL;
-          MyOvmsServerV2->SetStatus("Error: Connection failed", true, OvmsServerV2::WaitReconnect);
-          MyOvmsServerV2->m_connretry = 60;
-          }
+        MyOvmsServerV2->m_mgconn = NULL;
+        MyOvmsServerV2->SetStatus("Error: Connection failed", true, OvmsServerV2::WaitReconnect);
+        MyOvmsServerV2->m_connretry = 60;
         }
       }
       break;
     case MG_EV_CLOSE:
       ESP_LOGD(TAG, "OvmsServerV2MongooseCallback(MG_EV_CLOSE)");
-      if (MyOvmsServerV2)
+      if (MyOvmsServerV2 && MyOvmsServerV2->m_mgconn == nc)
         {
         MyOvmsServerV2->HandleClose(nc);
         }
       break;
     case MG_EV_RECV:
       ESP_LOGV(TAG, "OvmsServerV2MongooseCallback(MG_EV_RECV)");
-      if (MyOvmsServerV2)
+      if (MyOvmsServerV2 && MyOvmsServerV2->m_mgconn == nc)
         {
         size_t read = MyOvmsServerV2->IncomingData((uint8_t*)nc->recv_mbuf.buf, nc->recv_mbuf.len);
         mbuf_remove(&nc->recv_mbuf, read);
@@ -401,9 +404,15 @@ void OvmsServerV2::ProcessServerMsg()
         m_lasttx = 0; // A peer has connected, so force a transmission of status messages
         }
       if ((nc == 0)&&(m_peers != 0))
+        {
+        MyEvents.SignalEvent("server.v2.app.disconnected",NULL);
         MyEvents.SignalEvent("app.disconnected",NULL);
+        }
       else if (nc > 0)
+        {
+        MyEvents.SignalEvent("server.v2.app.connected",NULL);
         MyEvents.SignalEvent("app.connected",NULL);
+        }
       m_peers = nc;
       break;
       }
@@ -956,6 +965,16 @@ void OvmsServerV2::SetStatus(const char* status, bool fault, State newstate)
 
 void OvmsServerV2::Connect()
   {
+  if (!MyNetManager.m_connected_any || !MyNetManager.m_has_ip)
+    {
+    SetStatus("Waiting for network connectivity", false, WaitNetwork);
+    m_connretry = 0;
+    return;
+    }
+
+  if (m_mgconn)
+    Disconnect();
+
   m_vehicleid = MyConfig.GetParamValue("vehicle", "id");
   m_server = MyConfig.GetParamValue("server.v2", "server");
   m_password = MyConfig.GetParamValue("password","server.v2");
@@ -964,9 +983,6 @@ void OvmsServerV2::Connect()
   m_paranoid = MyConfig.GetParamValueBool("server.v2", "paranoid",false);
 
   if (m_port.empty()) m_port = (m_tls)?"6870":"6867";
-  std::string address(m_server);
-  address.append(":");
-  address.append(m_port);
 
   ESP_LOGI(TAG, "Connection is %s:%s %s",
     m_server.c_str(), m_port.c_str(),
@@ -992,6 +1008,39 @@ void OvmsServerV2::Connect()
     }
 
   SetStatus("Connecting...", false, Connecting);
+
+  std::string host = m_server;
+  if (m_server.find(':') == std::string::npos)
+    {
+    struct in_addr addr4;
+    if (inet_aton(m_server.c_str(), &addr4) == 0)
+      {
+      struct addrinfo hints, *res = NULL;
+      memset(&hints, 0, sizeof(hints));
+      hints.ai_family = AF_INET;
+      hints.ai_socktype = SOCK_STREAM;
+      if (getaddrinfo(m_server.c_str(), NULL, &hints, &res) == 0 && res != NULL)
+        {
+        struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+        char ipbuf[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf)))
+          host = ipbuf;
+        freeaddrinfo(res);
+        }
+      else
+        {
+        if (res) freeaddrinfo(res);
+        ESP_LOGE(TAG, "DNS lookup failed for %s", m_server.c_str());
+        SetStatus("Error: DNS lookup failed", true, WaitReconnect);
+        m_connretry = 30;
+        return;
+        }
+      }
+    }
+  std::string address(host);
+  address.append(":");
+  address.append(m_port);
+
   auto mglock = MongooseLock();
   struct mg_mgr* mgr = MyNetManager.GetMongooseMgr();
   if (!mgr)
@@ -1151,6 +1200,13 @@ void OvmsServerV2::HandleClose(struct mg_connection *nc)
     // Unscheduled connection drop from any other state, not already waiting to reconnect:
     SetStatus("Connection lost, reconnecting", true, OvmsServerV2::WaitReconnect);
     Reconnect(10);
+    }
+  else
+    {
+    m_mgconn = NULL;
+    m_buffer->EmptyAll();
+    if (m_connretry == 0)
+      m_connretry = 10;
     }
   }
 
@@ -2295,10 +2351,10 @@ void OvmsServerV2::ConfigChanged(OvmsConfigParam* param)
 void OvmsServerV2::NetUp(std::string event, void* data)
   {
   // workaround for wifi AP mode startup (manager up before interface)
-  if ((m_mgconn == NULL) && MyNetManager.MongooseRunning() && (m_connretry >= 0))
+  if ((m_mgconn == NULL) && MyNetManager.MongooseRunning() && MyNetManager.m_connected_any && (m_connretry == 0))
     {
     SetStatus("Network is up, so attempt network connection", false, ConnectWait);
-    m_connretry = 2;
+    m_connretry = 5;
     }
   }
 
@@ -2311,16 +2367,16 @@ void OvmsServerV2::NetReconfigured(std::string event, void* data)
   if (m_connretry >= 0)
     {
     SetStatus("Network was reconfigured: disconnect and reconnect", false, ConnectWait);
-    Reconnect(3);
+    Reconnect(5);
     }
   }
 
 void OvmsServerV2::NetmanInit(std::string event, void* data)
   {
-  if ((m_mgconn == NULL) && (MyNetManager.m_connected_any) && (m_connretry >= 0))
+  if ((m_mgconn == NULL) && (MyNetManager.m_connected_any) && (m_connretry == 0))
     {
     SetStatus("Network is up, so attempt network connection", false, ConnectWait);
-    m_connretry = 2;
+    m_connretry = 5;
     }
   }
 
@@ -2363,10 +2419,20 @@ void OvmsServerV2::LivenessCheck()
       }
     else if ((m_liveness_enabled || connected) && silence >= rxtimeout)
       {
-      ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
-      SetStatus("Restarting network", false, WaitNetwork);
-      Disconnect();
-      MyNetManager.RestartNetwork();
+      if (StandardMetrics.ms_s_v3_connected->AsBool())
+        {
+        ESP_LOGW(TAG, "Detected stale V2 connection (issue #241), V3 still online -> reconnecting V2");
+        SetStatus("Liveness timeout, reconnecting", true, WaitReconnect);
+        Reconnect(30);
+        m_last_rx = now;
+        }
+      else
+        {
+        ESP_LOGW(TAG, "Detected stale connection (issue #241), restarting network");
+        SetStatus("Restarting network", false, WaitNetwork);
+        Disconnect();
+        MyNetManager.RestartNetwork();
+        }
       return;
       }
     }
@@ -2399,23 +2465,37 @@ void OvmsServerV2::LivenessCheck()
 
 void OvmsServerV2::Ticker1(std::string event, void* data)
   {
-  if (m_connretry > 0)
+  if (!MyNetManager.m_connected_any || !MyNetManager.m_has_ip)
     {
-    if (MyNetManager.m_connected_any)
+    if (m_mgconn)
+      Disconnect();
+    if ((m_state != WaitNetwork) && (m_connretry >= 0))
       {
-      m_connretry--;
-      if (m_connretry == 0)
+      m_connretry = 0;
+      SetStatus("Server is ready to start", false, WaitNetwork);
+      }
+    }
+  else if (m_connretry > 0)
+    {
+    m_connretry--;
+    if (m_connretry == 0)
+      {
+      if (m_mgconn)
         {
-        if (m_mgconn) Disconnect(); // Disconnect first (timeout)
+        ESP_LOGW(TAG, "Connection timeout, reconnecting");
+        SetStatus("Connection timeout, reconnecting", true, WaitReconnect);
+        Reconnect(10);
+        }
+      else
+        {
         Connect(); // Kick off the connection
         }
       }
     }
-
-  if ((!MyNetManager.m_connected_any) && (m_state != WaitNetwork) && (m_connretry >= 0))
+  else if ((m_mgconn == NULL) && (m_connretry == 0) && MyNetManager.MongooseRunning())
     {
-    m_connretry = 0;
-    SetStatus("Server is ready to start", false, WaitNetwork);
+    SetStatus("Network is up, so attempt network connection", false, ConnectWait);
+    m_connretry = 5;
     }
 
   LivenessCheck();
