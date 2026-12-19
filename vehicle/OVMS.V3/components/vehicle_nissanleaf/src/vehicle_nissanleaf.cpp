@@ -346,11 +346,11 @@ void OvmsVehicleNissanLeaf::SetCan2Mcp2515Filter(canbus* bus, bool enable)
       cfg.filter[0].b.sid = 0x355;  // covers 0x355 and 0x385
       cfg.filter[1].b.sid = 0x5a9;  // covers 0x5a9 and 0x5b9
 
-      // Mask 1 / filters 2-5: exact 11-bit ID match.
-      cfg.mask[1].b.sid = 0x7FF;
+      // Mask 1 / filters 2-5: bits 9,8 don't-care.
+      cfg.mask[1].b.sid = 0x4FF;
       cfg.filter[2].b.sid = 0x421;
       cfg.filter[3].b.sid = 0x5c5;
-      cfg.filter[4].b.sid = 0x60d;
+      cfg.filter[4].b.sid = 0x60d;  // covers 0x60d and 0x50d (ready lamp)
       cfg.filter[5].b.sid = 0x79a;
       }
     else
@@ -2086,8 +2086,8 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         }
       break;
     case 0x50d:
-      // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars.
-      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+      // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars and ZE1.
+      if (cfg_ze1 || MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
         {
         bool ready = (d[2] >> 6) == 2;
         if (ready != m_ready)
