@@ -112,6 +112,7 @@ inline uint8_t clampMaxCurrent(uint16_t amps) {
 enum ProfileOperation2 : uint8_t {
   PO2_WINDOW_HEATER_FRONT = 0x01,
   PO2_WINDOW_HEATER_REAR  = 0x02,
+  PO2_WINDOW_HEATERS      = PO2_WINDOW_HEATER_FRONT | PO2_WINDOW_HEATER_REAR,
   PO2_PARK_HEATER         = 0x04,
   PO2_PARK_HEATER_AUTO    = 0x08,
 };
@@ -291,8 +292,10 @@ inline bool decodePowerProviderRA2(const uint8_t* rec, uint16_t len, PowerProvid
 // {0x00, bitmap} is superseded.) Only profile 0 is proven on the wire, so only the
 // global start/stop is exposed, plus a raw builder.
 //
-// The trigger always acts on what profile 0 is armed for: cabin climate (op 0x06)
-// or charge (op 0x01).
+// The trigger always acts on what profile 0 is armed for: cabin climate (op 0x06,
+// op2 0x00), window heating (op 0x04, op2 0x03) or charge (op 0x01). The OCU runs
+// climate and window heating as separate arm + trigger sequences and never sends
+// both in one profile write. [FW: RemotePreTripClimatisation*]
 inline void buildOperationModeRaw(uint8_t (&body)[2], uint8_t b0, uint8_t b1) {
   body[0] = b0;
   body[1] = b1;
@@ -558,7 +561,7 @@ enum ClimateHeater : uint8_t {
   CH_SEAT_RL      = 0x04,  // [FW]
   CH_SEAT_RR      = 0x08,  // [FW]
   CH_WINDOW_FRONT = 0x10,  // [WIRE] windscreen heating running
-  CH_WINDOW_REAR  = 0x20,  // [WIRE] rear window heating running
+  CH_WINDOW_REAR  = 0x20,  // [WIRE] rear window heating running (xvg windowheat)
 };
 
 enum ClimateStateValue : uint8_t {
