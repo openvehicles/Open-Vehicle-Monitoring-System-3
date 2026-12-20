@@ -1,6 +1,20 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Hyundai Ioniq vFL: sleep mode, all polling stops while the car is switched off and not charging,
+    so the OVMS no longer keeps the car's control units awake. The car state is detected by the
+    standard 12V battery monitor (now enabled for this vehicle): the DC/DC converter charges the
+    12V battery while the car is on or charging. v.e.charging12v now reflects the real 12V
+    charging state, so the 12V reference voltage is taken correctly after charging.
+    Enabled by default; to restore continuous polling: config set xhi sleep.enable no
+    Settings are also available on the Features page (Hyundai Ioniq vFL → Features → Sleep Mode).
+    !! Take care to calibrate your 12V readings (Config → Vehicle → 12V Monitor) !!
+  New metric:
+    xhi.sleep                         -- Sleep mode active (polling stopped)
+  New config:
+    [xhi] sleep.enable                -- Stop polling while the car is off (bool, default: yes)
+    [xhi] sleep.v12on                 -- 12V monitor charging level (V, default: 13.3)
+    [xhi] sleep.delay                 -- Idle seconds before polling stops (default: 120)
 - Server V3 (MQTT):
     - Emit V3-specific app connection events alongside `app.connected`/`app.disconnected` and listen
       only to `server.v3.app.*` so V2 app connects do not trigger V3 metric transmissions.
