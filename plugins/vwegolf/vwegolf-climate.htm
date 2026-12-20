@@ -1,0 +1,556 @@
+<!--
+  VW e-Golf: Dashboard web plugin
+  Remote climate and window heating controls plus a read-only vehicle status overview.
+
+  Requires the VWEG vehicle module of a firmware newer than release 3.3.006 (xvg windowheat, car
+  state and battery health). Install as a web plugin page (see README.rst).
+
+  Status is read only from metrics the module already has: opening this page never wakes the car.
+  Every button runs a command; when the car is asleep (xvg.v.state = off) or its
+  state is unknown, the page asks first.
+-->
+<style>
+#xvgc .xvgc-tile { margin-bottom: 10px; }
+#xvgc .xvgc-tile .xvgc-lbl { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; opacity: .75; }
+#xvgc .xvgc-tile .xvgc-val { font-size: 20px; font-weight: 600; }
+#xvgc .xvgc-big { font-size: 26px; font-weight: 600; line-height: 1.2; }
+#xvgc .xvgc-unit { font-size: 14px; font-weight: 400; opacity: .75; }
+#xvgc .xvgc-m { display: none; font-family: Menlo, Consolas, monospace; font-size: 11px; opacity: .8; }
+#xvgc.show-metrics .xvgc-m { display: block; }
+#xvgc .xvgc-btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#xvgc .xvgc-btns .btn { min-height: 44px; min-width: 88px; }
+#xvgc .xvgc-pills .label { display: inline-block; font-size: 14px; padding: 8px 12px; margin: 0 6px 6px 0; }
+#xvgc .xvgc-panel { margin-bottom: 15px; }
+#xvgc .xvgc-panel .panel-body { min-height: 150px; }
+#xvgc .xvgc-slider { display: flex; align-items: center; gap: 12px; }
+#xvgc .xvgc-slider input[type=range] { flex: 1 1 auto; min-width: 0; height: 44px; }
+#xvgc .xvgc-slider output { font-size: 22px; font-weight: 600; min-width: 84px; text-align: right; }
+#xvgc .xvgc-range { display: flex; justify-content: space-between; font-size: 12px; opacity: .75; }
+#xvgc table.xvgc-status { margin-bottom: 0; }
+#xvgc table.xvgc-status td:last-child { text-align: right; font-weight: 600; }
+#xvgc .xvgc-sub { display: block; font-weight: 400; opacity: .75; }
+#xvgc .xvgc-sub:empty { display: none; }
+#xvgc .xvgc-footer .btn { min-height: 44px; }
+#xvgc #xvgc-outbox { margin: 0; padding: 0; border-radius: 4px; }
+#xvgc #xvgc-out { margin: 0; white-space: pre-wrap; min-height: 3em; }
+#xvgc #xvgc-outbox.alert-warning #xvgc-out { background: transparent; border-color: transparent; color: inherit; }
+#xvgc table.xvgc-debug td:first-child { font-family: Menlo, Consolas, monospace; word-break: break-all; width: 45%; }
+#xvgc table.xvgc-debug td:last-child { word-break: break-word; }
+</style>
+
+<div class="panel panel-primary" id="xvgc">
+  <div class="panel-heading">e-Golf Dashboard</div>
+  <div class="panel-body receiver" id="xvgc-rx">
+
+    <!-- Readiness -->
+    <div class="row">
+      <div class="col-xs-6 col-sm-4 col-md-2 xvgc-tile"><div class="xvgc-lbl">SOC</div><div class="xvgc-val"><span data-x="soc">–</span> <span class="xvgc-unit">%</span></div><small class="xvgc-m">v.b.soc</small></div>
+      <div class="col-xs-6 col-sm-4 col-md-2 xvgc-tile"><div class="xvgc-lbl">12V battery</div><div class="xvgc-val" data-x="v12tile"><span data-x="v12">–</span> <span class="xvgc-unit">V</span></div><small class="xvgc-m">v.b.12v.voltage · v.b.12v.voltage.alert</small></div>
+      <div class="col-xs-6 col-sm-4 col-md-2 xvgc-tile"><div class="xvgc-lbl">12V charging</div><div class="xvgc-val" data-x="chg12">–</div><small class="xvgc-m">v.e.charging12v</small></div>
+      <div class="col-xs-6 col-sm-4 col-md-2 xvgc-tile"><div class="xvgc-lbl">Plug</div><div class="xvgc-val" data-x="plug">–</div><small class="xvgc-m">xvg.v.c.plug.state</small></div>
+      <div class="col-xs-6 col-sm-4 col-md-2 xvgc-tile"><div class="xvgc-lbl">Parked</div><div class="xvgc-val" data-x="park">–</div><small class="xvgc-m">v.e.parktime</small></div>
+      <div class="col-xs-6 col-sm-4 col-md-2 xvgc-tile"><div class="xvgc-lbl">Car</div><div class="xvgc-val" data-x="awake">–</div><small class="xvgc-m">xvg.v.state</small></div>
+    </div>
+
+    <div class="alert alert-info" id="xvgc-asleep" style="display:none">
+      Car asleep — climate and heater status shows “no data” until the car wakes. Any command asks before waking it.
+    </div>
+
+    <!-- Controls -->
+    <div class="row">
+      <div class="col-md-6">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">Climate <span class="label label-default pull-right" data-x="clbadge">–</span></div>
+          <div class="panel-body">
+            <div class="row">
+              <div class="col-xs-4"><small>Cabin</small><div class="xvgc-big"><span data-x="cabin">–</span><span class="xvgc-unit" data-xu="v.e.cabintemp">°C</span></div><small class="xvgc-m">v.e.cabintemp</small></div>
+              <div class="col-xs-4"><small>Target</small><div class="xvgc-big"><span data-x="setp">–</span><span class="xvgc-unit" data-xu="v.e.cabinsetpoint">°C</span></div><small class="xvgc-m">v.e.cabinsetpoint</small></div>
+              <div class="col-xs-4"><small>Outside</small><div class="xvgc-big"><span data-x="outside">–</span><span class="xvgc-unit" data-xu="v.e.temp">°C</span></div><small class="xvgc-m">v.e.temp</small></div>
+            </div>
+            <div style="margin-top:8px">
+              Mode: <strong data-x="clmode">–</strong> &nbsp;·&nbsp; State: <strong data-x="clstate">–</strong> &nbsp;·&nbsp; Battery: <strong><span data-x="bpower">–</span> kW</strong>
+              <small class="xvgc-m">xvg.v.env.climate.mode · xvg.v.env.climate.state · v.b.power</small>
+            </div>
+            <div class="xvgc-btns">
+              <button type="button" class="btn btn-primary xvgc-cmd" data-xcmd="climatecontrol on">Start climate</button>
+              <button type="button" class="btn btn-default xvgc-cmd" data-xcmd="climatecontrol off">Stop</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-md-6">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">Target temperature</div>
+          <div class="panel-body">
+            <div class="xvgc-slider">
+              <label for="xvgc-temp" style="margin:0;font-weight:400;white-space:nowrap">Set to</label>
+              <input type="range" id="xvgc-temp" min="15.5" max="30" step="0.5" value="21">
+              <output for="xvgc-temp" id="xvgc-temp-out">21.0 °C</output>
+            </div>
+            <div class="xvgc-range"><span>15.5 (Lo)</span><span>30.0 (Hi)</span></div>
+            <p class="help-block" style="margin-bottom:0">Stored in the car's charge profile 0, so the MIB shows the same value. Saving wakes the car.</p>
+            <small class="xvgc-m">xvg charge profile set 0 temp &lt;°C&gt;</small>
+            <div class="xvgc-btns" style="align-items:center">
+              <button type="button" class="btn btn-primary" id="xvgc-save" disabled>Save to car</button>
+              <span class="help-block" style="margin:0" id="xvgc-save-hint">Matches the car</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="row">
+      <div class="col-md-12">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">Window heating</div>
+          <div class="panel-body">
+            <div class="xvgc-pills">
+              <span class="label label-default" data-x="wfront">Windscreen · –</span>
+              <span class="label label-default" data-x="wrear">Rear window · –</span>
+            </div>
+            <small class="xvgc-m">xvg.v.env.heated_front_window · xvg.v.env.heated_rear_window</small>
+            <div class="xvgc-btns">
+              <button type="button" class="btn btn-primary xvgc-cmd" data-xcmd="xvg windowheat on front">Front</button>
+              <button type="button" class="btn btn-primary xvgc-cmd" data-xcmd="xvg windowheat on rear">Rear</button>
+              <button type="button" class="btn btn-primary xvgc-cmd" data-xcmd="xvg windowheat on both">Both</button>
+              <button type="button" class="btn btn-default xvgc-cmd" data-xcmd="xvg windowheat off both">Stop</button>
+            </div>
+            <p class="help-block" style="margin-bottom:0">Front only and rear only are experimental. Some cars switch the windscreen heating off after about 5 s.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Vehicle status (read-only) -->
+    <h4>Vehicle status <small>last values the car reported · showing them never wakes the car</small></h4>
+    <div class="row">
+      <div class="col-sm-6 col-lg-3">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">Vehicle</div>
+          <table class="table table-condensed xvgc-status"><tbody>
+            <tr><td>Locked<small class="xvgc-m">v.e.locked</small></td><td data-x="locked">–</td></tr>
+            <tr><td>Door locks<small class="xvgc-m">xvg.v.d.lock.fl · fr · rl · rr</small></td><td data-x="locks">–</td></tr>
+            <tr><td>Doors<small class="xvgc-m">v.d.fl · v.d.fr · v.d.rl · v.d.rr</small></td><td data-x="doors">–</td></tr>
+            <tr><td>Windows<small class="xvgc-m">xvg.v.d.window.fl · fr · rl · rr</small></td><td data-x="windows">–</td></tr>
+            <tr><td>Trunk / hood<small class="xvgc-m">v.d.trunk · v.d.hood</small></td><td data-x="trunkhood">–</td></tr>
+            <tr><td>Charge port<small class="xvgc-m">v.d.cp</small></td><td data-x="cp">–</td></tr>
+            <tr><td>Sidelights<small class="xvgc-m">xvg.v.e.sidelights</small></td><td data-x="sidelights">–</td></tr>
+            <tr><td>Gear / drive mode<small class="xvgc-m">v.e.gear · v.e.drivemode</small></td><td data-x="gear">–</td></tr>
+            <tr><td>Odometer<small class="xvgc-m">v.p.odometer</small></td><td data-x="odo">–</td></tr>
+          </tbody></table>
+        </div>
+      </div>
+      <div class="col-sm-6 col-lg-3">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">HV battery</div>
+          <table class="table table-condensed xvgc-status"><tbody>
+            <tr><td>Temperature<small class="xvgc-m">v.b.temp</small></td><td data-x="btemp">–</td></tr>
+            <tr><td>Voltage<small class="xvgc-m">v.b.voltage</small></td><td data-x="bvolt">–</td></tr>
+            <tr><td>Current / power<small class="xvgc-m">v.b.current · v.b.power</small></td><td data-x="bcurpow">–</td></tr>
+            <tr><td>Range (est.)<small class="xvgc-m">v.b.range.est</small></td><td data-x="rest">–</td></tr>
+            <tr><td>Range (ideal)<small class="xvgc-m">v.b.range.ideal</small></td><td data-x="rideal">–</td></tr>
+            <tr><td>Capacity<small class="xvgc-m">v.b.capacity · v.b.cac</small></td><td data-x="bcap">–</td></tr>
+            <tr><td>State of health<small class="xvgc-m">v.b.soh · xvg.b.soh.source · xvg.b.soh.precise</small></td><td><span data-x="bsoh">–</span><small class="xvgc-sub" data-x="bsohsrc"></small><small class="xvgc-sub" data-x="bsohprec"></small></td></tr>
+            <tr><td>Full cycles<small class="xvgc-m">xvg.b.cycles</small></td><td data-x="bcycles">–</td></tr>
+            <tr><td>Cell spread<small class="xvgc-m">xvg.b.cell.delta</small></td><td data-x="bspread">–</td></tr>
+            <tr><td>Battery<small class="xvgc-m">xvg.b.variant</small></td><td data-x="bvariant">–</td></tr>
+          </tbody></table>
+          <div class="panel-footer xvgc-footer" id="xvgc-readbox" style="display:none">
+            <button type="button" class="btn btn-default btn-block" id="xvgc-read">Read battery data</button>
+            <small class="xvgc-m">xvg obd read [wake] · needs config xvg obd.enable yes</small>
+          </div>
+        </div>
+      </div>
+      <div class="col-sm-6 col-lg-3">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">Charging</div>
+          <table class="table table-condensed xvgc-status"><tbody>
+            <tr><td>State<small class="xvgc-m">v.c.state · xvg.v.c.bcu.state</small></td><td data-x="cstate">–</td></tr>
+            <tr><td>Plug / lock<small class="xvgc-m">v.c.type · xvg.v.c.plug.lock</small></td><td data-x="cplug">–</td></tr>
+            <tr><td>Power / current<small class="xvgc-m">v.c.power · v.c.current · xvg.c.source</small></td><td><span data-x="cpow">–</span><small class="xvgc-sub" data-x="cpowsrc"></small></td></tr>
+            <tr id="xvgc-row-eff" style="display:none"><td>Efficiency<small class="xvgc-m">v.c.efficiency</small></td><td data-x="ceff">–</td></tr>
+            <tr id="xvgc-row-kwh" style="display:none"><td>Energy charged<small class="xvgc-m">v.c.kwh · v.c.kwh.grid</small></td><td><span data-x="ckwh">–</span><small class="xvgc-sub" data-x="ckwhgrid"></small></td></tr>
+            <tr><td>Current limit<small class="xvgc-m">v.c.climit</small></td><td data-x="climit">–</td></tr>
+            <tr><td>Time to full<small class="xvgc-m">xvg.v.c.bcu.remaining</small></td><td data-x="cfull">–</td></tr>
+            <tr><td>Departure timer<small class="xvgc-m">v.c.timermode</small></td><td data-x="ctimer">–</td></tr>
+          </tbody></table>
+        </div>
+      </div>
+      <div class="col-sm-6 col-lg-3">
+        <div class="panel panel-default xvgc-panel">
+          <div class="panel-heading">Module</div>
+          <table class="table table-condensed xvgc-status"><tbody>
+            <tr><td>Network<small class="xvgc-m">m.net.provider</small></td><td data-x="net">–</td></tr>
+            <tr><td>Signal<small class="xvgc-m">m.net.sq</small></td><td data-x="sq">–</td></tr>
+            <tr><td>12V voltage<small class="xvgc-m">v.b.12v.voltage · v.b.12v.voltage.alert</small></td><td data-x="v12b">–</td></tr>
+            <tr><td>Car state<small class="xvgc-m">xvg.v.state · xvg.v.state.reason</small></td><td><span data-x="bus">–</span><small class="xvgc-sub" data-x="busreason"></small></td></tr>
+            <tr><td>VIN<small class="xvgc-m">v.vin</small></td><td data-x="vin" style="font-family:Menlo,Consolas,monospace">–</td></tr>
+          </tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Last command -->
+    <div class="panel panel-default xvgc-panel">
+      <div class="panel-heading">Last command <span class="pull-right" id="xvgc-busy"></span></div>
+      <div class="panel-body">
+        <div id="xvgc-outbox"><pre id="xvgc-out">No command sent yet.</pre></div>
+        <p class="help-block" style="margin-bottom:0">If a climate or window heating command is refused or fails, a pop-up alert shows the reason.</p>
+      </div>
+    </div>
+
+    <!-- Debug -->
+    <div class="panel panel-default xvgc-panel">
+      <div class="panel-heading">
+        Details (debug)
+        <button type="button" class="btn btn-default btn-sm pull-right" data-toggle="collapse" data-target="#xvgc-debug" aria-expanded="false" aria-controls="xvgc-debug" style="margin-top:-5px">Show / hide</button>
+      </div>
+      <div class="collapse" id="xvgc-debug">
+        <div class="panel-body">
+          <div class="checkbox" style="margin-top:0">
+            <label><input type="checkbox" id="xvgc-showm"> Show metric names on this page</label>
+          </div>
+          <div class="table-responsive">
+            <table class="table table-condensed xvgc-debug" style="margin-bottom:0"><tbody>
+              <tr><td>xvg.v.env.climate.state</td><td data-r="xvg.v.env.climate.state"></td></tr>
+              <tr><td>xvg.v.env.climate.heaterstate</td><td data-r="xvg.v.env.climate.heaterstate"></td></tr>
+              <tr><td>xvg.v.env.climate.mode</td><td data-r="xvg.v.env.climate.mode"></td></tr>
+              <tr><td>xvg.v.env.climate.heaters</td><td data-r="xvg.v.env.climate.heaters"></td></tr>
+              <tr><td>xvg.v.env.climate.raw</td><td data-r="xvg.v.env.climate.raw"></td></tr>
+              <tr><td>xvg.v.c.bcu.mode</td><td data-r="xvg.v.c.bcu.mode"></td></tr>
+              <tr><td>xvg.v.c.bcu.state</td><td data-r="xvg.v.c.bcu.state"></td></tr>
+              <tr><td>xvg.v.c.bcu.startreason</td><td data-r="xvg.v.c.bcu.startreason"></td></tr>
+              <tr><td>xvg.v.c.bcu.raw</td><td data-r="xvg.v.c.bcu.raw"></td></tr>
+              <tr><td>xvg.v.c.plug.state</td><td data-r="xvg.v.c.plug.state"></td></tr>
+              <tr><td>xvg.v.c.plug.supply</td><td data-r="xvg.v.c.plug.supply"></td></tr>
+              <tr><td>xvg.v.c.plug.lock</td><td data-r="xvg.v.c.plug.lock"></td></tr>
+              <tr><td>xvg.v.c.plug.lockerror</td><td data-r="xvg.v.c.plug.lockerror"></td></tr>
+              <tr><td>xvg.v.state</td><td data-r="xvg.v.state"></td></tr>
+              <tr><td>xvg.v.state.reason</td><td data-r="xvg.v.state.reason"></td></tr>
+              <tr><td>xvg.b.variant.source</td><td data-r="xvg.b.variant.source"></td></tr>
+              <tr><td>xvg.b.bms.mode</td><td data-r="xvg.b.bms.mode"></td></tr>
+            </tbody></table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+(function(){
+  var $root = $("#xvgc"), $rx = $("#xvgc-rx");
+  var $out = $("#xvgc-out"), $outbox = $("#xvgc-outbox"), $busy = $("#xvgc-busy");
+  var $temp = $("#xvgc-temp"), $tempOut = $("#xvgc-temp-out"), $save = $("#xvgc-save"), $saveHint = $("#xvgc-save-hint");
+  var running = false;      // a command request from this page is in flight
+  var tempDirty = false;    // the user moved the slider since the last sync
+  var tempPending = null;   // value written to the car, until v.e.cabinsetpoint reports it
+
+  // ---- helpers ----
+  function m(name) { return metrics[name]; }
+  // The module sends a number it has not received yet as 0. For these metrics 0 is never a real value.
+  var zeroIsNone = { "v.e.cabinsetpoint": 1, "v.b.voltage": 1, "v.b.capacity": 1, "v.b.12v.voltage": 1, "v.p.odometer": 1 };
+  function has(name) {
+    var v = metrics[name];
+    return v !== undefined && v !== null && v !== "" && !(zeroIsNone[name] && Number(v) === 0);
+  }
+  function truthy(v) { return v === true || v === "true" || v === "yes" || v === 1 || v === "1"; }
+  function yesNo(name) { return has(name) ? (truthy(m(name)) ? "Yes" : "No") : "–"; }
+  function setx(key, text) { $rx.find('[data-x="' + key + '"]').text(text); }
+  // Number in the user's preferred unit (where the framework knows one), with fallback label.
+  function num(name, prec, fallbackUnit) {
+    if (!has(name)) return "–";
+    var v = Number(m(name));
+    if (isNaN(v)) return String(m(name));
+    var lbl = "";
+    if (typeof units !== "undefined" && units.userUnitLabelFromMetric) {
+      v = Number(units.convertMetricToUserUnits(v, name));
+      lbl = units.userUnitLabelFromMetric(name) || "";
+    }
+    var s = (prec != null) ? v.toFixed(prec) : String(v);
+    var u = lbl || fallbackUnit || "";
+    return u ? s + " " + u : s;
+  }
+  function bare(name, prec) {  // number only, user units, no label
+    if (!has(name)) return "–";
+    var v = Number(m(name));
+    if (isNaN(v)) return String(m(name));
+    if (typeof units !== "undefined" && units.convertMetricToUserUnits) v = Number(units.convertMetricToUserUnits(v, name));
+    return (prec != null) ? v.toFixed(prec) : String(v);
+  }
+  function str(name) { return has(name) ? String(m(name)) : "–"; }
+  // Value of a metric where 0 means "no value" (a cleared number arrives as 0); 0 if there is none.
+  function pos(name) { var v = Number(m(name)); return v > 0 ? v : 0; }
+  // Asleep = no bus traffic. Not v.e.awake: that is the ignition, which stays off in a remote session.
+  function asleep() { return m("xvg.v.state") === "off"; }
+  function mayWake() { return asleep() || !has("xvg.v.state"); }
+  function mayWakeText() { return asleep() ? "The car is asleep." : "The car state is unknown, the car may be asleep."; }
+  function duration(secs) {
+    secs = Number(secs);
+    if (!(secs > 0)) return "–";
+    var mins = Math.floor(secs / 60), h = Math.floor(mins / 60), d = Math.floor(h / 24);
+    if (d > 0) return d + " d " + (h % 24) + " h";
+    if (h > 0) return h + " h " + (mins % 60) + " min";
+    return mins + " min";
+  }
+  var stateNames = { off: "Asleep", awake: "Awake", charging: "Charging", on: "On" };
+  function carState() {
+    var s = str("xvg.v.state");
+    return stateNames[s] || s;
+  }
+  // Per-door values as "FL, RR" lists; null when none of the four metrics exists.
+  var sides = [["fl", "FL"], ["fr", "FR"], ["rl", "RL"], ["rr", "RR"]];
+  function doorLocks() {
+    var known = 0, unlocked = [];
+    sides.forEach(function(s){
+      var n = "xvg.v.d.lock." + s[0];
+      if (!has(n)) return;
+      known++;
+      if (!truthy(m(n))) unlocked.push(s[1]);
+    });
+    if (!known) return "–";
+    // Locked, but no door locked: the defaults after a module restart (only v.e.locked is kept), not real values.
+    if (unlocked.length === 4 && truthy(m("v.e.locked"))) return "–";
+    return unlocked.length ? "Unlocked: " + unlocked.join(", ") : "All locked";
+  }
+  function windows() {
+    var open = [], unseen = [];
+    sides.forEach(function(s){
+      var n = "xvg.v.d.window." + s[0];
+      var v = has(n) ? Number(m(n)) : -1;
+      if (isNaN(v) || v < 0) unseen.push(s[1]);
+      else if (v > 0) open.push(s[1] + " " + v.toFixed(0) + " %");
+    });
+    if (open.length) return "Open: " + open.join(", ");
+    if (unseen.length === 4) return "–";
+    return unseen.length ? "Closed (not seen yet: " + unseen.join(", ") + ")" : "All closed";
+  }
+  var variantNames = { 190: "190 (24.2 kWh)", 300: "300 (35.8 kWh)" };
+  function pill(key, label, state) {
+    // state: true = on, false = off, null = no data
+    var $el = $rx.find('[data-x="' + key + '"]');
+    $el.removeClass("label-default label-warning label-info")
+       .addClass(state === true ? "label-warning" : "label-default")
+       .text(label + " · " + (state === null ? "no data" : (state ? "on" : "off")));
+  }
+
+  // ---- render all fields from the metrics store ----
+  function render() {
+    var sleeping = asleep();
+    $("#xvgc-asleep").toggle(sleeping);
+
+    // Readiness
+    setx("soc", has("v.b.soc") ? Number(m("v.b.soc")).toFixed(0) : "–");
+    var v12alert = truthy(m("v.b.12v.voltage.alert"));
+    setx("v12", has("v.b.12v.voltage") ? Number(m("v.b.12v.voltage")).toFixed(2) : "–");
+    $rx.find('[data-x="v12tile"]').toggleClass("text-danger", v12alert);
+    setx("chg12", yesNo("v.e.charging12v"));
+    setx("plug", has("xvg.v.c.plug.state") ? str("xvg.v.c.plug.state") : "–");
+    setx("park", truthy(m("v.e.on")) ? "Driving" : duration(m("v.e.parktime")));
+    var cs = carState();
+    setx("awake", cs);
+    $rx.find('[data-x="awake"]').attr("title", has("xvg.v.state.reason") ? String(m("xvg.v.state.reason")) : "");
+
+    // Climate
+    var hvac = truthy(m("v.e.hvac"));
+    var cstate = str("xvg.v.env.climate.state");
+    var $badge = $rx.find('[data-x="clbadge"]').removeClass("label-default label-warning label-danger label-success");
+    if (hvac) $badge.addClass("label-warning").text("Running");
+    else if (/^aborted/.test(cstate)) $badge.addClass("label-danger").text("Aborted");
+    else if (sleeping || cstate === "no data" || cstate === "–") $badge.addClass("label-default").text("No data");
+    else $badge.addClass("label-default").text("Off");
+    setx("cabin", bare("v.e.cabintemp", 1));
+    setx("setp", bare("v.e.cabinsetpoint", 1));
+    setx("outside", bare("v.e.temp", 1));
+    $rx.find("[data-xu]").each(function(){
+      var n = $(this).data("xu");
+      var l = (typeof units !== "undefined" && units.userUnitLabelFromMetric) ? units.userUnitLabelFromMetric(n) : "";
+      if (l) $(this).text(" " + l);
+    });
+    setx("clmode", str("xvg.v.env.climate.mode"));
+    setx("clstate", cstate);
+    setx("bpower", has("v.b.power") ? Number(m("v.b.power")).toFixed(1) : "–");
+
+    // Window heating
+    var nodata = sleeping || !has("xvg.v.env.climate.heaters") || cstate === "no data";
+    pill("wfront", "Windscreen", nodata ? null : truthy(m("xvg.v.env.heated_front_window")));
+    pill("wrear", "Rear window", nodata ? null : truthy(m("xvg.v.env.heated_rear_window")));
+
+    // Target temperature slider: follow the car until the user moves it
+    if (tempPending !== null && has("v.e.cabinsetpoint") &&
+        Math.abs(Math.round(Number(m("v.e.cabinsetpoint")) * 2) / 2 - tempPending) < 0.01) {
+      // The car now reports the saved value. Keep the slider if the user has moved it on since.
+      if (Math.abs(sliderVal() - tempPending) < 0.01) tempDirty = false;
+      tempPending = null;
+    }
+    if (!tempDirty && has("v.e.cabinsetpoint")) {
+      var sp = Math.round(Number(m("v.e.cabinsetpoint")) * 2) / 2;
+      if (sp >= 15.5 && sp <= 30) $temp.val(sp);
+    }
+    updateSave();
+
+    // Vehicle
+    setx("locked", yesNo("v.e.locked"));
+    setx("locks", doorLocks());
+    setx("windows", windows());
+    setx("sidelights", has("xvg.v.e.sidelights") ? (truthy(m("xvg.v.e.sidelights")) ? "On" : "Off") : "–");
+    var open = [];
+    [["v.d.fl", "FL"], ["v.d.fr", "FR"], ["v.d.rl", "RL"], ["v.d.rr", "RR"]].forEach(function(d){
+      if (truthy(m(d[0]))) open.push(d[1]);
+    });
+    setx("doors", !has("v.d.fl") ? "–" : (open.length ? "Open: " + open.join(", ") : "All closed"));
+    setx("trunkhood", (has("v.d.trunk") ? (truthy(m("v.d.trunk")) ? "Open" : "Closed") : "–") + " / " +
+                      (has("v.d.hood") ? (truthy(m("v.d.hood")) ? "open" : "closed") : "–"));
+    setx("cp", has("v.d.cp") ? (truthy(m("v.d.cp")) ? "Open" : "Closed") : "–");
+    var g = has("v.e.gear") ? Number(m("v.e.gear")) : null;
+    var dm = has("v.e.drivemode") ? Number(m("v.e.drivemode")) : null;
+    var gtxt = g === null ? "–" : (g < 0 ? "R" : g > 0 ? "D/B" : "P/N");
+    var dtxt = dm === 1 ? "Normal" : dm === 2 ? "Eco" : dm === 3 ? "Eco+" : "–";
+    setx("gear", gtxt + " / " + dtxt);
+    setx("odo", num("v.p.odometer", 0, "km"));
+
+    // HV battery
+    setx("btemp", num("v.b.temp", 1, "°C"));
+    setx("bvolt", num("v.b.voltage", 0, "V"));
+    setx("bcurpow", (has("v.b.current") ? Number(m("v.b.current")).toFixed(1) + " A" : "–") + " / " +
+                    (has("v.b.power") ? Number(m("v.b.power")).toFixed(1) + " kW" : "–"));
+    setx("rest", num("v.b.range.est", 0, "km"));
+    setx("rideal", num("v.b.range.ideal", 0, "km"));
+    var cac = has("v.b.cac") && Number(m("v.b.cac")) > 0 ? Number(m("v.b.cac")).toFixed(1) + " Ah" : null;
+    setx("bcap", num("v.b.capacity", 1, "kWh") + (cac ? " / " + cac : ""));
+    setx("bsoh", has("v.b.soh") && Number(m("v.b.soh")) > 0 ? Number(m("v.b.soh")).toFixed(1) + " %" : "–");
+    setx("bsohsrc", has("xvg.b.soh.source") ? String(m("xvg.b.soh.source")) : "");
+    // The source line gives the date of the precise value; the value itself shows here while v.b.soh is an estimate.
+    var prec = pos("xvg.b.soh.precise");
+    setx("bsohprec", prec && /^estimate/.test(str("xvg.b.soh.source")) ? "Last precise value: " + prec.toFixed(1) + " %" : "");
+    var cycles = pos("xvg.b.cycles"), spread = pos("xvg.b.cell.delta");
+    setx("bcycles", cycles ? cycles.toFixed(0) : "–");
+    setx("bspread", spread ? (spread * 1000).toFixed(0) + " mV" : "–");
+    var variant = has("xvg.b.variant") ? Number(m("xvg.b.variant")) : null;
+    setx("bvariant", variant === null ? "–" : (variantNames[variant] || "unknown"));
+    // The read button only on firmware with battery health (xvg.b.variant exists there, 0 = unknown).
+    $("#xvgc-readbox").toggle(variant !== null);
+
+    // Charging
+    var bst = str("xvg.v.c.bcu.state");
+    setx("cstate", str("v.c.state") + (bst !== "–" && bst !== "no data" ? " (" + bst + ")" : ""));
+    setx("cplug", str("v.c.type") + " / " + str("xvg.v.c.plug.lock"));
+    setx("cpow", (has("v.c.power") ? Number(m("v.c.power")).toFixed(1) + " kW" : "–") + " / " +
+                 (has("v.c.current") ? Number(m("v.c.current")).toFixed(0) + " A" : "–"));
+    var src = str("xvg.c.source");
+    setx("cpowsrc", src === "mains" ? "mains side" : src === "pack" ? "battery side" : "");
+    // Only with the OBD diagnostics: the rows stay hidden without values. The energy stays after the charge.
+    var eff = pos("v.c.efficiency"), kwh = pos("v.c.kwh"), grid = pos("v.c.kwh.grid");
+    $("#xvgc-row-eff").toggle(eff > 0);
+    setx("ceff", eff.toFixed(1) + " %");
+    $("#xvgc-row-kwh").toggle(kwh > 0 || grid > 0);
+    setx("ckwh", kwh.toFixed(2) + " kWh");
+    setx("ckwhgrid", grid ? "from the mains: " + grid.toFixed(2) + " kWh" : "");
+    setx("climit", num("v.c.climit", 0, "A"));
+    var rem = has("xvg.v.c.bcu.remaining") ? Number(m("xvg.v.c.bcu.remaining")) : -1;
+    setx("cfull", rem >= 0 ? duration(rem * 60) : "–");
+    setx("ctimer", has("v.c.timermode") ? (truthy(m("v.c.timermode")) ? "On" : "Off") : "–");
+
+    // Module
+    setx("net", str("m.net.provider"));
+    setx("sq", num("m.net.sq", 0, "dBm"));
+    setx("v12b", num("v.b.12v.voltage", 2, "V") + (v12alert ? " (alert)" : ""));
+    $rx.find('[data-x="v12b"]').toggleClass("text-danger", v12alert);
+    setx("bus", cs);
+    setx("busreason", has("xvg.v.state.reason") ? String(m("xvg.v.state.reason")) : "");
+    setx("vin", str("v.vin"));
+
+    // Debug rows
+    $rx.find("[data-r]").each(function(){ $(this).text(str($(this).data("r"))); });
+  }
+
+  // ---- target temperature ----
+  function sliderVal() { return Number($temp.val()); }
+  function updateSave() {
+    var v = sliderVal();
+    $tempOut.text(v.toFixed(1) + " °C");
+    var carSp = has("v.e.cabinsetpoint") ? Math.round(Number(m("v.e.cabinsetpoint")) * 2) / 2 : null;
+    var same = (carSp !== null && Math.abs(carSp - v) < 0.01);
+    var waiting = (tempPending !== null && Math.abs(tempPending - v) < 0.01);
+    $save.prop("disabled", running || same || waiting);
+    $saveHint.text(carSp === null ? "Car value unknown"
+                 : same ? "Matches the car"
+                 : waiting ? "Saved — waiting for the car to report it"
+                 : "Not saved yet");
+  }
+  $temp.on("input change", function(){ tempDirty = true; updateSave(); });
+
+  // ---- commands ----
+  function setRunning(on) {
+    running = on;
+    $root.find(".xvgc-cmd, #xvgc-read").prop("disabled", on);
+    $busy.text(on ? "Waiting for the module…" : "");
+    updateSave();
+  }
+  var problem = /refused|rejected|unavailable|^Error|did not respond|Timed out|Unknown field|Usage:|expected|must be|^Not read|^Unrecogni[sz]ed/m;
+  function send(cmd, timeout) {
+    if (running) return;
+    setRunning(true);
+    $outbox.removeClass("alert alert-warning");
+    $out.text("$ " + cmd + "\n");
+    var xhr = loadcmd(cmd, "+#xvgc-out", timeout || 20);
+    var done = function(){
+      setRunning(false);
+      if (problem.test($out.text())) $outbox.addClass("alert alert-warning");
+    };
+    if (xhr && xhr.always) xhr.always(done); else done();
+    return xhr;
+  }
+  function confirmThen(cmd, fn) {
+    if (!mayWake()) { fn(); return; }
+    var body = '<p>' + mayWakeText() + ' Sending this command wakes it, which draws on the 12V battery until it sleeps again.</p>' +
+               '<pre>' + $('<div/>').text(cmd).html() + '</pre>';
+    confirmdialog("Wake the car?", body, ["Cancel", "Wake car &amp; send"], function(idx){
+      if (idx == 1) fn();
+    });
+  }
+
+  $root.on("click", ".xvgc-cmd", function(ev){
+    ev.preventDefault();
+    var cmd = $(this).data("xcmd");
+    confirmThen(cmd, function(){ send(cmd); });
+  });
+
+  // Battery data: the command returns at once; values arrive in the metrics within seconds
+  // (about a minute when the car has to be woken first).
+  $("#xvgc-read").on("click", function(ev){
+    ev.preventDefault();
+    if (!mayWake()) { send("xvg obd read"); return; }
+    var body = '<p>' + mayWakeText() + ' OVMS wakes it, reads the battery data and lets it sleep again. ' +
+               'This draws on the 12V battery, so the module allows it only now and then and not with a 12V alert.</p>' +
+               '<pre>xvg obd read wake</pre>';
+    confirmdialog("Wake the car to read?", body, ["Cancel", "Wake car &amp; read"], function(idx){
+      if (idx == 1) send("xvg obd read wake");
+    });
+  });
+
+  $save.on("click", function(ev){
+    ev.preventDefault();
+    var val = sliderVal();
+    var cmd = "xvg charge profile set 0 temp " + val.toFixed(1);
+    confirmThen(cmd, function(){
+      // Profile writes block up to ~22 s while the BCU wakes and answers.
+      var xhr = send(cmd, 40);
+      if (xhr && xhr.done) xhr.done(function(){
+        // Keep the slider on the saved value until the car reports it; on a failed write it stays
+        // "Not saved yet" so the user can retry.
+        if (/Profile 0 updated/.test($out.text())) tempPending = val;
+        render();
+      });
+    });
+  });
+
+  $("#xvgc-showm").on("change", function(){ $root.toggleClass("show-metrics", this.checked); });
+
+  // ---- live updates ----
+  $rx.on("msg:metrics", function(e, update){ render(); });
+  render();
+})();
+</script>

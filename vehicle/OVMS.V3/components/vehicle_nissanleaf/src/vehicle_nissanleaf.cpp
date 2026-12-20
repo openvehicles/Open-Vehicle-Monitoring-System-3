@@ -1984,22 +1984,15 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
 
   switch (p_frame->MsgID)
     {
-    /* These are no longer received due to the hardware filter
-    Leaving the code here for reference.  This could be removed 
+    /* This is no longer received due to the hardware filter
+    Leaving the code here for reference.  This could be removed
     once we are confident that we've address all issues arrising
-    from the removal.  For example the foot barke forms part of the
-    logic to determine the state of the car.
+    from the removal.
 
     case 0x180: // Filtered out by CAN RX filter on ZE1
       if (d[5] != 0xff)
         {
         StandardMetrics.ms_v_env_throttle->SetValue(d[5] / 2.00);
-        }
-      break;
-    case 0x292: // Filtered out by CAN RX filter on ZE1
-      if (d[6] != 0xff)
-        {
-        StandardMetrics.ms_v_env_footbrake->SetValue(d[6] / 1.39);
         }
       break;
     */
@@ -2086,16 +2079,15 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         }
       break;
     case 0x50d:
-      // Ready lamp: 2 while the car is ready to drive. Only used on 2013+ cars and ZE1.
-      if (cfg_ze1 || MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+      {
+      // Ready lamp: 2 while the car is ready to drive.
+      bool ready = (d[2] >> 6) == 2;
+      if (ready != m_ready)
         {
-        bool ready = (d[2] >> 6) == 2;
-        if (ready != m_ready)
-          {
-          m_ready = ready;
-          vehicle_nissanleaf_car_on(ready);
-          }
+        m_ready = ready;
+        vehicle_nissanleaf_car_on(ready);
         }
+      }
       break;
     case 0x510:
       // Position of the charge connector lock switch. Only used on 2013+ cars.
@@ -2184,12 +2176,6 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       StandardMetrics.ms_v_door_fl->SetValue(d[0] & 0x08);
       StandardMetrics.ms_v_env_headlights->SetValue((d[0] & 0x02) | // dip beam
                                                     (d[1] & 0x08)); // main beam
-      /* d[1] bits 1 and 2 indicate Start button states:
-       *   No brake:   off -> accessory -> on -> off
-       *   With brake: [off, accessory, on] -> ready to drive -> off
-       * Using "ready to drive" state to set ms_v_env_on seems sensible,
-       * though maybe "on, not ready to drive" should also count.
-       */
        // The two lock bits are 0x10 driver door and 0x08 other doors.
        // We should only say "locked" if both are locked.
        // change to only check driver door, on AZE0 0x08 not always 1 when locked
@@ -2206,18 +2192,18 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       switch ((d[1]>>1) & 3)
         {
         case 0: // off
+          // Before 2013 the ready lamp stops when the car is off, so clear the flag here.
+          // Not on later cars: a late ready lamp frame would turn the car on again.
+          if (m_ready && !cfg_ze1 && MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+            {
+            m_ready = false;
+            }
           vehicle_nissanleaf_car_on(false);
           break;
         case 1: // accessory
         case 2: // on (not ready to drive)
-          StandardMetrics.ms_v_env_awake->SetValue(true);
-          break;
         case 3: // ready to drive, is triggered on unlock
           StandardMetrics.ms_v_env_awake->SetValue(true);
-          if (StandardMetrics.ms_v_env_footbrake->AsFloat() > 0) //check footbrake to avoid false positive
-            {
-            vehicle_nissanleaf_car_on(true);
-            }
           break;
         }
       ESP_LOGV(TAG, "IncomingFrameCan2 Start button: %d, Locked: %d, Headlights: %d", (d[1]>>1) & 3, StandardMetrics.ms_v_env_locked->AsBool(), StandardMetrics.ms_v_env_headlights->AsBool());

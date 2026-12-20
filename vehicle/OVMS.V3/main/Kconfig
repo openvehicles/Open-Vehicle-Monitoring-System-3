@@ -587,6 +587,7 @@ config OVMS_VEHICLE_VWEGOLF
     bool "Include support for VW e-Golf vehicle"
     default y
     depends on OVMS
+    depends on OVMS_COMP_POLLER
     help
         Enable to include support for VW e-Golf vehicle.
 

@@ -32,6 +32,7 @@ static const char *TAG = "v-hyundaivfl";
 
 #include <stdio.h>
 #include <math.h>
+#include "ovms.h"
 #include "vehicle_hyundai_ioniqvfl.h"
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
@@ -99,6 +100,10 @@ OvmsVehicleHyundaiVFL::OvmsVehicleHyundaiVFL()
   m_xhi_env_state = MyMetrics.InitInt("xhi.e.state", 10, 0, Other, true);
   m_xhi_bat_soc_bms = MyMetrics.InitFloat("xhi.b.soc.bms", 30, 0, Percentage, true);
   m_xhi_bat_range_user = MyMetrics.InitFloat("xhi.b.range.user", 120, 0, Kilometers, true);
+  m_xhi_sleep = MyMetrics.InitBool("xhi.sleep", SM_STALE_NONE, false);
+
+  // Sleep mode: keep polling for a while after boot to detect the vehicle state:
+  m_wake_until = monotonictime + 120;
 
   if (StdMetrics.ms_v_bat_soh->AsFloat() <= 0) {
     StdMetrics.ms_v_bat_soh->SetValue(100);
@@ -144,6 +149,7 @@ OvmsVehicleHyundaiVFL::~OvmsVehicleHyundaiVFL()
   MyMetrics.DeregisterMetric(m_xhi_env_state);
   MyMetrics.DeregisterMetric(m_xhi_bat_soc_bms);
   MyMetrics.DeregisterMetric(m_xhi_bat_range_user);
+  MyMetrics.DeregisterMetric(m_xhi_sleep);
 }
 
 
@@ -187,6 +193,17 @@ void OvmsVehicleHyundaiVFL::ConfigChanged(OvmsConfigParam *param)
              m_cfg_range_ideal, m_cfg_range_user);
     CalculateRangeEstimations(true);
   }
+
+  // Sleep mode (stop polling while the car is off):
+  m_cfg_sleep_enable = MyConfig.GetParamValueBool("xhi", "sleep.enable", true);
+  m_cfg_sleep_v12on = MyConfig.GetParamValueFloat("xhi", "sleep.v12on", 13.3);
+  m_cfg_sleep_delay = MyConfig.GetParamValueInt("xhi", "sleep.delay", 120);
+  if (m_cfg_sleep_delay < 10)
+    m_cfg_sleep_delay = 10;
+
+  // Aux battery monitor: the LDC charges the 12V battery while the car is
+  // switched on or charging. Keep the default low threshold (0 = unchanged).
+  EnableAuxMonitor(0, m_cfg_sleep_v12on);
 
   // Set v.c.limit.soc (sufficient SOC for charge):
   float suff_soc = MyConfig.GetParamValueFloat("xhi", "ctp.soclimit", 80);
@@ -453,9 +470,9 @@ void OvmsVehicleHyundaiVFL::PollerStateTicker(canbus *bus)
     poll_state = STATE_AWAKE;
 
   // Set base state flags:
-  // TODO: find real indicators for charging12v & awake/on
+  // TODO: find real indicator for awake/on
   StdMetrics.ms_v_env_aux12v->SetValue(car_online);                   // base system awake
-  StdMetrics.ms_v_env_charging12v->SetValue(car_online);              // charging the 12V battery
+  StdMetrics.ms_v_env_charging12v->SetValue(m_aux_charging);          // charging the 12V battery (aux monitor)
   StdMetrics.ms_v_env_awake->SetValue(poll_state == STATE_DRIVING);   // fully awake (switched on)
   StdMetrics.ms_v_env_on->SetValue(poll_state == STATE_DRIVING);      // ignition on
 
@@ -551,6 +568,130 @@ void OvmsVehicleHyundaiVFL::PollerStateTicker(canbus *bus)
 void OvmsVehicleHyundaiVFL::Ticker60(uint32_t ticker)
 {
   UpdateChargeTimes();
+}
+
+
+/**
+ * Vehicle framework per second ticker
+ *  Note: runs independently of the poller, so it also works while polling is stopped.
+ */
+void OvmsVehicleHyundaiVFL::Ticker1(uint32_t ticker)
+{
+  UpdateSleepGate();
+}
+
+
+/**
+ * NotifiedVehicleAux12vStateChanged: aux battery monitor state change
+ *  Called by the vehicle ticker (every 2 seconds the monitor is updated).
+ *  Charging = the LDC (DC/DC converter) charges the 12V battery, i.e. the car
+ *  is switched on or charging. A blip (sudden voltage rise) while sleeping
+ *  opens a short wakeup window to check the car state.
+ */
+void OvmsVehicleHyundaiVFL::NotifiedVehicleAux12vStateChanged(OvmsBatteryState new_state, const OvmsBatteryMon &monitor)
+{
+  bool aux_charging = false;
+  switch (new_state) {
+    case OvmsBatteryState::Charging:
+    case OvmsBatteryState::ChargingDip:
+    case OvmsBatteryState::ChargingBlip:
+      aux_charging = true;
+      break;
+    case OvmsBatteryState::Blip:
+      if (m_sleeping) {
+        ESP_LOGD(TAG, "Aux battery: blip %+.2fV while sleeping, check car state", monitor.diff_lastf());
+        m_wake_until = monotonictime + 60;
+      }
+      break;
+    default:
+      break;
+  }
+
+  if (aux_charging != m_aux_charging) {
+    ESP_LOGD(TAG, "Aux battery: %s (avg %.2fV)", aux_charging ? "charging" : "not charging", monitor.average_lastf());
+    m_aux_charging = aux_charging;
+  }
+}
+
+
+/**
+ * UpdateSleepGate: stop polling while the car is off
+ *
+ *  The Ioniq has no CAN broadcast traffic on the OBD port, so the car state
+ *  can only be detected without sending frames by the 12V level. Polling a
+ *  sleeping bus (even every 15 seconds) keeps waking up the car's control
+ *  units, as the unacknowledged frames are retransmitted by the CAN controller.
+ *  So while sleeping, all polling is stopped (no CAN TX at all).
+ *
+ *  Awake:  12V charging (aux monitor), ignition on, charge in progress,
+ *          or within a wakeup window (boot, aux monitor blip).
+ *  Sleep:  none of the above for sleep.delay seconds.
+ */
+void OvmsVehicleHyundaiVFL::UpdateSleepGate()
+{
+  uint32_t now = monotonictime;
+
+  if (!m_cfg_sleep_enable) {
+    if (m_sleeping)
+      SleepLeave("disabled");
+    m_idle_since = 0;
+    return;
+  }
+
+  bool env_on   = StdMetrics.ms_v_env_on->AsBool();
+  bool charging = StdMetrics.ms_v_charge_inprogress->AsBool();
+  bool active   = m_aux_charging || env_on || charging;
+
+  if (active)
+    m_idle_since = 0;
+  else if (m_idle_since == 0)
+    m_idle_since = now;
+
+  bool want_awake = active
+    || (now - m_idle_since < (uint32_t)m_cfg_sleep_delay)
+    || (now < m_wake_until);
+
+  if (want_awake && m_sleeping)
+    SleepLeave(m_aux_charging ? "12V charging" : (active ? "state" : "wakeup window"));
+  else if (!want_awake && !m_sleeping)
+    SleepEnter();
+}
+
+
+/**
+ * SleepEnter: stop all polling (no CAN TX while the car sleeps)
+ */
+void OvmsVehicleHyundaiVFL::SleepEnter()
+{
+  ESP_LOGI(TAG, "SleepGate: SLEEP (12V=%.2fV) - polling stopped",
+    StdMetrics.ms_v_bat_12v_voltage->AsFloat());
+  m_sleeping = true;
+  m_xhi_sleep->SetValue(true);
+
+  PollSetState(STATE_OFF);
+  PollSetPidList(m_can1, NULL);
+
+  StdMetrics.ms_v_env_aux12v->SetValue(false);
+  StdMetrics.ms_v_env_charging12v->SetValue(false);
+  StdMetrics.ms_v_env_awake->SetValue(false);
+  StdMetrics.ms_v_env_on->SetValue(false);
+  StdMetrics.ms_v_bat_current->SetValue(0);
+  StdMetrics.ms_v_bat_power->SetValue(0);
+}
+
+
+/**
+ * SleepLeave: restart polling
+ */
+void OvmsVehicleHyundaiVFL::SleepLeave(const char *reason)
+{
+  ESP_LOGI(TAG, "SleepGate: WAKE (12V=%.2fV, %s) - polling restarted",
+    StdMetrics.ms_v_bat_12v_voltage->AsFloat(), reason);
+  m_sleeping = false;
+  m_xhi_sleep->SetValue(false);
+
+  PollSetState(STATE_OFF);
+  PollSetPidList(m_can1, standard_polls);
 }
 
 

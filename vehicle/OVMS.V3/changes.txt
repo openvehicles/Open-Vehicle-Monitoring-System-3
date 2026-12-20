@@ -1,6 +1,20 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Hyundai Ioniq vFL: sleep mode, all polling stops while the car is switched off and not charging,
+    so the OVMS no longer keeps the car's control units awake. The car state is detected by the
+    standard 12V battery monitor (now enabled for this vehicle): the DC/DC converter charges the
+    12V battery while the car is on or charging. v.e.charging12v now reflects the real 12V
+    charging state, so the 12V reference voltage is taken correctly after charging.
+    Enabled by default; to restore continuous polling: config set xhi sleep.enable no
+    Settings are also available on the Features page (Hyundai Ioniq vFL → Features → Sleep Mode).
+    !! Take care to calibrate your 12V readings (Config → Vehicle → 12V Monitor) !!
+  New metric:
+    xhi.sleep                         -- Sleep mode active (polling stopped)
+  New config:
+    [xhi] sleep.enable                -- Stop polling while the car is off (bool, default: yes)
+    [xhi] sleep.v12on                 -- 12V monitor charging level (V, default: 13.3)
+    [xhi] sleep.delay                 -- Idle seconds before polling stops (default: 120)
 - Server V3 (MQTT):
     - Emit V3-specific app connection events alongside `app.connected`/`app.disconnected` and listen
       only to `server.v3.app.*` so V2 app connects do not trigger V3 metric transmissions.
@@ -13,6 +27,7 @@ Open Vehicle Monitor System v3 - Change log
   New events:
     server.v2.app.connected          -- one or more remote V2 apps have connected
     server.v2.app.disconnected       -- no remote V2 apps are currently connected
+- Nissan Leaf: car on is detected from the ready lamp (0x50d byte 2 bits 7-6) for every model year.
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
@@ -24,6 +39,20 @@ Open Vehicle Monitor System v3 - Change log
     xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
     re-arming the car's profile under the running one. A command that times out while the car still
     reports it as processing says so in its failure alert.
+- VW e-Golf: remote window heating as a command of its own, as in the car's own remote control.
+    "xvg windowheat on|off" heats the windscreen and the rear window, also while climate runs.
+    "front" or "rear" switches one window only (experimental). A command is done when the car reports
+    the heater as running (on) or stopped (off). If the heaters are already in the requested state,
+    the command is done at once and OVMS sends nothing to the car. If the car starts only some of the
+    heaters, an info notification on xvg.climate names the others. Climate and charge starts clear the
+    window heating setting in the car's profile 0. The profile 0 setting "frontwindow" ("fw") is
+    removed; use xvg windowheat. If the car accepts a climate, charge or window heating start and then
+    reports it as failed, the command ends at once with "not started by the car". OVMS no longer sends
+    it again until the timeout.
+  New command:
+    xvg windowheat on|off [both|front|rear]           -- remote window heating (default both)
+  Removed command option:
+    xvg charge profile set 0 frontwindow|fw on|off    -- replaced by xvg windowheat
 - Nissan Leaf: lock and unlock check the vehicle PIN (config password/pin), for every model year.
     They are refused when no PIN is set.
 - Nissan Leaf (not ZE1): body commands through the BCM on the CAR bus.
@@ -84,6 +113,106 @@ Open Vehicle Monitor System v3 - Change log
     xvg.v.c.plug.supply              -- power supply state (inactive, active, charging station connected)
     xvg.v.c.plug.lock                -- charge port lock (locked / unlocked)
     xvg.v.c.plug.lockerror           -- charge port lock error (no error, auto-lock error, unlock error)
+- VW e-Golf: car state (off / awake / charging / on) from bus activity, ignition and the charging flag;
+    v.e.aux12v is on while the car is awake. Optional read-only diagnostics on the OBD CAN (can1,
+    needs the gateway's diagnostic CAN on the OVMS can1): with xvg obd.enable set, OVMS switches can1
+    on only while the car is charging (nothing is read while driving) and reads the battery management
+    mode every 60 s. Requests pause while another tester is on the OBD CAN, and on can1 errors.
+  New config:
+    [xvg] obd.enable (bool, default no)
+  New commands:
+    xvg obd status|pause|resume
+  New metrics:
+    xvg.v.state                      -- car state: off, awake, charging, on
+    xvg.v.state.reason               -- what the car state is based on
+    xvg.b.bms.mode                   -- battery management mode (0 standby, 1 HV active, ...; -1 not read)
+- VW e-Golf: battery variant (190: 24.2 kWh / 300: 35.8 kWh) detected from the VIN (pack code or model
+    year; model year 2017 stays unknown) or, with the OBD diagnostics, from a measured capacity above
+    80 Ah (only a 300 has that much); can be set explicitly. Needed for the battery health values.
+  New config:
+    [xvg] variant (auto, 190, 300; default auto)
+    [xvg] variant.detected (last detected variant, set by the module)
+  New metrics:
+    xvg.b.variant                    -- battery variant: 190, 300 (0 = unknown)
+    xvg.b.variant.source             -- config, VIN, VIN model year, capacity, stored, unknown
+- VW e-Golf: battery health from the battery management (OBD diagnostics): capacity of the pack and
+    of each of the 88 cell groups, the estimated state of health (capacity / capacity when new, needs
+    the battery variant) and the precise state of health once VW's measurement procedure has been
+    done (kept with its date, used for v.b.soh while at most 6 months old). Read 5 minutes into a
+    charge, at most every 12 hours. Sets v.b.soh and v.b.cac. The stored variant, precise state of
+    health and read time are cleared when the module sees another car's VIN.
+  New config:
+    [xvg] soh.precise, health.last, car.id (set by the module)
+  New metrics:
+    xvg.b.soh.vw                     -- estimated state of health in %
+    xvg.b.soh.precise                -- precise state of health in % (after the measurement procedure)
+    xvg.b.soh.precise.date           -- date the precise value was read
+    xvg.b.soh.source                 -- which value v.b.soh shows, and why
+    xvg.b.c.cap                      -- capacity of each cell group in Ah
+    xvg.b.c.soh                      -- capacity of each cell group in % of the capacity when new
+- VW e-Golf: read the battery data on request with xvg obd read (battery health, counters, parked
+    time, capacity history, insulation, current limits, cells) while the car is charging, on or
+    awake; with "wake" also from a sleeping car, which is woken and held awake for the read (at most a
+    minute, at most once every 15 minutes, not while the 12V battery alert is on).
+  New commands:
+    xvg obd read [wake]
+- VW e-Golf: AC charging values from the charger (OBD diagnostics): while charging on AC,
+    v.c.voltage / v.c.current / v.c.power show the mains side, with v.c.efficiency (power into the
+    battery / mains power), v.c.temp (charger coolant) and the mains energy per charge and in total
+    (v.c.kwh.grid, v.c.kwh.grid.total). v.c.kwh (energy into the battery) comes from the battery
+    management's own counter, also when charging on DC. Without the diagnostics, and during DC
+    charging, v.c.voltage / current / power show the battery side as before.
+  New metrics:
+    xvg.c.source                     -- where v.c.voltage / current / power come from: mains, pack
+    xvg.c.ac.u1, xvg.c.ac.u2         -- mains voltage per phase
+    xvg.c.ac.i1, xvg.c.ac.i2         -- mains current per phase
+    xvg.c.ac.p                       -- mains power in kW
+    xvg.c.temp.socket.ac, .dc        -- charge socket temperatures (AC and DC contacts)
+- VW e-Golf: lifetime battery counters from the battery management (OBD diagnostics), read with the
+    battery health and kept over a restart: v.b.energy.recd.total / used.total and
+    v.b.coulomb.recd.total / used.total (energy and charge into / out of the battery since new).
+  New metrics:
+    xvg.b.cycles                     -- full charge cycles (energy out / battery size)
+    xvg.b.consumption.avg            -- average consumption since new in kWh/100 km
+    xvg.b.energy.share.regen, .ac, .ccs -- share of the energy into the battery by source in %
+    xvg.b.time.charged.ac, .dc       -- hours of AC / DC charging since new
+    xvg.b.contactor.hv, .ccs         -- switching counts of the main and the DC charging contactors
+- VW e-Golf: all 88 cell group voltages and 27 module temperatures (OBD diagnostics), read every 10
+    minutes while charging and with xvg obd read: standard cell metrics with deviation alerts,
+    bms status and the Battery Monitor web page.
+  New metrics:
+    xvg.b.cell.delta                 -- spread between the highest and the lowest cell group in V
+    xvg.b.cell.max.num, .min.num     -- number of the highest / lowest cell group
+    xvg.b.module.max.num, .min.num   -- number of the warmest / coldest module
+- VW e-Golf: capacity history of the battery modules (OBD diagnostics): the battery management's
+    record of each module's capacity, one value per quarter since the battery was built. Read with the
+    battery health, and in the next charge after a module restart.
+  New metrics:
+    xvg.b.hist.cap.mod.01 ... .27    -- capacity of each module per quarter in Ah
+    xvg.b.hist.soh.mod.01 ... .27    -- the same in % of the capacity when new
+    xvg.b.hist.cap.min, .max         -- lowest / highest module per quarter in Ah
+    xvg.b.hist.steps                 -- number of quarters recorded
+    xvg.b.hist.first                 -- leading quarters with the same value in every module
+- VW e-Golf: parked time of the battery (OBD diagnostics): how long the car has stood still, by
+    charge level and temperature, read with the battery health.
+  New metrics:
+    xvg.b.time.parked                -- total time parked in days
+    xvg.b.time.parked.full, .full.share -- time parked fully charged in days and in % of the total
+    xvg.b.time.parked.empty          -- time parked in the lowest charge level band
+    xvg.b.time.parked.cold, .hot     -- time parked in the coldest / warmest temperature bands
+    xvg.b.time.parked.state          -- all 48 counters in days (6 charge level x 8 temperature bands)
+- VW e-Golf: insulation resistance and current limits of the battery (OBD diagnostics), read with
+    the battery health.
+  New metrics:
+    xvg.b.insulation.sys.pos, .sys.neg -- insulation of the HV system in kOhm (plus / minus side)
+    xvg.b.insulation.bat.pos, .bat.neg -- insulation of the battery in kOhm
+    xvg.b.insulation.min             -- the lowest of the four
+    xvg.b.limit.charge, .discharge   -- current the battery management allows in A
+    xvg.b.limit.charge.pred, .discharge.pred -- its predictive limits in A
+- VW e-Golf: xvg obd ident [wake] reads the software and hardware part numbers of the battery
+    management, charge manager, charger and gateway (log and xvg obd status).
+  New commands:
+    xvg obd ident [wake]
 - Server V2 (MP): added an optional liveness check in the web UI. When enabled, the client sends
     an MP ping after the configured period without inbound traffic and reconnects if no response is
     received within another 30 seconds. When disabled, the existing `timeout.rx` workaround remains

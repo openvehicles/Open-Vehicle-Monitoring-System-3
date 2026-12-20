@@ -48,6 +48,7 @@ class OvmsVehicleHyundaiVFL : public OvmsVehicle
     void MetricModified(OvmsMetric* metric) override;
 
   protected:
+    void Ticker1(uint32_t ticker) override;
     void Ticker60(uint32_t ticker);
 
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
@@ -57,6 +58,7 @@ class OvmsVehicleHyundaiVFL : public OvmsVehicle
 
   protected:
     void PollerStateTicker(canbus *bus) override;
+    void NotifiedVehicleAux12vStateChanged(OvmsBatteryState new_state, const OvmsBatteryMon &monitor) override;
     void IncomingPollReply(const OvmsPoller::poll_job_t &job, uint8_t* data, uint8_t length) override;
     char m_vin[18];
     
@@ -101,6 +103,21 @@ class OvmsVehicleHyundaiVFL : public OvmsVehicle
 
     // Charge phase detection:
     float               m_charge_lastsoc = 0;
+
+    // Sleep mode: stop polling while the car is off.
+    //  The car state is taken from the standard aux battery monitor
+    //  (12V charged by the LDC => car switched on or charging).
+    void UpdateSleepGate();
+    void SleepEnter();
+    void SleepLeave(const char *reason);
+    bool                m_cfg_sleep_enable = true;
+    float               m_cfg_sleep_v12on = 13.3;     // V: aux monitor charging threshold
+    int                 m_cfg_sleep_delay = 120;      // s: idle time before polling stops
+    volatile bool       m_aux_charging = false;       // aux monitor: 12V is being charged
+    bool                m_sleeping = false;
+    uint32_t            m_idle_since = 0;
+    uint32_t            m_wake_until = 0;
+    OvmsMetricBool      *m_xhi_sleep = NULL;
 };
 
 #endif // __VEHICLE_HYUNDAI_IONIQVFL_H__
