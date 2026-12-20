@@ -116,6 +116,10 @@ class VWeGolfBatteryControl {
                                            // profile-0 RMW, NO trigger). Amps are clamped to 2-32
                                            // (0x20 hard cap, see .cpp).
 
+    // Charge mode of the last ChargeState (bap::egolf::ChargeModeValue), 0xFF = none received yet. Kept while the
+    // bus sleeps, like the other charge values. RX task.
+    uint8_t ChargeMode() const { return m_chs_mode; }
+
     // Read-only: fetch the full charge-profile array (all "charge locations", profiles 0-3) and
     // publish them for the CLI. Runs the same wake -> handshake -> profile-array GET path as the
     // climate/charge commands but STOPS at the read — it never arms, triggers, or writes a profile,
@@ -429,6 +433,7 @@ class VWeGolfBatteryControl {
     HeldAbort m_cs_abort;                  // climate state machine
     HeldAbort m_hs_abort;                  // seat / window heating state machine
     uint8_t  m_chs_state          = 0xFF;  // last chargeState
+    uint8_t  m_chs_mode           = 0xFF;  // last chargeMode
     uint8_t  m_plug_lock_state    = 0xFF;  // last plug lockState
     bool     m_status_cleared     = false; // ClearStatus() done since the last status property
 

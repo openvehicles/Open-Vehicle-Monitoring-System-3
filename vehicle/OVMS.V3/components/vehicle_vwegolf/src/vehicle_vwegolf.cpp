@@ -61,6 +61,18 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     m_sidelights     = MyMetrics.InitBool("xvg.v.e.sidelights", SM_STALE_MID, false);
     m_rhd_metric     = MyMetrics.InitBool("xvg.v.rhd", SM_STALE_NONE, false);
 
+    // Car state (UpdateCarState): re-evaluated every second, so it never goes stale. Starts OFF until a
+    // bus shows activity.
+    m_state_metric        = MyMetrics.InitString("xvg.v.state", SM_STALE_NONE, "off");
+    m_state_reason_metric = MyMetrics.InitString("xvg.v.state.reason", SM_STALE_NONE, "KCAN and FCAN silent");
+    StandardMetrics.ms_v_env_aux12v->SetValue(false);
+
+    // Battery variant (VariantUpdate): unknown until the config, the stored result or the VIN names it.
+    m_variant_metric        = MyMetrics.InitInt("xvg.b.variant", SM_STALE_NONE, VWEGOLF_VARIANT_UNKNOWN);
+    m_variant_source_metric = MyMetrics.InitString("xvg.b.variant.source", SM_STALE_NONE, "unknown");
+    // The base class reads the config before this object exists (ConfigChanged), so evaluate it here.
+    VariantUpdate();
+
     // The J533 gateway rebroadcasts the powertrain/HV frames the module reads — gear (0x187),
     // VIN (0x6B4), SoC, pack current/voltage, speed — onto KCAN (CAN3) with the comfort/clima traffic,
     // so a single KCAN tap sees everything while KCAN is awake (confirmed in drive captures: gear and
@@ -163,9 +175,16 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
             CommandClearTimer(writer, argc, argv);
         },
         "<slot 1-3>", 1, 1);
+
+    // OBD diagnostics on can1 (opt-in): `xvg obd ...`, xvg.b.bms.mode.
+    ObdInit(cmd_vweg);
 }
 
 OvmsVehicleVWeGolf::~OvmsVehicleVWeGolf() {
+#ifdef CONFIG_OVMS_COMP_WEBSERVER
+    MyWebServer.DeregisterPage("/xvg/battmon");
+#endif
+    ObdShutdown();
     MyEvents.DeregisterEvent(TAG);
     MyCommandApp.UnregisterCommand("xvg");
     ESP_LOGI(TAG, "Stop vehicle module: VW e-Golf");
@@ -216,6 +235,9 @@ void OvmsVehicleVWeGolf::SetFcanFilter() {
 }
 
 void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
+    m_fcan_idle_ticks = 0;  // FCAN activity counts for the car state even while KCAN is awake
+    m_obd_fcan_ms = VWeGolfNowMs();  // OBD send gate
+
     // FCAN charging fallback. While KCAN is awake it carries all of these frames itself, so FCAN is
     // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands.
     if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) return;
@@ -237,6 +259,7 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     m_bus_idle_ticks = 0;
+    m_obd_kcan_ms = VWeGolfNowMs();  // OBD send gate
     if (p_frame->MsgID == bap::egolf::kCanIdStatus) m_kcan_bcu_rx++;  // `wakeup` waits for the BCU
 
     DecodeFrame(p_frame);
@@ -352,11 +375,15 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // positive while charging, whereas ms_v_bat_current / ms_v_bat_power are output-
             // positive (negative while charging). Without this the app's charge screen shows 0 A.
             // The charging flag is driven by 0x594; when it clears we zero these there.
+            // While mains readings come in over the OBD diagnostics, v.c.* shows those instead.
             if (StandardMetrics.ms_v_charge_inprogress->AsBool()) {
-                StandardMetrics.ms_v_charge_current->SetValue(
-                    -StandardMetrics.ms_v_bat_current->AsFloat());
-                StandardMetrics.ms_v_charge_power->SetValue(
-                    -StandardMetrics.ms_v_bat_power->AsFloat());
+                if (!ChargeMainsFresh()) {
+                    StandardMetrics.ms_v_charge_current->SetValue(
+                        -StandardMetrics.ms_v_bat_current->AsFloat());
+                    StandardMetrics.ms_v_charge_power->SetValue(
+                        -StandardMetrics.ms_v_bat_power->AsFloat());
+                }
+                ChargePackSide(-StandardMetrics.ms_v_bat_power->AsFloat());
             }
             // ESP_LOGV(TAG, "0x0191 I=%.1fA V=%.2fV", StandardMetrics.ms_v_bat_current->AsFloat(),
                      // StandardMetrics.ms_v_bat_voltage->AsFloat());
@@ -509,10 +536,19 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 bool was_charging = StdMetrics.ms_v_charge_inprogress->AsBool();
                 bool is_charging = (d[3] & 0x20) != 0;  // bit 5 of d[3]
                 StdMetrics.ms_v_charge_inprogress->SetValue(is_charging);
+                // Before the charge state changes, so the charge notifications have the right energy values.
+                // v.c.charging is kept over a module restart, so the first frame after one counts as a start too.
+                if (is_charging && (!was_charging || !m_charge_frame_seen)) ChargeStarted();
+                m_charge_frame_seen = true;
+                if (!is_charging) {
+                    if (was_charging) ChargeEnded();
+                    m_charge_energy_new = true;
+                }
                 if (is_charging) {
                     StdMetrics.ms_v_charge_state->SetValue("charging");
-                    StdMetrics.ms_v_charge_voltage->SetValue(
-                        StandardMetrics.ms_v_bat_voltage->AsFloat());
+                    if (!ChargeMainsFresh())
+                        StdMetrics.ms_v_charge_voltage->SetValue(
+                            StandardMetrics.ms_v_bat_voltage->AsFloat());
                 } else if (was_charging) {
                     // Only flag "stopped" on a genuine charging->not-charging transition, NOT on
                     // every idle frame. Writing "stopped" unconditionally means the first idle
@@ -831,6 +867,9 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 // Set the VIN now that we've received all three parts.
                 m_vin_buf[17] = '\0';
                 StandardMetrics.ms_v_vin->SetValue(m_vin_buf);
+                // Evaluated in Ticker1, not here: this is the CAN RX task, and VariantUpdate may write the
+                // config (flash) and runs on the events task otherwise (ConfigChanged).
+                __atomic_store_n(&m_variant_vin_ready, true, __ATOMIC_SEQ_CST);
             }
             break;
         }
@@ -994,12 +1033,96 @@ void OvmsVehicleVWeGolf::UpdateLocked() {
 // Periodic tickers
 // ---------------------------------------------------------------------------
 
+void OvmsVehicleVWeGolf::ConfigChanged(OvmsConfigParam* param) {
+    if (param && param->GetName() != "xvg") return;
+    ObdConfigChanged();
+    VariantUpdate();
+}
+
+void OvmsVehicleVWeGolf::VariantUpdate() {
+    const std::string config = MyConfig.GetParamValue("xvg", "variant", "auto");
+    const std::string stored = MyConfig.GetParamValue("xvg", "variant.detected", "");
+    const VWeGolfVariantResult from_vin =
+        VWeGolfVariantFromVin(m_vin_parts_received == 0x07 ? m_vin_buf : nullptr);
+    std::string stored_source;
+    const int stored_variant = VWeGolfVariantStoredParse(stored, stored_source);
+    const bool stored_by_capacity = stored_source == VWeGolfVariantSourceName(VWeGolfVariantSource::Capacity);
+    const VWeGolfVariantResult r = VWeGolfVariantResolve(config, from_vin, stored_variant, stored_by_capacity);
+
+    // Keep what the VIN says for the time after a module restart: 0x6B4 is sent on KCAN only, which may stay
+    // asleep for hours (AC charging). Written only when it changes, and never over a 300 proven by capacity.
+    if (from_vin.variant != VWEGOLF_VARIANT_UNKNOWN && !stored_by_capacity) {
+        const std::string detected = VWeGolfVariantStoredText(from_vin.variant, from_vin.source);
+        if (stored != detected) MyConfig.SetParamValue("xvg", "variant.detected", detected);
+    }
+
+    m_variant_metric->SetValue(r.variant);
+    m_variant_source_metric->SetValue(VWeGolfVariantSourceName(r.source));
+    const bool changed = !m_variant_logged || r.variant != m_variant.variant || r.source != m_variant.source;
+    const bool variant_changed = r.variant != m_variant.variant;
+    m_variant = r;
+    m_variant_logged = true;
+    if (!changed) return;
+    if (r.variant == VWEGOLF_VARIANT_UNKNOWN)
+        ESP_LOGI(TAG, "Battery variant unknown (set it with: config set xvg variant 190|300)");
+    else if (r.source == VWeGolfVariantSource::Stored)
+        ESP_LOGI(TAG, "Battery variant %d (stored from an earlier %s)", r.variant, stored_source.c_str());
+    else
+        ESP_LOGI(TAG, "Battery variant %d (%s)", r.variant, VWeGolfVariantSourceName(r.source));
+    // The state of health depends on the nominal capacity.
+    if (variant_changed) {
+        ObdHealthPublish();
+        ObdHistPublish();
+    }
+}
+
+void OvmsVehicleVWeGolf::CarIdentityCheck() {
+    if (m_vin_parts_received != 0x07 || strlen(m_vin_buf) != 17) return;
+    const std::string id(m_vin_buf + 11, 6);  // VIN characters 12-17: the production serial
+    const std::string stored = MyConfig.GetParamValue("xvg", "car.id", "");
+    if (stored == id) return;
+    if (!stored.empty()) {
+        ESP_LOGW(TAG, "Different car (VIN ...%s, values were from ...%s): stored battery values cleared",
+                 id.c_str(), stored.c_str());
+        MyConfig.DeleteInstance("xvg", "variant.detected");
+        MyConfig.DeleteInstance("xvg", "soh.precise");
+        MyConfig.DeleteInstance("xvg", "health.last");
+        ObdHealthForget();
+    }
+    // No car stored yet (first VIN, or values from before this check existed): they are taken as this car's.
+    MyConfig.SetParamValue("xvg", "car.id", id.c_str());
+}
+
+void OvmsVehicleVWeGolf::VariantCapacityEvidence(float capacity_ah) {
+    if (capacity_ah <= VWEGOLF_VARIANT_300_MIN_AH) return;
+    // An explicit setting still wins, but this one contradicts the measurement (the SOH would read above 100 %).
+    if (MyConfig.GetParamValue("xvg", "variant", "auto") == "190")
+        ESP_LOGW(TAG, "xvg variant is set to 190, but the battery reports %.1f Ah: only a 300 has more than %.0f Ah. "
+                      "Check the setting (config set xvg variant auto)",
+                 capacity_ah, VWEGOLF_VARIANT_300_MIN_AH);
+    const std::string proof = VWeGolfVariantStoredText(VWEGOLF_VARIANT_300, VWeGolfVariantSource::Capacity);
+    if (MyConfig.GetParamValue("xvg", "variant.detected", "") != proof) {
+        ESP_LOGI(TAG, "Battery capacity %.1f Ah: only a 300 has more than %.0f Ah", capacity_ah,
+                 VWEGOLF_VARIANT_300_MIN_AH);
+        MyConfig.SetParamValue("xvg", "variant.detected", proof);
+    }
+    VariantUpdate();
+}
+
 void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     OvmsVehicle::Ticker1(ticker);
+
+    // VIN completed on the RX task since the last tick (see the 0x6B4 decode).
+    if (Atomic_Get(m_variant_vin_ready)) {
+        __atomic_store_n(&m_variant_vin_ready, false, __ATOMIC_SEQ_CST);
+        CarIdentityCheck();
+        VariantUpdate();
+    }
 
     // Count consecutive seconds of KCAN silence. IncomingFrameCan3 resets this to 0
     // whenever a frame arrives, so it measures how long since the last activity.
     if (m_bus_idle_ticks < 254) m_bus_idle_ticks++;
+    if (m_fcan_idle_ticks < 254) m_fcan_idle_ticks++;
     if (m_oem_ocu_idle_ticks < 254) m_oem_ocu_idle_ticks++;
 
     bool bus_alive = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
@@ -1031,16 +1154,21 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         m_hv_active || StandardMetrics.ms_v_charge_inprogress->AsBool() ||
         StandardMetrics.ms_v_env_hvac->AsBool());
 
+    UpdateCarState();
+    ObdTicker1();  // can1 on / off for the OBD diagnostics, from the new car state
+
     // `wakeup` session: once a second, the NM wake request (unless a battery-control command holds its
     // own) and the 0x5A7 frame (not while the car's own OCU is present). Ends after
     // VWEGOLF_WAKE_HOLD_SECS with a release frame, or when the bus has gone idle. Do NOT clear metrics
     // here — decoders own them; stale-expire handles freshness. (Clearing charge_inprogress would
     // falsely show "not charging" during CCS DC, which keeps KCAN silent while actively charging.)
+    // A read session (`xvg obd read wake`) keeps the session going past VWEGOLF_WAKE_HOLD_SECS until its reads are
+    // done, never longer than VWEGOLF_READ_MAX_SECS.
     if (m_wake_session) {
         if (m_wake_secs < 255) m_wake_secs++;
         if (just_went_idle) {
             EndWakeSession("KCAN idle", false);
-        } else if (m_wake_secs >= VWEGOLF_WAKE_HOLD_SECS) {
+        } else if ((m_wake_secs >= VWEGOLF_WAKE_HOLD_SECS && !m_read_hold) || m_wake_secs >= VWEGOLF_READ_MAX_SECS) {
             EndWakeSession("hold time over", bus_alive);
         } else if (bus_alive) {
             if (!m_batctrl.WakeActive()) SendWakeNm(false);
@@ -1057,6 +1185,82 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // self-contained (spare-node NM wake on KCAN, independent of the OCU heartbeat above)
     // and owns ms_v_env_hvac, including clearing it when the bus sleeps.
     m_batctrl.Ticker1(bus_alive);
+}
+
+const char* VWeGolfCarStateName(uint8_t state) {
+    switch (state) {
+        case VWEGOLF_AWAKE: return "awake";
+        case VWEGOLF_CHARGING: return "charging";
+        case VWEGOLF_ON: return "on";
+        default: return "off";
+    }
+}
+
+// Car-state model, from passive evidence only. It sends nothing: the state only tells later code when
+// diagnostic requests may be sent (CHARGING; the other states only for `xvg obd read`).
+//   CHARGING  charging flag (0x594, from KCAN or, while KCAN sleeps, FCAN) and a bus still active: the
+//             flag alone stays set after a silent stop by design (CCS keeps KCAN silent while charging)
+//   ON        ignition on (KL15 from 0x3C0; READY not required)
+//   AWAKE     any frame on KCAN or FCAN within VWEGOLF_BUS_TIMEOUT_SECS
+//   OFF       both buses silent (the car is asleep)
+// CHARGING and ON are entered only after their evidence has held for VWEGOLF_STATE_ENTRY_SECS (start-up
+// frames, flapping). Leaving them is immediate, so polling stops as soon as charging ends or the
+// ignition goes off, well before the car sleeps. Switching between the two goes through AWAKE.
+void OvmsVehicleVWeGolf::UpdateCarState() {
+    const bool kcan = m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
+    const bool fcan = m_fcan_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS;
+
+    uint8_t want;
+    const char* reason;
+    if (StandardMetrics.ms_v_charge_inprogress->AsBool() && (kcan || fcan)) {
+        want = VWEGOLF_CHARGING;
+        reason = kcan ? "charging, KCAN" : "charging, FCAN (KCAN asleep)";
+    } else if (m_kl15_on && kcan) {
+        want = VWEGOLF_ON;
+        reason = "ignition on";
+    } else if (kcan || fcan) {
+        want = VWEGOLF_AWAKE;
+        reason = kcan ? "KCAN active" : "FCAN active (KCAN asleep)";
+    } else {
+        want = VWEGOLF_OFF;
+        reason = "KCAN and FCAN silent";
+    }
+
+    uint8_t next = want;
+    if ((want == VWEGOLF_CHARGING || want == VWEGOLF_ON) && want != m_car_state) {
+        if (want != m_car_state_pending) {
+            m_car_state_pending = want;
+            m_car_state_pending_secs = 0;
+        }
+        if (++m_car_state_pending_secs < VWEGOLF_STATE_ENTRY_SECS)
+            next = VWEGOLF_AWAKE;  // not yet; leaves the other polling state at once
+    }
+    const bool pending = next != want;
+    if (!pending) {
+        m_car_state_pending = VWEGOLF_OFF;
+        m_car_state_pending_secs = 0;
+    }
+
+    const bool changed = next != m_car_state;
+    if (changed) {
+        ESP_LOGI(TAG, "Car state: %s -> %s (%s%s)", VWeGolfCarStateName(m_car_state), VWeGolfCarStateName(next),
+                 reason, pending ? ", pending" : "");
+        m_car_state = next;
+        m_state_metric->SetValue(VWeGolfCarStateName(next));
+        PollSetState(next);  // queued for the poller task; ObdSyncPollState resends it if it got lost
+    }
+    if (reason != m_state_reason || pending != m_state_reason_pending) {
+        m_state_reason = reason;
+        m_state_reason_pending = pending;
+        std::string text(reason);
+        if (pending) text += ", pending";
+        if (text != m_state_reason_metric->AsString()) {
+            if (!changed) ESP_LOGI(TAG, "Car state: %s (%s)", VWeGolfCarStateName(next), text.c_str());
+            m_state_reason_metric->SetValue(text);
+        }
+    }
+    // Every second, not only on a change: the standard metric goes stale after 120 s otherwise.
+    StandardMetrics.ms_v_env_aux12v->SetValue(m_car_state != VWEGOLF_OFF);
 }
 
 // ---------------------------------------------------------------------------
@@ -1131,6 +1335,23 @@ bool OvmsVehicleVWeGolf::WakeKcanBus() {
     return true;
 }
 
+void OvmsVehicleVWeGolf::StartWakeHold() {
+    // The car is awake already (KCAN active): no controller reset and no wake burst. Starts a wake session as
+    // `wakeup` does, without its wake burst: Ticker1 then sends the NM request (spare node, reason "status") and,
+    // while the car's own OCU is silent, the usual 0x5A7 frame once a second, until the session is released.
+    // A session already running (e.g. a `wakeup`) is joined: its time starts again from here.
+    if (m_wake_session) {
+        m_wake_secs = 0;
+        return;
+    }
+    ESP_LOGI(TAG, "Wake hold: NM request as node 0x%02X", VWEGOLF_NM_WAKE_NODE);
+    m_wake_nm.Start(vwegolf_nm::REASON_STATUS, WakeNowMs());
+    SendWakeNm(false);
+    m_wake_secs = 0;
+    m_wake_ocu_noted = false;
+    m_wake_session = true;
+}
+
 void OvmsVehicleVWeGolf::SendWakeNm(bool release) {
     uint8_t data[8];
     if (release)
@@ -1143,6 +1364,8 @@ void OvmsVehicleVWeGolf::SendWakeNm(bool release) {
 void OvmsVehicleVWeGolf::EndWakeSession(const char* why, bool release) {
     if (!m_wake_session) return;
     m_wake_session = false;
+    // Whatever ended it: a read no longer holds anything (and must not end a later session as its own).
+    m_read_hold = false;
     // Withdraw the wake request, as the OCU does, unless a battery-control command still holds it.
     if (release && !m_batctrl.WakeActive()) SendWakeNm(true);
     ESP_LOGI(TAG, "Wake session ended: %s", why);

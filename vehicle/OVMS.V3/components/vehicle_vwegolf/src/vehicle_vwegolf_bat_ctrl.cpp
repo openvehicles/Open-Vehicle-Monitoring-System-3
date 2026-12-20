@@ -1190,6 +1190,7 @@ void VWeGolfBatteryControl::HandleChargeState(const uint8_t* body, uint16_t len,
 
     const uint8_t prev = m_chs_state;
     m_chs_state = chs.state;
+    m_chs_mode = chs.mode;
 
     // Charging itself stays on 0x594 (ms_v_charge_*) and SOC on 0x131; this only adds the BCU's view.
     m_ms_charge_mode->SetValue(mode);
