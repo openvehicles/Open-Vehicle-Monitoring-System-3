@@ -1,6 +1,367 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Server V3 (MQTT):
+    - Emit V3-specific app connection events alongside `app.connected`/`app.disconnected` and listen
+      only to `server.v3.app.*` so V2 app connects do not trigger V3 metric transmissions.
+  New events:
+    server.v3.app.connected          -- one or more remote V3/MQTT apps have connected
+    server.v3.app.disconnected       -- no remote V3/MQTT apps are currently connected
+- Server V2 (MP):
+    - Emit V2-specific app connection events alongside `app.connected`/`app.disconnected`.and listen
+      only to `server.v2.app.*` so V3 app connects do not trigger V2 metric transmissions.
+  New events:
+    server.v2.app.connected          -- one or more remote V2 apps have connected
+    server.v2.app.disconnected       -- no remote V2 apps are currently connected
+- Nissan Leaf ZE1: car on is detected from the ready lamp.
+- smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
+    with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
+    in the ADC (`/xsq/adc`) and Trickle Charge (`/xsq/trickle`) web UI pages.
+  New config:
+    [xsq] 12v.chg.threshold           -- 12V charging detection & ADC calibration voltage threshold (12.70–14.30 V, default: 13.10 V)
+- VW e-Golf: remote climate, charge start / stop and charge current commands run one at a time. A
+    command sent while another is still running is refused with an alert on xvg.climate /
+    xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
+    re-arming the car's profile under the running one. A command that times out while the car still
+    reports it as processing says so in its failure alert.
+- Nissan Leaf: lock and unlock check the vehicle PIN (config password/pin), for every model year.
+    They are refused when no PIN is set.
+- Nissan Leaf (not ZE1): body commands through the BCM on the CAR bus.
+    Lock and unlock use them with the model year set to 2013, 2014 or 2015.
+  New commands:
+    xnl chargeport                     -- Open the charge port lid
+    xnl horn                           -- Sound the horn
+    xnl flash                          -- Flash the exterior lights
+    xnl buzzer                         -- Sound the key warning buzzer
+  New config:
+    [xnl] control.enabled (bool, default no) -- Master switch for the body commands
+  New notification:
+    [alert] v-nissanleaf.lock.status   -- Lock or unlock not confirmed by the lock state (0x60d),
+                                          or alarm still armed after an unlock
+- VW e-Golf: a command the battery control unit rejects now gives the car's error code in the
+    failure alert and the log, e.g. "rejected by the battery control unit: start refused, charge
+    plug not locked (error 0x42)" for a charge start with the cable unplugged or not locked; codes
+    not seen on a car yet read "unknown error (error 0xNN)". Console commands (charge profile / timer) rejected by the car say so instead of
+    "The vehicle did not respond".
+- VW e-Golf: charge values stay live while the car charges with KCAN asleep (AC charging). The module
+    now also listens on FCAN (can2, listen-only, never transmits) and uses it only while KCAN is
+    silent: SoC, pack current / voltage / power, charge current / power, charging state, type and
+    time to full, pack temperature and energy content, and the battery control unit's plug /
+    charge / climate status. An MCP2515 hardware filter passes only these frames (about 70 of
+    FCAN's ~900 frames/s); it is set again whenever can2 restarts. The range estimate is not
+    included and keeps its last value until KCAN wakes up.
+- Nissan Leaf, model year set to 2013 or later (not ZE1):
+    - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
+      set when shifting to D or R and the trip counters were not reset.
+    - v.e.alarm follows the theft alarm flag of the BCM (0x358 byte 4 bit 2).
+    - The CAN2 filter also admits 0x358, 0x35d, 0x50a, 0x50d, 0x510, 0x625 and 0x765.
+  New metrics:
+    xnl.v.c.lock.switch                -- position of the charge connector lock switch (lock, auto, unlock)
+    xnl.cc.reardefrost                 -- bool: rear defogger relay request of the BCM (0x35d byte 0 bits 2-1)
+  New events:
+    vehicle.alarm.armed, vehicle.alarm.unarmed -- follow the armed flag of the BCM (0x358 byte 1 bit 3)
+- VW e-Golf: plug, charge and climate status from the battery control unit (BAP PlugState /
+    ChargeState / ClimateState, LSG 0x25), as metrics and alerts. v.e.hvac follows the car's remote
+    climate state while the car is not switched on (the clima ECU's 0x5EA bit otherwise),
+    v.e.heating / v.e.cooling follow the climate mode, and xvg.v.env.heated_front_window now shows
+    the windscreen heater running as reported by the car (it showed the heating request, KCAN 0x594).
+    Alerts when remote climate or seat / window heating stops or does not start for a reason
+    (xvg.climate, held 15 s, not when the driver switches the car on or opens it), and when charging
+    is aborted or the charge port lock reports an error (xvg.charge).
+  New metrics:
+    xvg.v.env.climate.state          -- remote climate state (idle, running, completed, aborted: <reason>, ...)
+    xvg.v.env.climate.heaterstate    -- remote seat / window heating state, same values
+    xvg.v.env.climate.mode           -- climate mode (climating, heating, cooling, defrost, ventilation)
+    xvg.v.env.climate.heaters        -- seat / window heaters running
+    xvg.v.env.climate.raw            -- climate status bytes (diagnosis)
+    xvg.v.env.heated_rear_window     -- bool: rear window heating running in a remote session
+    xvg.v.c.bcu.mode                 -- charge mode (off, AC, DC, conditioning, ...)
+    xvg.v.c.bcu.state                -- charge state (idle, running, completed, aborted: <reason>, ...)
+    xvg.v.c.bcu.remaining            -- remaining charge time in minutes (-1 = none)
+    xvg.v.c.bcu.startreason          -- what started the charge (timer 1-4, immediately, ...)
+    xvg.v.c.bcu.raw                  -- charge status bytes (diagnosis)
+    xvg.v.c.plug.state               -- plugged / unplugged
+    xvg.v.c.plug.supply              -- power supply state (inactive, active, charging station connected)
+    xvg.v.c.plug.lock                -- charge port lock (locked / unlocked)
+    xvg.v.c.plug.lockerror           -- charge port lock error (no error, auto-lock error, unlock error)
+- Server V2 (MP): added an optional liveness check in the web UI. When enabled, the client sends
+    an MP ping after the configured period without inbound traffic and reconnects if no response is
+    received within another 30 seconds. When disabled, the existing `timeout.rx` workaround remains
+    in effect.
+    [server.v2] liveness.enabled (bool, default false)
+    [server.v2] updatetime.probe (int, default: 60, minimum: 10 seconds)
+- Network Manager / WiFi / Cellular / Power Management:
+    - Added centralized V2/V3 server connection check in `OvmsNetManager` (`[network] wifi.conncheck.v2v3`,
+      configurable in both WiFi and Cellular web UIs, enabled by default when V2 or V3 server is active).
+      When the active network interface has IP connectivity but fails the V2/V3 online check for 120s,
+      `OvmsNetManager` triggers an automatic reconnect (WiFi scan/reconnect or cellular `NetLoss` PDP/PPP
+      reset on first failure; 300s WiFi client disconnect fallback or cellular modem restart on subsequent
+      failures) and reports the online/check status in `network status`, `wifi status`, and `cellular status`.
+    - Added option to prioritize cellular modem over WiFi while the vehicle is switched on
+      (`[network] modem.prefer.on`).
+    - Improved `[network] wifi.bad.reconnect` handling: skip access points with RSSI at or below the
+      configured `wifi.sq.bad` threshold during WiFi scans and ensure immediate disconnect/reconnect
+      even if signal quality never reached the `wifi.sq.good` threshold after association.
+    - Added WiFi flapping timeout (`[network] wifi.flap.timeout`, configurable in the WiFi web UI,
+      default 5 minutes): when a WiFi connection drops due to bad signal while a cellular modem
+      connection is active, reconnecting to the same WiFi station (BSSID/SSID) is paused for the
+      configured duration while allowing connections to other known access points. The pause is
+      cleared automatically if the cellular connection is lost or upon manual WiFi restart/reconnect.
+    - Power Management: use V2/V3-aware WiFi online state for `modemoff_wifi_delay`, `wifioff_if_disconnected`,
+      and `modem_wifi_fallback` (with a 5-minute fallback delay on server link loss and immediate event-based
+      fallback on `network.wifi.sta.bad` / `network.wifi.down`), and defer restoring `notcharging_timer`
+      from `parktime` by 10 minutes after boot.
+  New configs:
+    [network] wifi.conncheck.v2v3 (bool, default auto) -- require active V2/V3 server connection for online state
+    [network] modem.prefer.on (bool, default false)    -- prefer cellular modem over WiFi when vehicle is on
+    [network] wifi.flap.timeout (int, default 5)       -- pause reconnect to same WiFi AP after bad-signal drop when modem is active (minutes, 0 = disabled)
+- Time / Cellular: added automatic timezone detection via cellular network (NITZ) and GPS lookup,
+    and optional system time synchronization from cellular network (NITZ).
+    When enabled (`[modem] enable.autotz`), cellular NITZ updates the timezone dynamically in memory
+    from network signaling without flash wear. When `[modem] enable.gsmtime` is enabled, NITZ
+    additionally updates system time as a stratum 3 provider if neither NTP nor GPS time is available.
+    A new CLI command `time autoset` and a web UI button under Vehicle configuration allow one-click
+    timezone detection via the Open-Meteo HTTP API based on the vehicle's GPS coordinates, with an
+    automatic fallback to the active NITZ timezone if GPS or network is unavailable.
+  New command:
+    time autoset                                      -- lookup and set timezone from GPS coordinates via HTTP API (with NITZ fallback)
+  New config:
+    [modem] enable.autotz (bool, default false)       -- automatically set timezone dynamically from cellular network (NITZ)
+    [modem] enable.gsmtime (bool, default false)      -- set system time from cellular network (NITZ)
+- smart EQ: added scheduled park-time 12V trickle charging, dedicated 12V trickle charge start
+    voltage threshold, and HV contactor alert CAN write lock
+  New configs:
+    [xsq] 12v.trickle.charging        -- Voltage threshold to start 12V trickle charging (11.50–12.50 V, default: 12.00 V)
+    [xsq] 12v.trickle.park.days       -- Trickle after park days (0 = disabled, 1–60 days, default: 0)
+    [xsq] 12v.trickle.park.time       -- Scheduled time (local time ``HH:MM``, default: ``12:00``)
+    [xsq] 12v.trickle.park.duration   -- Park trickle duration (5 / 10 / 15 / 20 / 25 / 30 min, default: 10 min)
+    [xsq] canwrite.alert              -- Lock CAN write options when an unexpected HV contactor cycle jump (>100) is detected (bool, default: no)
+  New commands:
+    xsq settrickle [args]             -- Show/configure park-time 12V trickle charging (<days>/<HH:MM>[/<duration>] | 0)
+- Maxus eDeliver 3: added support for MJ2022+ (CATL LFP) vans
+  New metrics:
+    xmg.v.bat.lfp                                     -- bool: yes = MJ2022+ CATL LFP battery detected
+- Server V3 (MQTT): added topic API for asynchronous JavaScript execution/evaluation.
+    Topic scheme:
+      <prefix>/client/<clientid>/jscommand/<cmdid>    -- payload: JavaScript code/scriptlet
+      <prefix>/client/<clientid>/jsresponse/<cmdid>   -- payload: text output of execution
+    The V3 perl client `ovms_v3shell.pl` now supports calling JavaScript methods via this API
+    by entering a '$' at the prompt followed by the JavaScript command to execute, example:
+      OVMS# $JSON.print(meminfo())
+    Note: no automatic serialization of native JavaScript types returned.
+- Server V2 (MP): added MP API command 8 for asynchronous JavaScript execution/evaluation.
+    Message scheme:
+      Request:  `C8,<cmdid>,<command>`
+      Response: `c8,<retcode>,<cmdid>,<output>`
+    Perl client example: `cmd.pl 8 '1,JSON.print(meminfo())'`
+    Details: https://docs.openvehicles.com/en/latest/protocol_v2/commands.html
+    Note: no automatic serialization of native JavaScript types returned.
+- OTA / Cellular / Server V2 & V3: improve OTA flash reliability over cellular connections by
+    pre-erasing the target partition via HTTP HEAD before starting the download, writing in
+    512-byte flash slices with HTTP Range resume support, lowering the cellular UART RX FIFO
+    full threshold, and introducing OTA flash lifecycle events to pause background traffic
+    (cellular status polling, GPS NMEA stream, Server V2 & V3 metric/notification transmissions)
+    while an OTA flash operation is in progress. Added command and web UI button to
+    cooperatively abort an active OTA flash operation and invalidate the incomplete target
+    partition header.
+  New command:
+    ota flash abort                                   -- abort active OTA flash operation
+  New events:
+    ota.flash.starting                                -- signaled before OTA flash begins
+    ota.flash.done                                    -- signaled after OTA flash succeeded
+    ota.flash.abort                                   -- signaled when OTA flash was aborted/failed
+- WiFi: add support for open WiFi networks (using '-' or 'OPEN' as password placeholder) and
+    per-SSID client MAC address spoofing in the web UI and configuration, reverting to the
+    default hardware MAC address for all other networks.
+  New config:
+    [wifi.ssid] <ssid>.ovms.mac                       -- custom client MAC address (spoofed) for <ssid>
+- Power Management: add option to power off cellular modem after configurable minutes of active
+    WiFi connection while not charging the 12V battery, an optional fallback to power the
+    modem back on if the WiFi connection is lost, and a live power status / estimated OVMS
+    current consumption overview in the web UI and CLI.
+  New feature: periodic power saving (duty-cycling / deep sleep) after configurable days of
+    inactivity (tracked independently of 12V trickle charging), reset upon vehicle.on event.
+  New commands:
+    pmgmt status                                      -- show power status and estimated consumption
+    pmgmt config                                      -- show power management configuration
+    pmgmt poweroff <modem|wifi|both>                  -- power off modem, wifi or both as if delay reached
+    pmgmt poweron <modem|wifi|both>                   -- power on modem, wifi or both and reset delay timers
+    pmgmt powersaving set <modem|wifi|both|deepsleep [days]> -- set periodic power saving target
+    pmgmt powersaving ctrl <on|off>                   -- enable or disable periodic power saving mode
+    pmgmt powersaving on [modem|wifi|both|deepsleep [days]] -- activate periodic power saving immediately
+    pmgmt powersaving off                             -- deactivate periodic power saving immediately
+    pmgmt powersaving status                          -- show periodic power saving status
+  New configs:
+    [power] modemoff_wifi_delay (int, default 0)      -- delay in minutes before modem is turned off when WiFi connected (0 = disabled)
+    [power] modem_wifi_fallback (bool, default false) -- turn on modem when WiFi disconnects
+    [power] wifioff_if_disconnected (bool, default false) -- turn off WiFi after wifioff_delay only when no active WiFi connection exists
+    [power] powersaving.enabled (bool, default false) -- enable periodic power saving
+    [power] powersaving.days (int, default 4)         -- inactivity days threshold
+    [power] powersaving.deepsleep_days (int, default 9) -- limit deepsleep to x days before switching to both (0 = unlimited)
+    [power] powersaving.target (string, default both) -- target action (modem, wifi, both, deepsleep)
+    [power] powersaving.interval (int, default 6)     -- duty-cycle interval in hours
+    [power] powersaving.duration (int, default 15)    -- duty-cycle duration in minutes
+- Server V2: disable legacy V2/MP App/client workaround of changing commas in command responses
+    and text notifications into semicolons, add configuration option to enable if still needed.
+  New config:
+    [server.v2] workaround.legacy_field_enc   -- yes = enable comma mangling, default no
+- smart EQ: Added a trickle charge configuration Website
+  New command:
+    xsq climate <minutes>         -- start pre-conditioning for xx minutes
+    xsq trickle <minutes>         -- start trickle 12V charge for xx minutes
+  New configs:
+  - [xsq] 12v.trickle.time (int, default 10)  -- trickle time in minutes
+- New vehicle: Toyota e-TNGA platform, supporting the Subaru Solterra (SUBSOL) and the
+    Toyota bZ4X (TOYBZ4X) via the OBD-II port. The two vehicles are thin wrappers over a shared
+    platform module which carries the CAN polling, the charging state machine and the BMS
+    handling, so support is identical on both; only the Solterra has been confirmed on hardware.
+    Support includes:
+      VIN, SOC (displayed and BMS), speed, odometer, gear and drive mode
+      Per-cell BMS voltages and temperatures, with the pack arrangement derived from the
+        battery replies at runtime so the 96-cell and the 2025/26 refresh packs both work
+      Battery capacity and state of health (v.b.cac / v.b.soh / v.b.capacity)
+      AC and DC charging: state, type, power, station and vehicle limits, charge port state
+      Charge session reports written to disk as HTML plus a per-sample CSV
+      TPMS pressures and temperatures via the gateway relay
+      12V auxiliary battery voltage, current, temperature and capacity from the EV ECU
+      Cabin and ambient temperature, HVAC power and per-trip cabin energy
+      Throttle, brake and park brake position
+    Charge control, climate control and lock/unlock are not supported.
+  New configs:
+    - [xte] tpms.pressure.warn / .alert    -- Tyre pressure warning and alert thresholds (kPa)
+    - [xte] tpms.temp.warn / .alert        -- Tyre temperature warning and alert thresholds (C)
+    - [xte] bat.nominal.ah                 -- Pack nominal capacity in Ah, the denominator for
+                                              v.b.soh (default 0 = derive from the detected
+                                              pack, established for the 96-cell pack only)
+    - [xte] bat.nominal.volt               -- Pack nominal voltage in V, used to convert the
+                                              capacity to kWh for v.b.capacity (default 0 =
+                                              derive from the detected pack)
+- Server V3 (MQTT): added an optional liveness check that can be enabled in the web UI. When
+    enabled, the MQTT client sends a ping probe after a configured idle period and reconnects if the
+    broker remains silent beyond the timeout window. The check is off by default and can be toggled
+    from Config → Server V3.
+    [server.v3] liveness.enabled (bool, default false)
+    [server.v3] updatetime.probe (int, default: 60)
+- smart EQ: added an opt-in GPS history log for driving position/vehicle data. 
+  This feature is disabled by default and must be explicitly enabled by the user from the vehicle web UI, 
+  so personal location data is not logged unless the user intentionally enables it.
+  For OVMS Connect App, this option improves tracking and fills in the waypoints if the connection to the PyOVMS V3 server has been interrupted.
+- Cellular: added shell command for USSD code transmission to simplify USSD requests via V3/MQTT.
+    If a response is received, it will be forwarded as a text notification (subtype modem.received.ussd,
+    see https://docs.openvehicles.com/en/latest/userguide/notifications.html#standard-notifications)
+    Note: USSD support and codes depend on the network provider. Commonly supported are *100# or *101#
+    to query the balance and *135# to query the phone number.
+  New command:
+    cellular sendussd <code>
+- Cellular: added Web UI settings for GPS parking holiday handling.
+    New configs:
+      [modem] gps.parkholiday (days, defaul 3)            -- parking threshold after which GPS re-activation uses the holiday multiplier
+      [modem] gps.parkholiday.multi (factor, default 5)   -- multiplier applied to the GPS re-activation delay after the holiday threshold is reached
+    The GPS re-activation delay now multiplies by the configured holiday factor once the parked time exceeds the configured holiday threshold.
+- Server V2 & V3: suspend periodic reconnect attempts on authentication failures (incorrect credentials)
+    to avoid blocking of shared public IP addresses (mobile network proxies/gateways). A new reconnect
+    attempt is triggered by changing the configuration. Changing the server configuration now also
+    automatically triggers a reconnect, and the web UI assists in tracking config change results by
+    showing the respective status and start/stop buttons after a change.
+  New notifications (+ implied events):
+    - [alert] server.v2.auth.failure         -- Incorrect server V2 login credentials
+    - [alert] server.v3.auth.failure         -- Incorrect server V3 login credentials
+- VW e-Golf: add door, window and light status from the comfort bus: lock state per door, window
+    positions and side lights. Left / right follow the steering side reported by the car, as in
+    the OEM telematics unit (verified on a left-hand-drive car only); on right-hand-drive cars this
+    also swaps the door-open metrics v.d.fl / v.d.fr and v.d.rl / v.d.rr.
+  New metrics:
+    xvg.v.d.lock.fl / .fr / .rl / .rr      -- bool: door locked
+    xvg.v.d.window.fl / .fr / .rl / .rr    -- window position in % open (0 = closed, -1 = not seen yet)
+    xvg.v.e.sidelights                     -- bool: light switch in the side-light position
+    xvg.v.rhd                              -- bool: right-hand-drive car (steering module, KCAN 0x32A)
+- VW e-Golf: set v.e.charging12v (12V battery charging) while the HV system is active (KCAN
+    0x187 HV_Bordnetz_aktiv), HV charging is in progress or remote climate is running. The DC-DC
+    converter is the only 12V charge source; Power Management relies on this metric.
+- VW e-Golf: set v.e.drivemode from the Charisma / Fahrprofilauswahl active profile
+    (KCAN 0x386): Normal/Eco/Eco+ -> 1/2/3 (matching the e-Up module), replacing the
+    incorrect B-gear-derived value.
+- VW e-Golf: add regenerative-braking strength metric xvg.v.recup (0..4: D0=0, D1=1,
+    D2=2, D3=3, B=4; -1 = N/A), decoded from the gear-selector frame 0x187.
+- VW e-Golf: correct v.b.current / v.b.power sign to the OVMS output=positive convention
+    (discharge positive, charge negative).
+- VW e-Golf: report charge current and power (v.c.current / v.c.power) while charging. The
+    comfort bus carries no AC charger-side telemetry, so these mirror the DC pack-side 0x191
+    measurement (sign-flipped to the charge convention) and are zeroed when charging stops.
+    The app's charge screen previously showed 0 A.
+- VW e-Golf: add charge-profile and departure-timer management over the Battery Control channel
+    (LSG 0x25). "xvg charge profile list" lists the stored charge profiles (charge locations);
+    "xvg charge profile set" edits one profile's fields (profile 0 = charge current / min SoC /
+    target temperature; charge locations 1-3 = charge/climate flags, charge current, target SoC)
+    via a read-modify-write that preserves every other stored field, with maxCurrent hard-capped.
+    "xvg charge timer list/set/enable/disable/clear" manage the recurring departure timers, each
+    bound to a charge profile. See the built-in command help for the arguments of each.
+- VW e-Golf: front windscreen heating for remote cabin pre-conditioning. "xvg charge profile set 0
+    frontwindow on|off" (alias "fw") sets or clears the front window heater option of the global
+    profile 0 ("Optionen"), which climate control runs; the setting is stored in the car and stays
+    until changed, and can also be changed while climate is running. "xvg charge profile list"
+    shows the option as "fw". The car's infotainment has no equivalent setting. The windscreen is
+    only heated when the outside temperature is below 4 C (HVAC module 08 adaptation "IDE07303-Rem.start
+    funct.:activ.temper. of windshield defrost.heat.", default 4 C).
+  New metric:
+    - xvg.v.env.heated_front_window    -- Front windscreen heating active during remote
+                                          pre-conditioning (bool, KCAN 0x594); does not
+                                          reflect the dashboard heater button
+- vehicle_cadillac_ct5:
+    Set the acceptance filter to allow 0x063 (v.on) and 0x5E4 (v.b.soc).
+    The high frame rate of this vehicle (> 1600/sec) causes watchdog
+    resets when the engine is running. Setting the acceptance filter
+    means we don't see the VIN frames but at least we're not crashing
+    over and over.
+- Fiat eDoblo: added passive lock status from CAN 0x612.
+- VW e-Golf: populate v.e.awake and v.e.on, derived from the terminal (KL_15, 0x3C0)
+    and drivetrain-READY (0x391) frames.
+- VW e-Golf: remote cabin climate control (pre-conditioning) over the KCAN comfort bus using
+    the VW BAP application protocol (bundled bap-lib) to the Battery Control unit (LSG 0x25).
+    Start/stop from the app or the standard climatecontrol command; the car runs its stored
+    global pre-conditioning profile. OVMS reads the stored global profile back and rewrites it
+    with the operation set to climate and the "Climatise on battery power" option enabled (so
+    pre-conditioning works unplugged; an allow-flag, not a force — the car still uses wall power
+    when plugged, and a charge command clears it so climate re-asserts it), every other field
+    (incl. temperature) preserved, then triggers — so the result follows the setpoint configured
+    in the car. The
+    comfort/EV cluster is woken with a CAN-NM message from a spare node id rather than
+    impersonating the factory OCU, avoiding the duplicate-node collision with the car's real
+    OCU; the command is retried until the Battery Control unit confirms it and the result is
+    reported on v.e.hvac.
+    Requires the KCAN (J533) wiring described in the user guide. Implemented in a self-contained
+    vehicle_vwegolf_bat_ctrl.cpp module (BatteryControl: climate + charge).
+- VW e-Golf: remote charge control over the same Battery Control channel (LSG 0x25), sharing the
+    climate command path (one command in flight at a time). The "charge current" command sets the
+    charge-current limit as a persistent edit of the stored global profile (any whole amp value from
+    2 to 32 A; 2 / 5 / 10 / 13 / 32 A are tested on the car, and the car's own screen shows values it
+    doesn't offer as 10 A); it changes only that field and sends no start trigger. All charge
+    control acts on the global ("Optionen") immediate-charge profile only — a departure timer uses
+    its own per-timer profile, so an OVMS-set current does not apply to a timer-scheduled charge. The
+    "charge start" / "charge stop" commands arm the global profile for charging and fire the
+    immediate OperationMode trigger. The stop is op-specific (it arms the pure-charge op first, so
+    "charge stop" is blocked while climate is running — stop climate first, as the charge arm would
+    otherwise kill climate). The immediate charge start/stop trigger has no factory reference on this
+    platform (the car's own UI only edits departure timers); it is validated on a 2020 e-Golf and
+    gated (no profile read/arm -> no trigger).
+- VW e-Golf: v.e.parktime no longer clamped — the car's 0x6B7 park-time counter pins just
+    below its 17-bit max (~36.4 h), so a pinned reading below the current value is ignored and
+    OVMS's native (uncapped) park-time counter keeps running, also across car wakeups such as
+    departure timers.
+- OTA: Web UI firmware upload — the firmware setup page "Flash from file" tab can now upload a
+    firmware image directly from the browser and flash it to the inactive OTA partition, with no
+    SD card needed. The upload is streamed to flash (not buffered in RAM); the SD-card path flow
+    is unchanged. New endpoint: POST /api/firmware/upload (cookie/apikey authorized). A progress
+    bar tracks the upload, switching to a "finalising" indicator while the module writes the last
+    of the image to flash. The image size is sent (?size=) so only the needed flash is erased
+    (faster start) and an oversized image is rejected up front.
+- OTA: Unified the firmware setup page's flash methods (Update now, Flash from web, Flash from
+    file/SD, and the browser upload) onto one shared progress dialog: each now shows the same
+    progress bar (driven from the flash command's output for the http/SD methods), a consistent
+    success/failure state, and highlights the "Reboot now" action when a flash completes. The
+    primary action in each method is styled accordingly.
+
+2026-07-18 MB   3.3.006  OTA release
 - smart EQ:
     As soon as the 12V trickle charge begins, a timestamp is generated and stored in `m_12v_trickle_charge_times`.
     The counted value is set in `xsq.12v.trickle.count`.
@@ -12,8 +373,6 @@ Open Vehicle Monitor System v3 - Change log
     New config:
       [xsq] bms.alert.above.cycles (int)     -- alert threshold for cycles counted; default 50000
       [xsq] bms.contactor.1h.limit (int)     -- limit for contactor cycles changes per hour for alerting; default 8
-
-2026-05-17 MB   3.3.006  OTA release
 - OTA/firmware: include tools to mitigate 4MB firmware size limit by upgrading the partitioning scheme;
     for details see: https://docs.openvehicles.com/en/latest/userguide/partitioning.html
 - VW e-Up: extended battery health / aging info (with web UI integration): total battery age,

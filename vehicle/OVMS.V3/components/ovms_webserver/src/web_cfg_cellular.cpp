@@ -26,6 +26,12 @@ static const char *TAG = "webserver";
 #include "ovms_webserver.h"
 #include "ovms_peripherals.h"
 #include "metrics_standard.h"
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V2)
+#include "ovms_server_v2.h"
+#endif
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V3)
+#include "ovms_server_v3.h"
+#endif
 
 #define _attr(text) (c.encode_html(text).c_str())
 #define _html(text) (c.encode_html(text).c_str())
@@ -38,9 +44,17 @@ static const char *TAG = "webserver";
 void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
 {
   auto lock = MyConfig.Lock();
-  std::string apn, apn_user, apn_pass, network_dns, pincode, error, gps_parkpause, gps_parkreactivate, gps_parkreactlock, vehicle_stream, model, modem_net_type, modem_net_types_avail;
-  bool enable_gps, enable_gpstime, enable_net, enable_sms, wrongpincode, gps_parkreactawake;
+  std::string apn, apn_user, apn_pass, network_dns, pincode, error, gps_parkpause, gps_parkreactivate, gps_parkreactlock, gps_parkholiday, gps_parkholiday_multi, vehicle_stream, model, modem_net_type, modem_net_types_avail;
+  bool enable_gps, enable_gpstime, enable_gsmtime, enable_autotz, enable_net, enable_sms, wrongpincode, gps_parkreactawake, cfg_v2v3_check;
   float cfg_sq_good, cfg_sq_bad;
+  bool v2v3_default =
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V2)
+    MyConfig.GetParamValueBool("auto", "server.v2", false) || (MyOvmsServerV2 != NULL) ||
+#endif
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V3)
+    MyConfig.GetParamValueBool("auto", "server.v3", false) || (MyOvmsServerV3 != NULL) ||
+#endif
+    false;
 
   if (c.method == "POST") {
     // process form submission:
@@ -53,13 +67,18 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
     enable_sms = (c.getvar("enable_sms") == "yes");
     enable_gps = (c.getvar("enable_gps") == "yes");
     enable_gpstime = (c.getvar("enable_gpstime") == "yes");
+    enable_gsmtime = (c.getvar("enable_gsmtime") == "yes");
+    enable_autotz = (c.getvar("enable_autotz") == "yes");
     gps_parkpause = c.getvar("gps_parkpause");
     gps_parkreactivate = c.getvar("gps_parkreactivate");
-    gps_parkreactlock = c.getvar("gps_parkreactlock");    
+    gps_parkreactlock = c.getvar("gps_parkreactlock");
+    gps_parkholiday = c.getvar("gps_parkholiday");
+    gps_parkholiday_multi = c.getvar("gps_parkholiday_multi");
     gps_parkreactawake = (c.getvar("gps_awake_start") == "yes");
     vehicle_stream = c.getvar("vehicle_stream");
     cfg_sq_good = atof(c.getvar("cfg_sq_good").c_str());
     cfg_sq_bad = atof(c.getvar("cfg_sq_bad").c_str());
+    cfg_v2v3_check = (c.getvar("cfg_v2v3_check") == "yes");
     modem_net_type = c.getvar("modem_net_type");
 
     if (cfg_sq_bad >= cfg_sq_good)
@@ -83,9 +102,13 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
       MyConfig.SetParamValueBool("modem", "enable.sms", enable_sms);
       MyConfig.SetParamValueBool("modem", "enable.gps", enable_gps);
       MyConfig.SetParamValueBool("modem", "enable.gpstime", enable_gpstime);
+      MyConfig.SetParamValueBool("modem", "enable.gsmtime", enable_gsmtime);
+      MyConfig.SetParamValueBool("modem", "enable.autotz", enable_autotz);
       MyConfig.SetParamValue("modem", "gps.parkpause", gps_parkpause);
       MyConfig.SetParamValue("modem", "gps.parkreactivate", gps_parkreactivate);
       MyConfig.SetParamValue("modem", "gps.parkreactlock", gps_parkreactlock);
+      MyConfig.SetParamValue("modem", "gps.parkholiday", gps_parkholiday);
+      MyConfig.SetParamValue("modem", "gps.parkholiday.multi", gps_parkholiday_multi);
       MyConfig.SetParamValueBool("modem", "gps.parkreactawake", gps_parkreactawake);
       if (vehicle_stream == "0")
         MyConfig.DeleteInstance("vehicle", "stream");
@@ -93,6 +116,7 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
         MyConfig.SetParamValue("vehicle", "stream", vehicle_stream);
       MyConfig.SetParamValueFloat("network", "modem.sq.good", cfg_sq_good);
       MyConfig.SetParamValueFloat("network", "modem.sq.bad", cfg_sq_bad);
+      MyConfig.SetParamValueBool("network", "conncheck.v2v3", cfg_v2v3_check);
     }
 
     if (error == "")
@@ -129,13 +153,18 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
   enable_sms = MyConfig.GetParamValueBool("modem", "enable.sms", true);
   enable_gps = MyConfig.GetParamValueBool("modem", "enable.gps", false);
   enable_gpstime = MyConfig.GetParamValueBool("modem", "enable.gpstime", false);
+  enable_gsmtime = MyConfig.GetParamValueBool("modem", "enable.gsmtime", false);
+  enable_autotz = MyConfig.GetParamValueBool("modem", "enable.autotz", false);
   gps_parkpause = MyConfig.GetParamValue("modem", "gps.parkpause","0");
   gps_parkreactivate = MyConfig.GetParamValue("modem", "gps.parkreactivate","0");
   gps_parkreactlock = MyConfig.GetParamValue("modem", "gps.parkreactlock","5");
+  gps_parkholiday = MyConfig.GetParamValue("modem", "gps.parkholiday","3");
+  gps_parkholiday_multi = MyConfig.GetParamValue("modem", "gps.parkholiday.multi","5");
   gps_parkreactawake = MyConfig.GetParamValueBool("modem", "gps.parkreactawake", false);
   vehicle_stream = MyConfig.GetParamValue("vehicle", "stream","0");
   cfg_sq_good = MyConfig.GetParamValueFloat("network", "modem.sq.good", -93);
   cfg_sq_bad = MyConfig.GetParamValueFloat("network", "modem.sq.bad", -95);
+  cfg_v2v3_check = MyConfig.GetParamValueBool("network", "conncheck.v2v3", v2v3_default);
 
   // generate form:
   c.panel_start("primary", "Cellular modem configuration");
@@ -200,6 +229,9 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
   c.input_checkbox("Enable SMS", "enable_sms", enable_sms);
   c.input_checkbox("Enable GPS", "enable_gps", enable_gps);
   c.input_checkbox("Use GPS time", "enable_gpstime", enable_gpstime);
+  c.input_checkbox("Use GSM/LTE time", "enable_gsmtime", enable_gsmtime);
+  c.input_checkbox("Auto timezone", "enable_autotz", enable_autotz,
+    "<p>Automatically set timezone from cellular network (NITZ). Adjustments are applied dynamically in memory only and do not modify the stored vehicle configuration.</p>");
   c.fieldset_end();
 
   c.fieldset_start("Cellular client options");
@@ -207,6 +239,9 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
     "<p>Threshold for usable cellular signal strength</p>");
   c.input_slider("Bad signal level", "cfg_sq_bad", 3, "dBm", -1, cfg_sq_bad, -95.0, -128.0, 0.0, 0.1,
     "<p>Threshold for unusable cellular signal strength</p>");
+  c.input_checkbox("V2/V3 connection check", "cfg_v2v3_check", cfg_v2v3_check,
+    "<p>Require active OVMS V2/V3 server connection (if enabled) to consider the network connection online."
+    " Takes into consideration both wifi and cellular connections.</p>");
   c.fieldset_end();
 
   c.fieldset_start("GPS parking and tracking");
@@ -221,7 +256,13 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
     "min=\"0\" step=\"5\"", "Minutes");
   c.input("number", "GPS lock time", "gps_parkreactlock", gps_parkreactlock.c_str(), "Default: 5",
     "<p>by default, GPS lock for 5 minutes until automatic shutdown during parking time</p>",
-    "min=\"5\" step=\"1\"", "Minutes");  
+    "min=\"5\" step=\"1\"", "Minutes");
+  c.input("number", "GPS holiday days", "gps_parkholiday", gps_parkholiday.c_str(), "Default: 3",
+    "<p>After parking longer than this many days, the GPS re-activation delay is multiplied by the holiday multiplier.</p>",
+    "min=\"0\" step=\"1\"", "Days");
+  c.input("number", "GPS holiday multiplier", "gps_parkholiday_multi", gps_parkholiday_multi.c_str(), "Default: 5",
+    "<p>Multiplier applied to the GPS re-activation time after the holiday threshold has been reached.</p>",
+    "min=\"1\" step=\"1\"", "x");
   c.input_checkbox("Start GPS when Car awakes", "gps_awake_start", gps_parkreactawake,
     "<p>GPS is switched on for the GPS lock time when the GPS parking pause is active and the car wakes up.</p>"
     "<p>This reduces time to first GPS fix, but increases power consumption when Car is awake.</p>");

@@ -39,98 +39,108 @@ OvmsVehicle::vehicle_command_t  OvmsVehicleSmartEQ::CommandCanVector(uint32_t tx
   if(!IsCANwrite())
     {
     ESP_LOGE(TAG, "CommandCanVector failed / no write access");
+    MyNotify.NotifyString("alert", "canwrite.noaccess", "Command failed: no CAN write access!");
     return Fail;
     }
 
-  if(m_ddt4all_exec > 1) 
+  if(m_ddt4all_exec > 0) 
     {
-    ESP_LOGE(TAG, "DDT4all command rejected - previous command still processing (%d seconds remaining)",m_ddt4all_exec);
+    char msg[100];
+    snprintf(msg, sizeof(msg), "DDT4all command rejected - previous command still processing (%d seconds remaining)",m_ddt4all_exec);
+    ESP_LOGE(TAG, "%s", msg);
+    MyNotify.NotifyString("info", "ddt4all.noaccess", msg);
     return Fail;
     }
-
-  m_ddt4all_exec = 10; // 10 seconds delay for next DDT4ALL command execution
-
-  ESP_LOGI(TAG, "CommandCanVector");
-
-  std::string request;
-  std::string response;
 
   int vecsize = hexbytes.size();
   if (vecsize == 0) 
     {
     ESP_LOGE(TAG, "Empty hexbytes vector");
-    m_ddt4all_exec = 5; // reduce cooldown on error
     return Fail;
     }
-  // Validate all hex strings before starting
+  // Validate all hex strings before starting (non-empty, even length, valid hex digits)
   for (int i = 0; i < vecsize; i++) 
     {
-    if (hexbytes[i].size() % 2 != 0) 
+    if (hexbytes[i].empty() || (hexbytes[i].size() % 2 != 0)) 
       {
       ESP_LOGE(TAG, "Invalid hex length at index %d", i);
-      m_ddt4all_exec = 5; // reduce cooldown on error
       return Fail;
+      }
+    for (char c : hexbytes[i])
+      {
+      if (!isxdigit((unsigned char)c))
+        {
+        ESP_LOGE(TAG, "Invalid hex character at index %d", i);
+        return Fail;
+        }
       }
     }
 
-  mt_canbyte->SetValue(hexbytes[0].c_str());
-
-  OvmsVehicle::vehicle_command_t res = Fail;
-  res = wakeup ? CommandWakeup() : Success;
-
-  vTaskDelay(200 / portTICK_PERIOD_MS);
-  if (res == Success)
+  if (wakeup && !IsAwakeEQ())
     {
-    if (wakeup && !can_awake) 
-      {
-      ESP_LOGE(TAG, "vehicle not awake");
-      m_ddt4all_exec = 5; // reduce cooldown on error
-      return Fail;
-      }
+    CommandWakeup();
+    vTaskDelay(200 / portTICK_PERIOD_MS);
+    }
 
+  m_ddt4all_exec = 10;        // 10 seconds delay for next DDT4ALL command execution
+
+  ESP_LOGI(TAG, "CommandCanVector");
+
+  std::string request;
+  std::string response;
+  
+  mt_canbyte->SetValue(hexbytes[0].c_str());
+  OvmsVehicle::vehicle_command_t res = Fail;
+  
+  // Check if CAN bus access state is active
+  if (m_can_last_acc_state)
+    {
     uint8_t protocol = ISOTP_STD;
     int timeout_ms = 200;
     int err = 0;
 
-    request = hexdecode("10C0");
-    PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);
+    request = hexdecode("10C0");        // StartDiagnosticSession
+    err = PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);
     
-    vTaskDelay(200 / portTICK_PERIOD_MS);
-    for (int i = 0; i < vecsize; i++) 
+    if (err == 0)
       {
-      request = hexdecode(hexbytes[i]);
-      err = PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);    
       vTaskDelay(200 / portTICK_PERIOD_MS);
-      }
+      for (int i = 0; i < vecsize; i++) 
+        {
+        request = hexdecode(hexbytes[i]);
+        err = PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);    
+        vTaskDelay(200 / portTICK_PERIOD_MS);
+        if (err != 0)
+          break;
+        }
 
-    if (reset) {
-      vTaskDelay(500 / portTICK_PERIOD_MS);
-      m_ddt4all_exec = 30; // 30 seconds delay for next DDT4ALL command execution
-      request = hexdecode("1103");  // key on/off
-      PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);
-    }
+      vTaskDelay(200 / portTICK_PERIOD_MS);
+      request = hexdecode("1081");     // StartDefaultSession
+      err = PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);
+
+      if (err == 0 && reset) 
+        {
+        vTaskDelay(500 / portTICK_PERIOD_MS);
+        request = hexdecode("1103");  // key on/off
+        err = PollSingleRequest(m_can1, txid, rxid, request, response, timeout_ms, protocol);
+        m_ddt4all_exec = 30;        // 30 seconds delay for next DDT4ALL command execution
+        }
+      }
 
     if (err == POLLSINGLE_TXFAILURE)
       {
       ESP_LOGD(TAG, "ERROR: transmission failure (CAN bus error)");
+      m_ddt4all_exec = 5;        // reduce cooldown on error
       return Fail;
       }
-    else if (err < 0)
-      {
-      ESP_LOGD(TAG, "ERROR: timeout waiting for poller/response");
-      return Fail;
-      }
-    else if (err)
-      {
-      ESP_LOGD(TAG, "ERROR: request failed with response error code %02X\n", err);
-      return Fail;
-      }
+    m_ddt4all_exec = 5;
     return Success;
     } 
   else
     {
-    m_ddt4all_exec = 5; // reduce cooldown on error
-    MyNotify.NotifyString("error", "CommandCanVector.fail","Command failed during wakeup");
+    ESP_LOGE(TAG, "CAN bus access state not active, cannot send command");
+    m_ddt4all_exec = 5;         // reduce cooldown on error
+    MyNotify.NotifyString("error", "CommandCanVector.fail","Command failed during CAN bus access state not active");
     return res;
     }
 }
@@ -413,7 +423,7 @@ void OvmsVehicleSmartEQ::xsq_calc_adc(int verbosity, OvmsWriter* writer, OvmsCom
       } 
         
     float can12V = (smarteq->mt_evc_dcdc->GetElemValue(1) + smarteq->mt_evc_dcdc->GetElemValue(3) + smarteq->mt_evc_dcdc->GetElemValue(4)) / 3;   // DCDC 12V
-    if (can12V < 13.1f) 
+    if (can12V < smarteq->m_12v_chg_threshold) 
       {
       writer->puts("Error: vehicle 12V is not charging, 12V voltage is not stable for ADC calibration!");
       return;
@@ -426,6 +436,210 @@ void OvmsVehicleSmartEQ::xsq_calc_adc(int verbosity, OvmsWriter* writer, OvmsCom
     writer->puts("ADC component not enabled");
     return;
   #endif
+}
+
+void OvmsVehicleSmartEQ::xsq_climate_common(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv, bool trickle) {
+  OvmsVehicleSmartEQ* smarteq = GetInstance(writer);
+  if (!smarteq)
+    return;
+
+  int default_minutes = trickle ? smarteq->m_12v_trickle_time : 5;
+  int minutes = default_minutes;
+  if (argc == 1) {
+    char* endp = nullptr;
+    long val = strtol(argv[0], &endp, 10);
+    if (endp == argv[0] || *endp != 0) {
+      writer->puts("Error: invalid number");
+      return;
+    }
+    if (val < 5 || val > 30) {
+      writer->puts("Error: minutes out of range (5-30)");
+      return;
+    }
+    minutes = (int)val;
+    minutes = ((minutes + 2) / 5) * 5; // round to nearest 5
+    if (minutes < 5) minutes = 5;
+    if (minutes > 30) minutes = 30;
+  }
+
+  const char* action_name = trickle ? "12V trickle charge" : "pre-conditioning";
+
+  if (!smarteq->IsCANwrite()) {
+    writer->printf("Error: failed to start %s! CAN write access is disabled.\n", action_name);
+    return;
+  }
+  if (StdMetrics.ms_v_bat_soc->AsInt(0) < 31) {
+    writer->printf("Error: failed to start %s! HV battery SOC is too low (%d%% <= 30%%).\n", action_name, StdMetrics.ms_v_bat_soc->AsInt(0));
+    return;
+  }
+  if (smarteq->IsOnHVACEQ()) {
+    writer->printf("%s is already active.\n", trickle ? "Pre-conditioning / Trickle charge" : "Pre-conditioning");
+    return;
+  }
+
+  bool restart = !trickle && (minutes > 6);
+  vehicle_command_t res = smarteq->CommandClimateControlEQ(true, restart, minutes, trickle);
+  if (res == Success) {
+    if (trickle) {
+      writer->printf("12V trickle charge started successfully for %d minutes via preconditioning!\n", minutes);
+    } else {
+      writer->printf("Pre-conditioning started successfully for %d minutes!\n", minutes);
+    }
+  } else {
+    writer->printf("Error: failed to start %s.\n", action_name);
+  }
+}
+
+void OvmsVehicleSmartEQ::xsq_trickle(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv) {
+  xsq_climate_common(verbosity, writer, cmd, argc, argv, true);
+}
+
+void OvmsVehicleSmartEQ::xsq_settrickle(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv) {
+  OvmsVehicleSmartEQ* smarteq = GetInstance(writer);
+  if (!smarteq)
+    return;
+
+  if (argc == 0) {
+    uint32_t park_secs = (uint32_t)StdMetrics.ms_v_env_parktime->AsInt(0);
+    writer->puts("Park-time 12V trickle charge:");
+    writer->printf("  Status:        %s\n", smarteq->m_12v_trickle_park_days > 0 ? "Enabled" : "Disabled");
+    writer->printf("  Park days:     %d\n", smarteq->m_12v_trickle_park_days);
+    writer->printf("  Schedule time: %02d:%02d\n", smarteq->m_12v_trickle_park_hour, smarteq->m_12v_trickle_park_min);
+    writer->printf("  Duration:      %d min\n", smarteq->m_12v_trickle_park_time);
+    writer->printf("  Current park:  %ud %02u:%02u:%02u (%u s)\n",
+                   (unsigned)(park_secs / 86400u),
+                   (unsigned)((park_secs % 86400u) / 3600u),
+                   (unsigned)((park_secs % 3600u) / 60u),
+                   (unsigned)(park_secs % 60u),
+                   (unsigned)park_secs);
+    if (smarteq->m_12v_trickle_park_marker > 0) {
+      uint32_t m_secs = smarteq->m_12v_trickle_park_marker;
+      writer->printf("  Marker:        %ud %02u:%02u:%02u (%u s)\n",
+                     (unsigned)(m_secs / 86400u),
+                     (unsigned)((m_secs % 86400u) / 3600u),
+                     (unsigned)((m_secs % 3600u) / 60u),
+                     (unsigned)(m_secs % 60u),
+                     (unsigned)m_secs);
+    } else {
+      writer->puts("  Marker:        0 (not triggered yet)");
+    }
+    writer->puts("Usage: xsq settrickle <days>/<HH:MM>[/<duration>] | 0");
+    return;
+  }
+
+  std::string days_str;
+  std::string time_str;
+  std::string dur_str;
+
+  if (argc == 1) {
+    std::string arg = argv[0];
+    size_t s1 = arg.find('/');
+    if (s1 == std::string::npos) {
+      if (arg == "0") {
+        days_str = "0";
+      } else {
+        writer->puts("Error: expected <days>/<HH:MM>[/<duration>] or 0");
+        return;
+      }
+    } else {
+      days_str = arg.substr(0, s1);
+      size_t s2 = arg.find('/', s1 + 1);
+      if (s2 == std::string::npos) {
+        time_str = arg.substr(s1 + 1);
+      } else {
+        time_str = arg.substr(s1 + 1, s2 - (s1 + 1));
+        dur_str = arg.substr(s2 + 1);
+      }
+    }
+  } else {
+    days_str = argv[0];
+    time_str = argv[1];
+    if (argc >= 3)
+      dur_str = argv[2];
+  }
+
+  char* endp = nullptr;
+  long days_val = strtol(days_str.c_str(), &endp, 10);
+  if (days_str.empty() || *endp != '\0' || days_val < 0 || days_val > 60) {
+    writer->puts("Error: days must be an integer between 0 and 60 (0 = disabled)");
+    return;
+  }
+
+  int park_hour = smarteq->m_12v_trickle_park_hour;
+  int park_min = smarteq->m_12v_trickle_park_min;
+  if (!time_str.empty()) {
+    size_t colon = time_str.find(':');
+    bool time_ok = false;
+    if (colon != std::string::npos && colon > 0 && colon + 1 < time_str.size()) {
+      std::string sh = time_str.substr(0, colon);
+      std::string sm = time_str.substr(colon + 1);
+      char* eh = nullptr;
+      char* em = nullptr;
+      long h = strtol(sh.c_str(), &eh, 10);
+      long m = strtol(sm.c_str(), &em, 10);
+      if (*eh == '\0' && *em == '\0' && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+        park_hour = (int)h;
+        park_min = (int)m;
+        time_ok = true;
+      }
+    }
+    if (!time_ok) {
+      writer->puts("Error: invalid time format (use HH:MM, 00:00-23:59)");
+      return;
+    }
+  } else if (days_val > 0) {
+    writer->puts("Error: missing scheduled time <HH:MM>");
+    return;
+  }
+
+  int park_dur = smarteq->m_12v_trickle_park_time;
+  if (!dur_str.empty()) {
+    char* ed = nullptr;
+    long d = strtol(dur_str.c_str(), &ed, 10);
+    if (*ed != '\0' || d < 5 || d > 30) {
+      writer->puts("Error: duration must be between 5 and 30 minutes (5/10/15/20/25/30)");
+      return;
+    }
+    park_dur = ((int)d + 2) / 5 * 5;
+    if (park_dur < 5) park_dur = 5;
+    if (park_dur > 30) park_dur = 30;
+  }
+
+  {
+    auto lock = MyConfig.Lock();
+    ConfigParamMap map = MyConfig.GetParamMap("xsq");
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%ld", days_val);
+    map["12v.trickle.park.days"] = buf;
+    if (!time_str.empty()) {
+      snprintf(buf, sizeof(buf), "%02d:%02d", park_hour, park_min);
+      map["12v.trickle.park.time"] = buf;
+    }
+    if (!dur_str.empty()) {
+      snprintf(buf, sizeof(buf), "%d", park_dur);
+      map["12v.trickle.park.duration"] = buf;
+    }
+    MyConfig.SetParamMap("xsq", map);
+  }
+
+  smarteq->m_12v_trickle_park_days = (int)days_val;
+  smarteq->m_12v_trickle_park_hour = park_hour;
+  smarteq->m_12v_trickle_park_min = park_min;
+  smarteq->m_12v_trickle_park_time = park_dur;
+
+  if (days_val == 0) {
+    writer->puts("Park-time 12V trickle charge disabled.");
+  } else {
+    writer->printf("Park-time 12V trickle charge configured: every %d day(s) at %02d:%02d for %d min.\n",
+                   smarteq->m_12v_trickle_park_days,
+                   smarteq->m_12v_trickle_park_hour,
+                   smarteq->m_12v_trickle_park_min,
+                   smarteq->m_12v_trickle_park_time);
+  }
+}
+
+void OvmsVehicleSmartEQ::xsq_climate(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv) {
+  xsq_climate_common(verbosity, writer, cmd, argc, argv, false);
 }
 
 void OvmsVehicleSmartEQ::xsq_preset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv) {
@@ -446,48 +660,47 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
   // modem section - single map operation
   bool need_stream = false;
   {
-    auto m = MyConfig.GetParamMap("modem");
+    auto map_modem = MyConfig.GetParamMap("modem");
     bool changed = false;
-    if (m.find("gps.parkpause") == m.end())
+    if (map_modem.find("gps.parkpause") == map_modem.end())
       {
-      m["gps.parkpause"] = "600";
-      m["gps.parkreactivate"] = "50";
-      m["gps.parkreactlock"] = "5";
+      map_modem["gps.parkpause"] = "600";
+      map_modem["gps.parkreactivate"] = "100";
+      map_modem["gps.parkreactlock"] = "5";
       need_stream = true;
       changed = true;
       }
-    if (m.find("gps.parkreactawake") == m.end())
-      { m["gps.parkreactawake"] = "yes"; changed = true; }
-    if (m.find("net.type") == m.end())
-      { m["net.type"] = "4G"; changed = true; }
+    if (map_modem.find("gps.parkreactawake") == map_modem.end())
+      { map_modem["gps.parkreactawake"] = "yes"; changed = true; }
+    if (map_modem.find("net.type") == map_modem.end())
+      { map_modem["net.type"] = "4G"; changed = true; }
+    if (map_modem.find("enable.gpstime") == map_modem.end())
+      { map_modem["enable.gpstime"] = "yes"; changed = true; }
+    if (map_modem.find("enable.gsmtime") == map_modem.end())
+      { map_modem["enable.gsmtime"] = "yes"; changed = true; }
+    if (map_modem.find("enable.sms") == map_modem.end())
+      { map_modem["enable.sms"] = "no"; changed = true; }
     if (changed)
-      MyConfig.SetParamMap("modem", m);
+      MyConfig.SetParamMap("modem", map_modem);
   }
 
   // vehicle section - single map operation
   {
-    auto m = MyConfig.GetParamMap("vehicle");
+    auto map_vehicle = MyConfig.GetParamMap("vehicle");
     bool changed = false;
-    auto it_ref = m.find("12v.ref");    
-    auto it_alert = m.find("12v.alert");
     if (PRESET_VERSION == PRESET_VERSION_12VREF) 
     {
-      m["12v.ref"] = "12.5";
-      m["12v.alert"] = "0.9";
+      map_vehicle["12v.ref"] = "12.6";
+      map_vehicle["12v.alert"] = "1.0";
       changed = true;
     }
-    if (it_ref == m.end())
+    if (map_vehicle.find("12v.alert") == map_vehicle.end())
       {
-      m["12v.ref"] = "12.5";
-      changed = true;
-      }
-    if (it_alert == m.end())
-      {
-      m["12v.alert"] = "0.9";
+      map_vehicle["12v.alert"] = "1.0";
       changed = true;
       }
     if (need_stream)
-      { m["stream"] = "10"; changed = true; }
+      { map_vehicle["stream"] = "10"; changed = true; }
     // TPMS migration: read from already-loaded map_xsq
     if (map_xsq.count("TPMS_FL"))
       {
@@ -497,24 +710,30 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
       for (int i = 0; i < 4; i++)
         {
         auto it = map_xsq.find(xk[i]);
-        m[vk[i]] = (it != map_xsq.end() && !it->second.empty()) ? it->second : dd[i];
+        map_vehicle[vk[i]] = (it != map_xsq.end() && !it->second.empty()) ? it->second : dd[i];
         }
       changed = true;
       }
     if (changed)
-      MyConfig.SetParamMap("vehicle", m);
+      MyConfig.SetParamMap("vehicle", map_vehicle);
   }
 
   // network section - single map operation
   {
-    auto m = MyConfig.GetParamMap("network");
+    auto map_net = MyConfig.GetParamMap("network");
     bool changed = false;
-    if (m.find("wifi.ap2client.enable") == m.end())
-      { m["wifi.ap2client.enable"] = "yes"; changed = true; }
-    if (m.erase("type") > 0)
+    if (map_net.find("wifi.ap2client.enable") == map_net.end())
+      { map_net["wifi.ap2client.enable"] = "yes"; map_net["wifi.ap2client.timeout"] = "10"; changed = true; }
+    if (map_net.find("wifi.bad.reconnect") == map_net.end())
+      { map_net["wifi.bad.reconnect"] = "yes"; changed = true; }
+    if (map_net.find("modem.prefer.on") == map_net.end())
+      { map_net["modem.prefer.on"] = "yes"; changed = true; } 
+    if (map_net.erase("type") > 0)
       changed = true;
+    if (map_net.find("net.type") == map_net.end())
+      { map_net["net.type"] = "4G"; changed = true; }
     if (changed)
-      MyConfig.SetParamMap("network", m);
+      MyConfig.SetParamMap("network", map_net);
   }
 
   // ota section - migrate old server
@@ -526,7 +745,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
         tag != m.end() && tag->second == "smarteq")
       {
       srv->second = "https://ovms.dexters-web.de/firmware/ota";
-      tag->second = "edge";
+      tag->second = "main";
       MyConfig.SetParamMap("ota", m);
       }
   }
@@ -586,6 +805,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandPreset(int verbosity, 
     "calc.adcfactor.samples",
     "cell_interval_drv",
     "cell_interval_chg",
+    "charge12v.threshold",
   };
 
   int removed_count = 0;
@@ -628,7 +848,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandSetDefault(int verbosi
   // auto section
   auto map_auto = MyConfig.GetParamMap("auto");
   map_auto["init"] = "yes";
-  map_auto["ota"] = "no";
+  map_auto["ota"] = "yes";
   map_auto["modem"] = "yes";
   map_auto["server.v2"] = "yes";
   MyConfig.SetParamMap("auto", map_auto);
@@ -638,38 +858,41 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandSetDefault(int verbosi
   map_modem["net.type"] = "4G";
   map_modem["gps.parkreactawake"] = "yes";
   map_modem["gps.parkpause"] = "600";
-  map_modem["gps.parkreactivate"] = "50";
+  map_modem["gps.parkreactivate"] = "100";
   map_modem["gps.parkreactlock"] = "5";
+  map_modem["enable.gpstime"] = "yes";
+  map_modem["enable.gsmtime"] = "yes";
+  map_modem["enable.sms"] = "no";  
   MyConfig.SetParamMap("modem", map_modem);
 
   // vehicle section
   auto map_vehicle = MyConfig.GetParamMap("vehicle");
   map_vehicle["stream"] = "10";
-  map_vehicle["12v.ref"] = "12.5";
-  map_vehicle["12v.alert"] = "0.9";
+  map_vehicle["12v.ref"] = "12.6";
+  map_vehicle["12v.alert"] = "1.0";
   MyConfig.SetParamMap("vehicle", map_vehicle);
 
   // ota section
   auto map_ota = MyConfig.GetParamMap("ota");
   map_ota["server"] = "https://ovms.dexters-web.de/firmware/ota";
   map_ota["tag"] = "main";
-  map_ota["http.mru"] = "https://ovms.dexters-web.de/firmware/ota/v3.3/edge/ovms3.bin";
+  map_ota["http.mru"] = "https://ovms.dexters-web.de/firmware/ota/v3.3-5/edge/ovms3.bin";
   MyConfig.SetParamMap("ota", map_ota);
 
   // network section
   auto map_net = MyConfig.GetParamMap("network");
   map_net["wifi.ap2client.enable"] = "yes";
-  map_net.erase("wifi.bad.reconnect");
+  map_net["wifi.ap2client.timeout"] = "10";
+  map_net["wifi.bad.reconnect"] = "yes";
+  map_net["modem.prefer.on"] = "yes";
   map_net.erase("wifi.sq.good");
   map_net.erase("wifi.sq.bad");
-  map_net.erase("modem.sq.good");
-  map_net.erase("modem.sq.bad");
   MyConfig.SetParamMap("network", map_net);
   
   if (writer) 
     {
-    writer->puts("SmartEQ config reset to defaults");
-    ESP_LOGI(TAG, "SmartEQ config reset to defaults");
+    writer->puts("smartEQ config reset to defaults");
+    ESP_LOGI(TAG, "smartEQ config reset to defaults");
     }
   
   return Success;

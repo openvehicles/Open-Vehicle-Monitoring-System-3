@@ -419,6 +419,14 @@ void OvmsVehicleVWeUp::OBDInit()
 
 void OvmsVehicleVWeUp::OBDDeInit()
 {
+  if (m_obd_state == OBDS_Init)
+  {
+    // OBD has never been started (e.g. disabled on boot): keep the Init state, so a later
+    // OBDInit() does the first time initialization (metrics, CAN bus). Otherwise enabling
+    // OBD at runtime leaves the OBD metrics uninitialized, and ConfigChanged() crashes
+    // accessing them (e.g. m_bat_soh_range) once IsOBDReady().
+    return;
+  }
   ESP_LOGI(TAG, "Stopping connection: OBDII");
   m_obd_state = OBDS_DeInit;
   PollSetPidList(m_can1, NULL);

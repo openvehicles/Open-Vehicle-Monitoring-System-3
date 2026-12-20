@@ -74,6 +74,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
   auto lock = MyConfig.Lock();
   std::string error;
   bool canwrite;
+  bool bodycommands;
   bool socnewcar;
   bool sohnewcar;
   bool ze1;
@@ -95,6 +96,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
     socnewcar           = (c.getvar("socnewcar") == "yes");
     sohnewcar           = (c.getvar("sohnewcar") == "yes");
     canwrite            = (c.getvar("canwrite") == "yes");
+    bodycommands        = (c.getvar("bodycommands") == "yes");
     ze1                 = (c.getvar("ze1") == "yes");
 
     // check:
@@ -127,6 +129,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
       MyConfig.SetParamValueBool("xnl", "soc.newcar", socnewcar);
       MyConfig.SetParamValueBool("xnl", "soh.newcar", sohnewcar);
       MyConfig.SetParamValueBool("xnl", "canwrite",   canwrite);
+      MyConfig.SetParamValueBool("xnl", "control.enabled", bodycommands);
       MyConfig.SetParamValueBool("xnl", "ze1", ze1);
 
       c.head(200);
@@ -152,6 +155,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
     socnewcar           = MyConfig.GetParamValueBool("xnl", "soc.newcar", false);
     sohnewcar           = MyConfig.GetParamValueBool("xnl", "soh.newcar", false);
     canwrite            = MyConfig.GetParamValueBool("xnl", "canwrite", false);
+    bodycommands        = MyConfig.GetParamValueBool("xnl", "control.enabled", false);
     ze1                 = MyConfig.GetParamValueBool("xnl", "ze1", false);
 
     c.head(200);
@@ -168,7 +172,7 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
 
   c.input_radio_start("SOC Display", "socnewcar");
   c.input_radio_option("socnewcar", "from dashboard display",   "no",  socnewcar == false);
-  c.input_radio_option("socnewcar", "relative to fixed value:", "yes", socnewcar == true);
+  c.input_radio_option("socnewcar", "relative to fixed value (required for AZE0):", "yes", socnewcar == true);
   c.input_radio_end("");
   c.input("number", NULL, "maxgids", maxgids.c_str(), "Default: " STR(GEN_1_NEW_CAR_GIDS),
       "<p>Enter the maximum GIDS value when fully charged. Default values are " STR(GEN_1_NEW_CAR_GIDS) " (24kWh) or " STR(GEN_1_30_NEW_CAR_GIDS) " (30kWh) or " STR(GEN_2_40_NEW_CAR_GIDS) " (40kWh) or " STR(GEN_2_62_NEW_CAR_GIDS) " (62kWh)</p>",
@@ -176,13 +180,13 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
 
   c.input_radio_start("SOH Display", "sohnewcar");
   c.input_radio_option("sohnewcar", "from dashboard display",   "no",  sohnewcar == false);
-  c.input_radio_option("sohnewcar", "relative to fixed value:", "yes", sohnewcar == true);
+  c.input_radio_option("sohnewcar", "relative to fixed value (required for AZE0):", "yes", sohnewcar == true);
   c.input_radio_end("");
   c.input("number", NULL, "newcarah", newcarah.c_str(), "Default: " STR(GEN_1_NEW_CAR_AH),
       "<p>This is the usable capacity of your battery when new. Default values are " STR(GEN_1_NEW_CAR_AH) " (24kWh) or " STR(GEN_1_30_NEW_CAR_AH) " (30kWh) or " STR(GEN_2_40_NEW_CAR_AH) " (40kWh) or " STR(GEN_2_62_NEW_CAR_AH) " (62kWh)</p>",
       "min=\"1\" step=\"1\"", "Ah");
   c.input("number", "Cabin Temperature Offset", "cabintempoffset", cabintempoffset.c_str(), "Default: " STR(DEFAULT_CABINTEMP_OFFSET),
-      "<p>This allows an offset adjustment to the cabin temperature sensor readings in Celcius.</p>",
+      "<p>This allows an offset adjustment to the cabin temperature sensor readings in Celcius.  Unnecessary on ZE1 models.</p>",
       "step=\"0.1\"", "");
   c.input("number", "Speed Divisor", "speeddivisor", speeddivisor.c_str(), "Default: " STR(DEFAULT_SPEED_DIVISOR),
       "<p>This allows the speed readings to be adjusted (which also affects the trip odometer), e.g. if wheel diameter has changed. This can be estimated by comparing trip odometer to GPS track distance.</p>"
@@ -193,6 +197,9 @@ void OvmsVehicleNissanLeaf::WebCfgFeatures(PageEntry_t& p, PageContext_t& c)
   c.fieldset_start("Remote Control");
   c.input_checkbox("Enable CAN writes", "canwrite", canwrite,
     "<p>Controls overall CAN write access, some functions like remote heating depend on this.</p>");
+  c.input_checkbox("Enable body commands", "bodycommands", bodycommands,
+    "<p>Master switch for the charge port, horn, lights and buzzer commands through the body control module, "
+    "and for lock and unlock on model years 2013 to 2015. Seen on a 2015 Leaf only.</p>");
   c.input("number", "Model year", "modelyear", modelyear.c_str(), "Default: " STR(DEFAULT_MODEL_YEAR),
     "<p>This determines the format of CAN write messages as it differs slightly between model years.</p>",
     "min=\"2011\" step=\"1\"", "");

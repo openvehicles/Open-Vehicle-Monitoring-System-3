@@ -22,6 +22,12 @@
 */
 
 #include "ovms_webserver.h"
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V2)
+#include "ovms_server_v2.h"
+#endif
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V3)
+#include "ovms_server_v3.h"
+#endif
 
 #define _attr(text) (c.encode_html(text).c_str())
 #define _html(text) (c.encode_html(text).c_str())
@@ -33,9 +39,17 @@
 void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
 {
   auto lock = MyConfig.Lock();
-  bool cfg_bad_reconnect, cfg_reboot_no_ip, cfg_ap2client_enabled, cfg_ap2client_notify;
+  bool cfg_bad_reconnect, cfg_reboot_no_ip, cfg_v2v3_check, cfg_modem_prefer_on, cfg_ap2client_enabled, cfg_ap2client_notify;
   float cfg_sq_good, cfg_sq_bad;
-  int cfg_ap2client_timeout;
+  int cfg_ap2client_timeout, cfg_flap_timeout;
+  bool v2v3_default =
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V2)
+    MyConfig.GetParamValueBool("auto", "server.v2", false) || (MyOvmsServerV2 != NULL) ||
+#endif
+#if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V3)
+    MyConfig.GetParamValueBool("auto", "server.v3", false) || (MyOvmsServerV3 != NULL) ||
+#endif
+    false;
 
   if (c.method == "POST") {
     std::string warn, error;
@@ -48,13 +62,17 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
     cfg_sq_bad            = atof(c.getvar("cfg_sq_bad").c_str());
     cfg_bad_reconnect     = (c.getvar("cfg_bad_reconnect") == "yes");
     cfg_reboot_no_ip      = (c.getvar("cfg_reboot_no_ip") == "yes");
+    cfg_v2v3_check        = (c.getvar("cfg_v2v3_check") == "yes");
+    cfg_modem_prefer_on   = (c.getvar("cfg_modem_prefer_on") == "yes");
     cfg_ap2client_timeout = atof((c.getvar("cfg_ap2client_timeout")).c_str());
     cfg_ap2client_enabled = (c.getvar("cfg_ap2client_enabled") == "yes");
     cfg_ap2client_notify  = (c.getvar("cfg_ap2client_notify") == "yes");
+    cfg_flap_timeout      = atoi(c.getvar("cfg_flap_timeout").c_str());
+    if (cfg_flap_timeout < 0) cfg_flap_timeout = 0;
 
     if (cfg_sq_bad >= cfg_sq_good) {
       error += "<li data-input=\"cfg_sq_bad\">'Bad' signal level must be lower than 'good' level.</li>";
-    } else {
+    } else if (error == "") {
       if (cfg_sq_good == -87)
         MyConfig.DeleteInstance("network", "wifi.sq.good");
       else
@@ -71,6 +89,11 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
         MyConfig.DeleteInstance("network", "reboot.no.ip");
       else
         MyConfig.SetParamValueBool("network", "reboot.no.ip", cfg_reboot_no_ip);
+      MyConfig.SetParamValueBool("network", "conncheck.v2v3", cfg_v2v3_check);
+      if (!cfg_modem_prefer_on)
+        MyConfig.DeleteInstance("network", "modem.prefer.on");
+      else
+        MyConfig.SetParamValueBool("network", "modem.prefer.on", cfg_modem_prefer_on);
       if (cfg_ap2client_timeout == 30)    // default is 30 minutes
         MyConfig.DeleteInstance("network", "wifi.ap2client.timeout");
       else
@@ -83,6 +106,10 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
         MyConfig.DeleteInstance("network", "wifi.ap2client.notify");
       else
         MyConfig.SetParamValueBool("network", "wifi.ap2client.notify", cfg_ap2client_notify);
+      if (cfg_flap_timeout == 0)          // default is 0 (disabled)
+        MyConfig.DeleteInstance("network", "wifi.flap.timeout");
+      else
+        MyConfig.SetParamValueInt("network", "wifi.flap.timeout", cfg_flap_timeout);
     }
 
     if (error == "") {
@@ -107,9 +134,12 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
     cfg_sq_bad              = MyConfig.GetParamValueFloat("network", "wifi.sq.bad", -89);
     cfg_bad_reconnect       = MyConfig.GetParamValueBool("network", "wifi.bad.reconnect", false);
     cfg_reboot_no_ip        = MyConfig.GetParamValueBool("network", "reboot.no.ip", false);
+    cfg_v2v3_check          = MyConfig.GetParamValueBool("network", "conncheck.v2v3", v2v3_default);
+    cfg_modem_prefer_on     = MyConfig.GetParamValueBool("network", "modem.prefer.on", false);
     cfg_ap2client_timeout   = MyConfig.GetParamValueInt("network", "wifi.ap2client.timeout", 30);
     cfg_ap2client_enabled   = MyConfig.GetParamValueBool("network", "wifi.ap2client.enable", false);
     cfg_ap2client_notify    = MyConfig.GetParamValueBool("network", "wifi.ap2client.notify", false);
+    cfg_flap_timeout        = MyConfig.GetParamValueInt("network", "wifi.flap.timeout", 0);
     c.head(200);
   }
 
@@ -140,6 +170,11 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
 
   c.fieldset_start("Wifi client networks");
   OutputWifiTable(p, c, "client", "wifi.ssid", MyConfig.GetParamValue("auto", "wifi.ssid.client"));
+  c.print(
+    "<div class=\"form-group\"><div class=\"col-sm-12\"><div class=\"help-block\">"
+      "<p>Hint: For open networks without a password, enter <code>-</code> or <code>OPEN</code> as the passphrase."
+      " Leave <em>Custom MAC</em> empty to use the default hardware MAC address for that network.</p>"
+    "</div></div></div>");
   c.fieldset_end();
 
   c.fieldset_start("Wifi client options");
@@ -147,12 +182,20 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
     "<p>Threshold for usable wifi signal strength</p>");
   c.input_slider("Bad signal level", "cfg_sq_bad", 3, "dBm", -1, cfg_sq_bad, -89.0, -128.0, 0.0, 0.1,
     "<p>Threshold for unusable wifi signal strength</p>");
+  c.input_slider("Flapping timeout", "cfg_flap_timeout", 3, "min", -1, cfg_flap_timeout, 0, 0, 60, 1,
+    "<p>Pause reconnecting to the same Wifi station for the given time after a bad-signal disconnect"
+    " while cellular modem is active (0 = disabled, default 0 min).</p>");
   c.input_checkbox("Immediate disconnect/reconnect", "cfg_bad_reconnect", cfg_bad_reconnect,
     "<p>Check to immediately look for better access points when signal level gets bad."
     " Default is to stay with the current AP as long as possible.</p>");
   c.input_checkbox("Reboot when no IP is aquired after 5 minutes with a good connection", "cfg_reboot_no_ip", cfg_reboot_no_ip,
     "<p>Reboot device when there is good signal but the connection fails to obtain an IP address after 5 minutes."
     " Takes into consideration both wifi and cellular connections.</p>");
+  c.input_checkbox("V2/V3 connection check", "cfg_v2v3_check", cfg_v2v3_check,
+    "<p>Require active OVMS V2/V3 server connection (if enabled) to consider the network connection online."
+    " Takes into consideration both wifi and cellular connections.</p>");
+  c.input_checkbox("Prefer cellular modem when vehicle is on", "cfg_modem_prefer_on", cfg_modem_prefer_on,
+    "<p>Prioritize cellular modem over Wifi when the vehicle is turned on (v.e.on = yes).</p>");
   c.fieldset_end();
 
   c.print(
@@ -189,12 +232,15 @@ void OvmsWebServer::HandleCfgWifi(PageEntry_t& p, PageContext_t& c)
                     "<span class=\"hidden-xs\">Select</span><span class=\"hidden-sm hidden-md hidden-lg\">⊙</span>"
                   "</button>"
                 "</div></div></td>"
+              "<td><input type=\"password\" class=\"form-control\" name=\"' + pfx + '_pass_' + nr + '\" placeholder=\"Passphrase\""
+                " autocomplete=\"section-wifi-' + pfx + ' current-password\"></td>"
+              "<td><input type=\"text\" class=\"form-control\" name=\"' + pfx + '_mac_' + nr + '\" placeholder=\"Hardware MAC (aa:bb:cc:dd:ee:ff)\"></td>"
             "' : '"
               "<td><input type=\"text\" class=\"form-control\" name=\"' + pfx + '_ssid_' + nr + '\" placeholder=\"SSID\""
                 " autocomplete=\"section-wifi-' + pfx + ' username\"></td>"
+              "<td><input type=\"password\" class=\"form-control\" name=\"' + pfx + '_pass_' + nr + '\" placeholder=\"Passphrase\""
+                " autocomplete=\"section-wifi-' + pfx + ' current-password\"></td>"
             "') + '"
-            "<td><input type=\"password\" class=\"form-control\" name=\"' + pfx + '_pass_' + nr + '\" placeholder=\"Passphrase\""
-              " autocomplete=\"section-wifi-' + pfx + ' current-password\"></td>"
           "</tr>"
         "');"
       "$(el).parent().parent().before(row).prev().find(\"input\").first().focus();"
@@ -266,7 +312,7 @@ void OvmsWebServer::OutputWifiTable(PageEntry_t& p, PageContext_t& c, const std:
   OvmsConfigParam* param = MyConfig.CachedParam(paramname);
   int pos = 0, pos_autostart = 0, max;
   char buf[50];
-  std::string ssid, pass;
+  std::string ssid, pass, mac;
 
   if (c.method == "POST") {
     max = atoi(c.getvar(prefix.c_str()).c_str());
@@ -277,23 +323,40 @@ void OvmsWebServer::OutputWifiTable(PageEntry_t& p, PageContext_t& c, const std:
     max = param->m_instances.size();
   }
 
-  c.printf(
-    "<div class=\"table-responsive\">"
-      "<input type=\"hidden\" name=\"%s\" value=\"%d\">"
-      "<table class=\"table\">"
-        "<thead>"
-          "<tr>"
-            "<th width=\"10%%\"></th>"
-            "<th width=\"45%%\">SSID</th>"
-            "<th width=\"45%%\">Passphrase</th>"
-          "</tr>"
-        "</thead>"
-        "<tbody>"
-    , _attr(prefix), max);
+  if (prefix == "client") {
+    c.printf(
+      "<div class=\"table-responsive\">"
+        "<input type=\"hidden\" name=\"%s\" value=\"%d\">"
+        "<table class=\"table\">"
+          "<thead>"
+            "<tr>"
+              "<th width=\"10%%\"></th>"
+              "<th width=\"35%%\">SSID</th>"
+              "<th width=\"30%%\">Passphrase</th>"
+              "<th width=\"25%%\">Custom MAC</th>"
+            "</tr>"
+          "</thead>"
+          "<tbody>"
+      , _attr(prefix), max);
+  } else {
+    c.printf(
+      "<div class=\"table-responsive\">"
+        "<input type=\"hidden\" name=\"%s\" value=\"%d\">"
+        "<table class=\"table\">"
+          "<thead>"
+            "<tr>"
+              "<th width=\"10%%\"></th>"
+              "<th width=\"45%%\">SSID</th>"
+              "<th width=\"45%%\">Passphrase</th>"
+            "</tr>"
+          "</thead>"
+          "<tbody>"
+      , _attr(prefix), max);
+  }
 
-  auto gen_row = [&c,&pos,&pos_autostart,&prefix,&ssid]() {
+  auto gen_row = [&c,&pos,&pos_autostart,&prefix,&ssid,&mac]() {
     if (prefix == "client") {
-      // client entry: add network scanner/selector
+      // client entry: add network scanner/selector and custom MAC
       c.printf(
           "<tr>"
             "<td><button type=\"button\" class=\"btn btn-danger\" onclick=\"delRow(this)\" %s><strong>✖</strong></button></td>"
@@ -306,12 +369,14 @@ void OvmsWebServer::OutputWifiTable(PageEntry_t& p, PageContext_t& c, const std:
                 "</button>"
               "</div></div></td>"
             "<td><input type=\"password\" class=\"form-control\" name=\"%s_pass_%d\" placeholder=\"no change\"></td>"
+            "<td><input type=\"text\" class=\"form-control\" name=\"%s_mac_%d\" placeholder=\"Hardware MAC (aa:bb:cc:dd:ee:ff)\" value=\"%s\"></td>"
           "</tr>"
       , (pos == pos_autostart) ? "disabled title=\"Current autostart network\"" : ""
       , _attr(prefix), pos, _attr(ssid)
       , _attr(prefix), pos, _attr(prefix)
       , _attr(prefix), pos
-      , _attr(prefix), pos);
+      , _attr(prefix), pos
+      , _attr(prefix), pos, _attr(mac));
     } else {
       // ap entry:
       c.printf(
@@ -330,29 +395,37 @@ void OvmsWebServer::OutputWifiTable(PageEntry_t& p, PageContext_t& c, const std:
     for (pos = 1; pos <= max; pos++) {
       sprintf(buf, "%s_ssid_%d", prefix.c_str(), pos);
       ssid = c.getvar(buf);
+      if (prefix == "client") {
+        sprintf(buf, "%s_mac_%d", prefix.c_str(), pos);
+        mac = c.getvar(buf);
+      }
       gen_row();
     }
   }
   else {
     for (auto const& kv : param->m_instances) {
-      pos++;
       ssid = kv.first;
-      if (endsWith(ssid, ".ovms.staticip"))
+      if (endsWith(ssid, ".ovms.staticip") || endsWith(ssid, ".ovms.mac"))
         continue;
+      pos++;
       if (ssid == autostart_ssid)
         pos_autostart = pos;
+      if (prefix == "client")
+        mac = param->GetValue(ssid + ".ovms.mac");
       gen_row();
     }
   }
 
-  c.print(
+  c.printf(
           "<tr>"
             "<td><button type=\"button\" class=\"btn btn-success\" onclick=\"addRow(this)\"><strong>✚</strong></button></td>"
             "<td></td>"
             "<td></td>"
+            "%s"
           "</tr>"
         "</tbody>"
-      "</table>");
+      "</table>"
+    , (prefix == "client") ? "<td></td>" : "");
   c.printf(
       "<input type=\"hidden\" name=\"%s_autostart\" value=\"%d\">"
     "</div>"
@@ -398,6 +471,23 @@ void OvmsWebServer::UpdateWifiTable(PageEntry_t& p, PageContext_t& c, const std:
     newmap[ssid] = pass;
     if (param->IsDefined(ssid + ".ovms.staticip"))
       newmap[ssid + ".ovms.staticip"] = param->GetValue(ssid + ".ovms.staticip");
+    if (prefix == "client") {
+      sprintf(buf, "%s_mac_%d", prefix.c_str(), i);
+      std::string mac = c.getvar(buf);
+      if (!mac.empty()) {
+        uint8_t custom_mac[6];
+        char tail = 0;
+        if (sscanf(mac.c_str(), "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx%c",
+                   &custom_mac[0], &custom_mac[1], &custom_mac[2],
+                   &custom_mac[3], &custom_mac[4], &custom_mac[5], &tail) != 6) {
+          error += "<li>SSID <code>" + ssid + "</code>: MAC address must be in format <code>aa:bb:cc:dd:ee:ff</code></li>";
+        } else if (custom_mac[0] & 0x01) {
+          error += "<li>SSID <code>" + ssid + "</code>: MAC address must be unicast (first byte must be even, e.g. <code>02:...</code>)</li>";
+        } else {
+          newmap[ssid + ".ovms.mac"] = mac;
+        }
+      }
+    }
     if (i == pos_autostart)
       ssid_autostart = ssid;
   }

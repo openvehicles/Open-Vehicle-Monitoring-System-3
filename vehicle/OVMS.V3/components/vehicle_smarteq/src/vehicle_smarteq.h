@@ -35,12 +35,13 @@
 
 // --- Constants ---
 #define VERSION "2.2.0"
-#define PRESET_VERSION 20260706        // Configuration preset version
-#define PRESET_VERSION_12VREF 20260706 // Configuration preset version for 12V reference migration, defined separately to allow setting 12V reference migration
+#define PRESET_VERSION 20261206        // Configuration preset version
+#define PRESET_VERSION_12VREF 20261206 // Configuration preset version for 12V reference migration, defined separately to allow setting 12V reference migration
 #define DEFAULT_BATTERY_CAPACITY 16700 // <- net 16700 Wh, gross 17600 Wh
 #define MAX_POLL_DATA_LEN 126
 #define CELLCOUNT 96
 #define SQ_CANDATA_TIMEOUT 10          // seconds until car goes to sleep without CAN activity
+#define ADC_CALIB_FACTOR 0.992f        // empirical calibration factor
 
 #include "ovms_log.h"
 
@@ -59,6 +60,8 @@
 #include "can.h"
 #include "vehicle.h"
 #include "metrics_standard.h"
+#include "ovms_server_v2.h"
+#include "ovms_server_v3.h"
 
 #include "ovms_config.h"
 #include "ovms_metrics.h"
@@ -115,7 +118,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     void HandleCharging();
     void HandleEnergy();
     void HandleTripcounter();
-    void Handlev2Server();
+    void HandleServerCon();
     void UpdateChargeMetrics();
     int  calcMinutesRemaining(float target, float charge_voltage, float charge_current);
     void HandlePollState();
@@ -125,9 +128,11 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     void ResetTripCounters();
     void ResetTotalCounters();
     void Check12vState();
+    void CheckParkTimeTrickle(uint32_t ticker);
     void setTPMSValue();
     void ReCalcADCfactor(float can12V, OvmsWriter* writer=nullptr);
     void smart12VHistory();
+    void smartDCDCHistory();
 
     // --- Notification methods ---
     void NotifyTripReset();
@@ -138,6 +143,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     void Notify12Vcharge();
     void NotifySOClimit();
     void NotifyHVCycles(bool alert = false);
+    void SendGPSLog();
 
     // --- Door / Lock state ---
     bool DoorOpen();
@@ -153,7 +159,8 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     void smartChargeStop();
     void smartChargePrepare();
     void smartChargeFinish();
-    void smartOBDpolling(bool activate);
+    void smartOBDpolling(bool activate = true);
+    void smartCANbusAccess(bool activate);
     void smartCoolDownPolling(int delay_sec = 10);
     void smartCAN2Metrics();
 
@@ -198,6 +205,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     static void WebCfgFeatures(PageEntry_t& p, PageContext_t& c);
     static void WebCfgTPMS(PageEntry_t& p, PageContext_t& c);
     static void WebCfgADC(PageEntry_t& p, PageContext_t& c);
+    static void WebCfgTrickle(PageEntry_t& p, PageContext_t& c);
     static void WebCfgBattery(PageEntry_t& p, PageContext_t& c);
 #endif
 
@@ -219,6 +227,10 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     static void xsq_ddt4list(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void xsq_canwrite(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void xsq_calc_adc(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_trickle(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_settrickle(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_climate(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_climate_common(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv, bool trickle);
     static void xsq_ed4scan(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void xsq_preset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void xsq_tpms_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
@@ -232,10 +244,15 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool IsOnEQ() { return can_env_on; }
     bool IsChargingEQ() { return can_charge_inprogress; }
     bool IsOnHVACEQ() { return can_hvac; }
-    bool IsCANwrite() { return m_enable_write || m_enable_write_caron; }
-    bool Is12VchargeEQ() { return StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f) >= 13.1f || 
-                                  (m_can_active && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= 13.1f ) || 
-                                  (m_can_active && can_charging12v); }
+    bool IsCANwrite() { return !m_disable_write_alert && ( m_enable_write || m_enable_write_caron || m_enable_write_caroff ); }
+    bool canCANbusActive() { return !m_disable_write_alert && ((m_enable_write) ||
+                                     (m_enable_write_caron && (IsOnEQ() || IsChargingEQ())) || 
+                                     (m_enable_write_caroff && !IsOnEQ()) ); }
+    bool Is12VchargeEQ() {
+      return StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f) >= m_12v_chg_threshold ||
+             (m_can_active && StdMetrics.ms_v_charge_12v_voltage->AsFloat(0.0f) >= m_12v_chg_threshold) ||
+             (m_can_active && can_charging12v);
+    }
 
   // =========================================================================
   // protected
@@ -434,7 +451,9 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     // --- Config-driven member variables ---
     bool m_enable_write = false;            // canwrite enable write access
     bool m_enable_write_caron = false;      // canwrite enable write access, only when car is on
-    bool m_enable_write_sleep = false;      // canwrite disable write access, only when car is asleep
+    bool m_enable_write_caroff = false;     // canwrite enable write access, only when car is off
+    bool m_disable_write_sleep = false;     // canwrite disable write access, only when car is asleep
+    bool m_disable_write_alert = false;     // canwrite disable write access, when HV cycles alert is triggered
     bool m_can_active = false;              // true if CAN bus is in active mode, false if in listen-only mode
     bool m_enable_LED_state = false;        // Online LED State
     bool m_enable_lock_state = true;        // Lock State
@@ -449,9 +468,11 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool m_12v_charge_state = false;        // 12V charge state
     bool m_extendedStats = false;           // extended stats for trip and maintenance data
     bool m_enable_calcADCfactor = false;    // enable calculation of ADC factor
+    bool m_gps_log_enable = false;          // enable GPS history log (V2 L message), opt-in only
+    bool m_dcdc_log_enable = false;         // enable DCDC history log (XSQ-DCDC-charging), opt-in only
     bool m_cmd_wakeup = false;              // wakeup command issued
     int m_reboot_ticker = 0;                // ticker for network restart
-    int m_reboot_time = 30;                 // Restart Network time
+    int m_reboot_time = 30;                 // Restart Network time (minutes), when Server connection is lost
     int m_TPMS_FL = 0;                      // TPMS Sensor Front Left
     int m_TPMS_FR = 0;                      // TPMS Sensor Front Right
     int m_TPMS_RL = 0;                      // TPMS Sensor Rear Left
@@ -461,6 +482,13 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     int m_cfg_preset_version = 0;           // config preset version set in CommandPreset by defined PRESET_VERSION in top of this file
     int m_suffsoc = 0;                      // minimum SoC for charging
     int m_suffrange = 0;                    // minimum range for charging
+    int m_12v_trickle_time = 10;            // 12V trickle charge time in minutes, Pre-conditioning (5 mins per run) is used to trickle 12V (default 10 minutes, max 30 minutes) set m_climate_restart_ticker
+    int m_12v_trickle_park_days = 0;        // park days interval before 12V trickle charge (0 = disabled)
+    int m_12v_trickle_park_hour = 12;       // scheduled hour (0..23) for park-time 12V trickle charge
+    int m_12v_trickle_park_min = 0;         // scheduled minute (0..59) for park-time 12V trickle charge
+    int m_12v_trickle_park_time = 10;       // park-time 12V trickle charge duration in minutes (5..30)
+    float m_12v_trickle_charging = 12.0f;   // threshold voltage for 12V trickle charge starting (default: 12.0V)
+    float m_12v_chg_threshold = 13.1f;      // threshold voltage for 12V charging detection and ADC calibration (default: 13.1V)
     float m_front_pressure = 225.0f;        // Front Tire Pressure
     float m_rear_pressure = 255.0f;         // Rear Tire Pressure
     float m_pressure_warning = 40.0f;       // Pressure Warning
@@ -468,8 +496,8 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     std::string m_hl_canbyte = "";          // canbyte variable for unv
     std::deque<float> m_adc_factor_history;     // ring buffer (max 10) for ADC factors
     std::deque<float> m_12v_undervolt_history;  // ring buffer (max 10) for 12V undervoltage measurements
-    float m_ref12V = 12.5f;                 // reference 12V (12.5V)
-    float m_alert12V = 0.9f;                // alert threshold 12V (0.9V)
+    float m_ref12V = 12.6f;                 // reference 12V voltage (default: 12.6V)
+    float m_alert12V = 0.9f;                // alert threshold 12V voltage drop (vehicle default: 1.6V)
     bool m_12v_alerted = false;             // 12V undervolt alert triggered
     int m_12v_alerted_ticker = -1;          // cooldown ticker for 12V undervolt alert reset
 
@@ -482,7 +510,13 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool m_notifySOClimit = false;          // notify SOClimit reached one time
     bool m_poll_on_charge = false;          // flag to trigger poll state change actions
     bool m_cmd_locked = false;
-    int m_adc_samples = 5;                  // number of samples for ADC factor calculation
+    bool m_can_last_acc_state = false;      // last active/listen state from CAN bus
+    bool m_climate_trickle = false;         // flag to indicate if trickle charge is active
+    bool m_trickle_counted = false;         // flag to prevent counting restarts in the same trickle session
+    float m_trickle_voltage = 0.0f;         // 12V voltage before trickle charge is activated
+    uint32_t m_12v_trickle_park_marker = 0; // remembered parktime (s) at last park-time trickle activation (0 = reset)
+    int m_12v_trickle_park_last_min = -1;   // last minute ID checked at scheduled park-time trickle HH:MM
+    static constexpr int ADC_SAMPLES = 5;   // number of samples for ADC factor calculation
     int m_ddt4all_ticker = 0;               // DDT4ALL active ticker
     int m_ddt4all_exec = 0;                 // DDT4ALL ticker for next execution
     int m_led_state = 4;                    // Online LED State: 0=off, 1=red, 2=green, 3=blue, 4=default (configurable)
@@ -508,12 +542,14 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
   // private
   // =========================================================================
   private:
+    static size_t m_modifier;
     static OvmsVehicleSmartEQ* GetInstance(OvmsWriter* writer=NULL);
     // ADC factor calculation is needed based on 12V reading, only check when car is on or charging to avoid false recalculations based on 12V drop when car is off
     // activated only after reboot
     bool m_check12vadc = true;
     std::deque<uint32_t> m_12v_trickle_charge_times;  // activation timestamps for 12V trickle charge alarm within 24h
     std::deque<uint32_t> m_cchange_times;             // contactor changes timestamps for tracking within 1h
+    time_t m_first_startup = 0;                       // last climate notification timestamp
 
     // --- ADC variables ---
     bool m_ADCfactor_recalc = false;      // request recalculation of ADC factor
@@ -576,6 +612,8 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool m_tpms_missing_tx[4] = {};       // 0=ok, 1=missing
     float m_tpms_pressure[4] = {};        // kPa
     float m_tpms_temperature[4] = {};     // °C
+    uint32_t m_tpms_last_notify_time[4] = {};  // last TPMS notification time per wheel (24h throttle)
+    uint32_t m_tpms_last_alert_time[4] = {};   // last TPMS alert notification time per wheel (24h throttle)
 };
 
 #endif //#ifndef __VEHICLE_SMARTEQ_H__

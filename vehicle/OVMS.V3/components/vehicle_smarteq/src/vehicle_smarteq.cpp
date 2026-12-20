@@ -34,6 +34,8 @@ static const char *TAG = "v-smarteq";
 
 #include "vehicle_smarteq.h"
 
+size_t OvmsVehicleSmartEQ::m_modifier = 0;
+
 OvmsVehicleSmartEQ* OvmsVehicleSmartEQ::GetInstance(OvmsWriter* writer)
 {
   OvmsVehicleSmartEQ* smarteq = (OvmsVehicleSmartEQ*) MyVehicleFactory.ActiveVehicle();
@@ -52,6 +54,11 @@ OvmsVehicleSmartEQ* OvmsVehicleSmartEQ::GetInstance(OvmsWriter* writer)
  */
 
 OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
+  if (m_modifier == 0) {
+    m_modifier = MyMetrics.RegisterModifier();
+    ESP_LOGD(TAG, "registered metric modifier is #%d", m_modifier);
+  }
+
   ESP_LOGI(TAG, "Start smart EQ vehicle module");
 
   // BMS configuration:
@@ -184,8 +191,8 @@ OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
   mt_bms_mfr_id                 = MyMetrics.InitInt("xsq.bms.id.mfr", SM_STALE_NONE, 0,   Other);
   mt_bms_basic_parts            = MyMetrics.InitString("xsq.bms.id.basic.parts", SM_STALE_NONE, "",  Other);
 
-  // Start CAN bus in CAN_MODE_ACTIVE mode
-  RegisterCanBus(1, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);
+  // Start CAN bus in CAN_MODE_LISTEN mode
+  RegisterCanBus(1, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
   PollSetState(POLLSTATE_OFF);
 
   // register config container for smart EQ module, with callback to ConfigChanged() on changes
@@ -193,14 +200,17 @@ OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
   ConfigChanged(NULL);
 
   // init commands:
-  cmd_xsq = MyCommandApp.RegisterCommand("xsq","smartEQ 453 Gen.4");
-  cmd_xsq->RegisterCommand("mtdata", "Maintenance data", xsq_maintenance);
-  cmd_xsq->RegisterCommand("hvcycles", "HV Contactor Cycles", xsq_hvcycles);
+  cmd_xsq = MyCommandApp.RegisterCommand("xsq","smartEQ 453 Gen.4");  
+  cmd_xsq->RegisterCommand("climate", "Start pre-conditioning / climate control", xsq_climate, "[minutes]", 0, 1);
+  cmd_xsq->RegisterCommand("trickle", "Start 12V trickle charging (pre-conditioning)", xsq_trickle, "[minutes]", 0, 1);
+  cmd_xsq->RegisterCommand("settrickle", "Configure park-time 12V trickle charging", xsq_settrickle, "[<days>/<HH:MM>[/<duration>] | 0]", 0, 3);
   cmd_xsq->RegisterCommand("ddt4all", "DDT4all Command", xsq_ddt4all,"<number>",1,1);
   cmd_xsq->RegisterCommand("ddt4list", "DDT4all Command List", xsq_ddt4list);
   cmd_xsq->RegisterCommand("canwrite", "Send CAN command", xsq_canwrite,"<txid,rxid,hexbytes[,reset,wakeup]>",1,1);
   cmd_xsq->RegisterCommand("calcadc", "Recalculate ADC factor (optional: 12V voltage override)", xsq_calc_adc, "[voltage]", 0, 1);
-  cmd_xsq->RegisterCommand("ed4scan", "ED4scan-like BMS Data", xsq_ed4scan);
+  cmd_xsq->RegisterCommand("ed4scan", "ED4scan-like BMS Data", xsq_ed4scan);  
+  cmd_xsq->RegisterCommand("mtdata", "Maintenance data", xsq_maintenance);
+  cmd_xsq->RegisterCommand("hvcycles", "HV Contactor Cycles", xsq_hvcycles);
   cmd_xsq->RegisterCommand("preset", "smart EQ config preset", xsq_preset);
   cmd_xsq->RegisterCommand("default", "smart EQ config set default", xsq_setdefault);
 
@@ -254,10 +264,11 @@ OvmsVehicleSmartEQ::~OvmsVehicleSmartEQ() {
  * ConfigChanged: reload single/all configuration variables (cfgupdate)
  */
 void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
-  if (param && param->GetName() == "vehicle")
+  if (!param || param->GetName() == "vehicle")
     {
-    setTPMSValue();   // update TPMS metrics
-    m_ref12V = MyConfig.GetParamValueFloat("vehicle", "12v.ref", 12.5f);
+    if (param)
+      setTPMSValue();   // update TPMS metrics
+    m_ref12V = MyConfig.GetParamValueFloat("vehicle", "12v.ref", 12.6f);
     m_alert12V = MyConfig.GetParamValueFloat("vehicle", "12v.alert", 0.9f);
     }
   if (param && param->GetName() != "xsq")
@@ -269,7 +280,6 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
   // Note: GetValueBool/Int/Float treat empty string as "not set" and return the default.
   OvmsConfigParam* map = MyConfig.CachedParam("xsq");
   
-  bool stateWrite         = m_enable_write;
   bool obdii_743          = true;
   bool obdii_745          = true;
   bool obdii_745_tpms     = true;
@@ -282,7 +292,9 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     {
     m_enable_write         = map->GetValueBool("canwrite", false);
     m_enable_write_caron   = map->GetValueBool("canwrite.caron", false);
-    m_enable_write_sleep   = map->GetValueBool("canwrite.sleep", false);
+    m_enable_write_caroff  = map->GetValueBool("canwrite.caroff", false);
+    m_disable_write_sleep  = map->GetValueBool("canwrite.sleep", false);
+    m_disable_write_alert  = map->GetValueBool("canwrite.alert", false);
     m_enable_LED_state     = map->GetValueBool("led", false);
     m_bcvalue              = map->GetValueBool("bcvalue", false);
     m_enable_lock_state    = map->GetValueBool("unlock.warning", true);
@@ -294,6 +306,8 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     m_tpms_temp_enable     = map->GetValueBool("tpms.temp", true);
     m_12v_charge           = map->GetValueBool("12v.charge", true);
     m_enable_calcADCfactor = map->GetValueBool("calc.adcfactor", false);
+    m_gps_log_enable       = map->GetValueBool("gps.log", false);
+    m_dcdc_log_enable      = map->GetValueBool("dcdc.log", false);
     m_indicator            = map->GetValueBool("indicator", false);
     m_extendedStats        = map->GetValueBool("extended.stats", false);
     obdii_79b              = map->GetValueBool("obdii.79b", true);
@@ -304,14 +318,34 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     obdii_7e4              = map->GetValueBool("obdii.7e4", true);
     obdii_7e4_dcdc         = map->GetValueBool("obdii.7e4.dcdc", true);
 
-    m_reboot_time          = map->GetValueInt("rebootnw", 30);
+    m_reboot_time          = map->GetValueInt("rebootnw", 20);
     m_park_timeout_secs    = map->GetValueInt("park.timeout", 600);
     m_full_km              = map->GetValueInt("full.km", 126);
     m_cfg_preset_version   = map->GetValueInt("cfg.preset.ver", 0);
     m_suffsoc              = map->GetValueInt("suffsoc", 0);
     m_suffrange            = map->GetValueInt("suffrange", 0);
     m_above_cycles         = map->GetValueInt("bms.alert.above.cycles", 50000);
-    m_contactor_1h_limit   = map->GetValueInt("bms.contactor.1h.limit", 8);
+    m_contactor_1h_limit   = map->GetValueInt("bms.contactor.1h.limit", 8);    
+    m_12v_trickle_time     = map->GetValueInt("12v.trickle.time", 10);
+    m_12v_trickle_park_days = map->GetValueInt("12v.trickle.park.days", 0);
+    m_12v_trickle_park_time = map->GetValueInt("12v.trickle.park.duration", 10);
+    m_12v_trickle_charging  = map->GetValueFloat("12v.trickle.charging", 12.0f);
+    m_12v_chg_threshold     = map->GetValueFloat("12v.chg.threshold", 13.1f);
+    if (m_12v_chg_threshold < 12.70f) m_12v_chg_threshold = 12.70f;
+    if (m_12v_chg_threshold > 14.30f) m_12v_chg_threshold = 14.30f;
+    std::string park_hhmm   = map->GetValue("12v.trickle.park.time", "12:00");
+    int park_h = 12, park_m = 0;
+    if (!park_hhmm.empty() && sscanf(park_hhmm.c_str(), "%d:%d", &park_h, &park_m) == 2 &&
+        park_h >= 0 && park_h <= 23 && park_m >= 0 && park_m <= 59)
+      {
+      m_12v_trickle_park_hour = park_h;
+      m_12v_trickle_park_min = park_m;
+      }
+    else
+      {
+      m_12v_trickle_park_hour = 12;
+      m_12v_trickle_park_min = 0;
+      }
     
     m_front_pressure       = map->GetValueFloat("tpms.front.pressure", 225.0f);
     m_rear_pressure        = map->GetValueFloat("tpms.rear.pressure", 255.0f);
@@ -328,24 +362,37 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     }
 #endif
 
-  // set CAN bus transceiver to active or listen-only depending on user selection
-  if ( stateWrite != m_enable_write )
+  // block all CAN write options while HV contactor alert lock is active
+  if (m_disable_write_alert && (m_enable_write || m_enable_write_caron || m_enable_write_caroff || m_disable_write_sleep))
     {
-    smartCoolDownPolling();
-    smartOBDpolling(m_enable_write);
+    m_enable_write = false;
+    m_enable_write_caron = false;
+    m_enable_write_caroff = false;
+    m_disable_write_sleep = false;
+    auto lock = MyConfig.Lock();
+    ConfigParamMap map_xsq = MyConfig.GetParamMap("xsq");
+    map_xsq["canwrite"] = "no";
+    map_xsq["canwrite.caron"] = "no";
+    map_xsq["canwrite.caroff"] = "no";
+    map_xsq["canwrite.sleep"] = "no";
+    MyConfig.SetParamMap("xsq", map_xsq);
     }
-  // disable caron write mode if normal write mode is enabled to avoid conflicts
-  if(m_enable_write_caron && m_enable_write) 
+
+  // disable caron/off write modes if at least two write modes are enabled
+  if ((m_enable_write && (m_enable_write_caron || m_enable_write_caroff)) ||
+      (m_enable_write_caron && m_enable_write_caroff))
     {
     m_enable_write_caron = false;
-    MyConfig.SetParamValueBool("xsq", "canwrite.caron", false);
+    m_enable_write_caroff = false;
+    auto lock = MyConfig.Lock();
+    ConfigParamMap map_xsq = MyConfig.GetParamMap("xsq");
+    map_xsq["canwrite.caron"] = "no";
+    map_xsq["canwrite.caroff"] = "no";
+    MyConfig.SetParamMap("xsq", map_xsq);
     }
-  // start in listen-only mode if sleep write is enabled and bus is not awake
-  if (m_enable_write_sleep && !IsAwakeEQ())
-    {
-    smartCoolDownPolling();
-    smartOBDpolling(false);
-    }
+
+  // Set the state of the CAN access and polling, according to the user selection
+  smartOBDpolling();
 
   bool do_modify_poll = (
     (obdii_79b != m_obdii_79b) ||
@@ -364,6 +411,17 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
   m_obdii_745_tpms = obdii_745_tpms;
   m_obdii_7e4 = obdii_7e4;
   m_obdii_7e4_dcdc = obdii_7e4_dcdc;
+
+  m_12v_trickle_time = ((m_12v_trickle_time + 2) / 5) * 5; // round to nearest 5/10/.. minutes
+  if (m_12v_trickle_time < 5) m_12v_trickle_time = 5;
+  if (m_12v_trickle_time > 30) m_12v_trickle_time = 30;
+
+  if (m_12v_trickle_park_days < 0) m_12v_trickle_park_days = 0;
+  if (m_12v_trickle_park_days > 60) m_12v_trickle_park_days = 60;
+
+  m_12v_trickle_park_time = ((m_12v_trickle_park_time + 2) / 5) * 5;
+  if (m_12v_trickle_park_time < 5) m_12v_trickle_park_time = 5;
+  if (m_12v_trickle_park_time > 30) m_12v_trickle_park_time = 30;
 
   if (do_modify_poll) 
     {
@@ -447,16 +505,25 @@ void OvmsVehicleSmartEQ::UpdateChargeMetrics() {
 }
 
 /**
- * Calculates minutes remaining before target is reached. Based on current charge speed.
- * TODO: Should be calculated based on actual charge curve. Maybe in a later version?
+ * Calculates minutes remaining before target is reached. Based on current charge speed,
+ * capped at 32A up to 80% SOC and 13A above 80% SOC.
  */
 int OvmsVehicleSmartEQ::calcMinutesRemaining(float target_soc, float charge_voltage, float charge_current) {
   float bat_soc = StdMetrics.ms_v_bat_soc->AsFloat(0.0f);
-  if (bat_soc > target_soc) {
+  if (bat_soc >= target_soc || charge_voltage <= 0.0f || charge_current <= 0.0f) {
     return 0;   // Done!
   }
-  float remaining_wh    = DEFAULT_BATTERY_CAPACITY * (target_soc - bat_soc) / 100.0f;
-  float remaining_hours = remaining_wh / (charge_current * charge_voltage);
+  float soc_below_80 = (bat_soc < 80.0f) ? (MIN(target_soc, 80.0f) - bat_soc) : 0.0f;
+  float soc_above_80 = (target_soc > 80.0f) ? (target_soc - MAX(bat_soc, 80.0f)) : 0.0f;
+
+  float current_below_80 = MIN(charge_current, 32.0f);
+  float current_above_80 = MIN(charge_current, 13.0f);
+
+  float wh_below_80 = DEFAULT_BATTERY_CAPACITY * soc_below_80 / 100.0f;
+  float wh_above_80 = DEFAULT_BATTERY_CAPACITY * soc_above_80 / 100.0f;
+
+  float remaining_hours = (wh_below_80 / (current_below_80 * charge_voltage)) +
+                          (wh_above_80 / (current_above_80 * charge_voltage));
   float remaining_mins  = remaining_hours * 60.0f;
 
   return MIN( 1440, (int)remaining_mins );
@@ -485,7 +552,7 @@ void OvmsVehicleSmartEQ::CalculateEfficiency() {
  */
 void OvmsVehicleSmartEQ::CalculateRangeSpeed()
   {
-  float bat_power  = StdMetrics.ms_v_bat_power->AsFloat();      // kW (pos=discharge, neg=charge)
+  float bat_power  = StdMetrics.ms_v_bat_power->AsFloat();      // kW - charge(-)/discharge(+) HV battery power
   float cap_full   = mt_bms_cap->GetElemValue(0);               // Ah - full usable capacity
   float v_link     = mt_bms_voltages->GetElemValue(5);          // V  - HV link voltage
   float range_full = StdMetrics.ms_v_bat_range_full->AsFloat(); // km at 100% SOC

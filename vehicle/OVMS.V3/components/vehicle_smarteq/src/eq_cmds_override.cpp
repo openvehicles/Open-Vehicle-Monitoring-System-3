@@ -36,7 +36,7 @@ static const char *TAG = "v-smarteq";
 
 // can can1 tx st 634 40 01 00 00
 OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControl(bool enable) {
-  return CommandClimateControlEQ(enable, false, 0, false);
+  return CommandClimateControlEQ(enable, m_climate_restart, m_climate_restart_ticker, m_climate_trickle);
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControlEQ(bool enable, bool restart, int minutes, bool trickle) {
@@ -44,6 +44,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControlEQ(bool 
   if(!IsCANwrite())
     {
     ESP_LOGE(TAG, "CommandClimateControl failed: no write access!");
+    MyNotify.NotifyString("alert", "canwrite.noaccess", "Command failed: no CAN write access!");
     return Fail;
     }
     
@@ -51,34 +52,33 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControlEQ(bool 
 
   if(!enable) // HVAC OFF not implemented by vehicle
     {
-    if (m_climate_restart) 
-      { // stops the scheduled climate restart
-      MyNotify.NotifyString("info", "climatecontrol.schedule", "Climate control restarting stopped!");
-      m_climate_restart_ticker = 0;
-      m_climate_restart = false; 
-      return Success;
-      }
-    else 
-      {
-      MyNotify.NotifyString("error", "climatecontrol.schedule", "Climate control stop not possible, EQ doesnt support it");
-      return NotImplemented;
-      }
-    }  
+    // stops the scheduled climate restart
+    MyNotify.NotifyString("info", "climatecontrol.schedule", "Pre-conditioning restart aborted! Immediate stopping is not possible.");
+    m_climate_restart_ticker = 0;
+    m_climate_restart = false;
+    m_climate_trickle = false;
+    m_trickle_counted = false;
+    m_first_startup = 0;
+    return Success;
+    }
 
   if (StdMetrics.ms_v_bat_soc->AsInt(can_soc) < 31)
     {    
     char msg[100];
-    snprintf(msg, sizeof(msg), "Scheduled precondition skipped: HV SOC too low (%d%%)", StdMetrics.ms_v_bat_soc->AsInt(can_soc));
+    snprintf(msg, sizeof(msg), "Scheduled Pre-conditioning skipped: HV SOC too low (%d%%)", StdMetrics.ms_v_bat_soc->AsInt(can_soc));
     ESP_LOGI(TAG, "%s", msg);
     MyNotify.NotifyString("alert", "climatecontrol.schedule", msg);
     m_climate_restart_ticker = 0;
-    m_climate_restart = false; 
+    m_climate_restart = false;
+    m_climate_trickle = false;
+    m_trickle_counted = false;
+    m_first_startup = 0;
     return Fail;
     }
 
   if (IsOnHVACEQ()) 
     {
-    MyNotify.NotifyString("info", "hvac.enabled", "Climate already on");
+    MyNotify.NotifyString("info", "hvac.enabled", "Pre-conditioning already on");
     ESP_LOGI(TAG, "CommandClimateControl already on");
     return Success;
     }
@@ -93,32 +93,46 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControlEQ(bool 
       {
       if (IsOnHVACEQ())
         {
-        ESP_LOGD(TAG, "Climate control is now on");
+        ESP_LOGD(TAG, "Pre-conditioning is now on");
         break;
         }
       obd->WriteStandard(0x634, 4, data);
       vTaskDelay(1000 / portTICK_PERIOD_MS);
       }
-      
+    
+    char msg[100];
     if (IsOnHVACEQ())
       {
+      time_t now = time(NULL);
+      m_climate_restart_ticker = minutes;
       // if true, climate will be restarted after 5 minutes by Ticker1, if false, climate will not be restarted after 5 minutes
-      m_climate_restart = restart;
-      m_climate_restart_ticker = minutes;      
+      m_climate_restart = m_climate_restart_ticker > 6 ? true : false;
       if (trickle) 
         {
+        if (!restart && !m_climate_trickle)
+          {
+          m_trickle_counted = false;
+          m_trickle_voltage = StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f);
+          }
+        // reset trickle flag if less than 5 minutes;
+        m_climate_trickle = m_climate_restart_ticker > 6 ? true : false;
         ESP_LOGI(TAG, "activated 12V trickle charging successfully");
         // Check the 12V ADC factors based on the 12V readings, as long as trickle charging is active.
         m_check12vadc = true;
+        if (!m_trickle_counted)
+          {
+          m_trickle_counted = true;
+          while (!m_12v_trickle_charge_times.empty() && (now - m_12v_trickle_charge_times.front()) > 24 * 3600)
+            m_12v_trickle_charge_times.pop_front();
 
-        time_t now = time(NULL);
-        while (!m_12v_trickle_charge_times.empty() && (now - m_12v_trickle_charge_times.front()) > 24 * 3600)
-          m_12v_trickle_charge_times.pop_front();
+          m_12v_trickle_charge_times.push_back((uint32_t)now);
+          mt_12v_trickle_charge_count->SetValue((int)m_12v_trickle_charge_times.size());
+          ESP_LOGI(TAG, "12V trickle charging activation count within 24h: %d", mt_12v_trickle_charge_count->AsInt(0));
+          m_first_startup = now + (m_climate_restart_ticker * 60);
+          Notify12Vcharge();
+          }        
 
-        m_12v_trickle_charge_times.push_back((uint32_t)now);
-        mt_12v_trickle_charge_count->SetValue((int)m_12v_trickle_charge_times.size());
-
-        if (mt_12v_trickle_charge_count->AsInt(0) == 3)
+        if (mt_12v_trickle_charge_count->AsInt(0) >= 3) // 1 times = 1 activation + 1 restarts of climate control
           {
           ESP_LOGW(TAG, "12V trickle charging activated 3 times within 24h");
           MyNotify.NotifyString("alert", "xsq.12v.charge.alert",
@@ -128,18 +142,12 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControlEQ(bool 
                             "The trickle charging will be deactivated now to next reboot to prevent further stress on the 12V battery!");
           m_12v_charge = false; // deactivate trickle charging to prevent further stress on the 12V battery
           }
-        else
-          {
-          ESP_LOGI(TAG, "12V trickle charging activation count within 24h: %u", (unsigned)m_12v_trickle_charge_times.size());          
-          Notify12Vcharge();
-          }
         }
-      else
+      else if (now > m_first_startup)
         {
-        // add 2 minutes to display time if restart is true, because climate will be restarted after 5/10 minutes
-        int minutes_display = restart ? minutes + 2 : 5;
-        char msg[100];
-        snprintf(msg, sizeof(msg), "%d minutes precondition started, HV SOC is %d%%", minutes_display, StdMetrics.ms_v_bat_soc->AsInt(can_soc));
+        m_first_startup = now + (m_climate_restart_ticker * 60);
+        int minutes_display = m_climate_restart ? minutes + 2 : 5;
+        snprintf(msg, sizeof(msg), "%d minutes Pre-conditioning started, HV SOC is %d%%", minutes_display, StdMetrics.ms_v_bat_soc->AsInt(can_soc));
         ESP_LOGI(TAG, "%s", msg);
         MyNotify.NotifyString("info", "climatecontrol.schedule", msg);
         }
@@ -147,16 +155,22 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandClimateControlEQ(bool 
       }
     else
       {
+      m_climate_restart_ticker = 0;
+      m_climate_restart = false;
+      m_climate_trickle = false;
+      m_trickle_counted = false;
+      m_first_startup = 0;
       if (trickle) 
         {
-        ESP_LOGI(TAG, "Failed to activate 12V trickle charging");
-        MyNotify.NotifyString("info", "12v.trickle.charge", "Failed to activate 12V trickle charging!");
-
+        snprintf(msg, sizeof(msg), "Failed to activate 12V trickle charging! 12V is %.2f, HV SOC is %d%%", m_trickle_voltage, StdMetrics.ms_v_bat_soc->AsInt(can_soc));
+        ESP_LOGI(TAG, "%s", msg);
+        MyNotify.NotifyString("info", "12v.trickle.charge", msg);
         }
       else
         {
-        ESP_LOGI(TAG, "Failed to activate precondition");
-        MyNotify.NotifyString("info", "climatecontrol.schedule","Failed to activate precondition!");
+        snprintf(msg, sizeof(msg), "Failed to activate Pre-conditioning! 12V is %.2f, HV SOC is %d%%", StdMetrics.ms_v_bat_12v_voltage->AsFloat(0.0f), StdMetrics.ms_v_bat_soc->AsInt(can_soc));
+        ESP_LOGI(TAG, "%s", msg);
+        MyNotify.NotifyString("info", "climatecontrol.schedule",msg);
         }
       return Fail;
       }
@@ -177,20 +191,17 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandHomelink(int button, i
     case 0:
     {
       // 5 minutes default runtime, no ticker required
-      CommandClimateControlEQ(true,false,0,false);
-      return Success;
+      return CommandClimateControlEQ(true,false,0,false);
     }
     case 1:
     {
       // 10 minutes runtime, will be restarted after 5 minutes by Ticker60, so total runtime will be 10 minutes
-      CommandClimateControlEQ(true,true,8,false);
-      return Success;
+      return CommandClimateControlEQ(true,true,8,false);
     }
     case 2:
     { 
       // 15 minutes runtime, will be restarted after 5 and 10 minutes by Ticker60, so total runtime will be 15 minutes
-      CommandClimateControlEQ(true,true,13,false);
-      return Success;
+      return CommandClimateControlEQ(true,true,13,false);
     }
     default:
       return OvmsVehicle::CommandHomelink(button, durationms);
@@ -200,48 +211,51 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandHomelink(int button, i
 OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandWakeup() {
   if(!IsCANwrite())
     {
-    ESP_LOGE(TAG, "CommandWakeup failed: no write access!");
+    ESP_LOGE(TAG, "CommandWakeup failed: no write access!");    
+    MyNotify.NotifyString("alert", "canwrite.noaccess", "Command failed: no CAN write access!");
     return Fail;
     }
+  if (!m_can_last_acc_state) 
+    {
+    smartCANbusAccess(true); // enable CAN write access to send wakeup command
+    vTaskDelay(50 / portTICK_PERIOD_MS);
+    }  
 
   ESP_LOGI(TAG, "Send Wakeup Command");
-
-  OvmsVehicle::vehicle_command_t res = Fail;
 
   if(!IsAwakeEQ()) 
     {
     uint8_t data[8] = {0xc3, 0x00, 0x00, 0x00, 0x14, 0x70, 0x96, 0x85};
-    canbus *obd;
-    obd = m_can1;
+    uint8_t data2[4] = {0x40, 0x00, 0x00, 0x00};
+    canbus *obd = m_can1;
     smartCoolDownPolling(30); // 30 seconds cooldown to allow the vehicle to wake up
 
-    for (int i = 0; i < 5; i++) 
+    for (int i = 0; i < 10; i++) 
       {
       if (IsAwakeEQ()) 
-        {
-        res = Success;
-        break;
-        }      
+        break; 
       obd->WriteStandard(0x350, 8, data);
       vTaskDelay(200 / portTICK_PERIOD_MS);
-      }
-    res = Success;
+      obd->WriteStandard(0x634, 4, data2);
+      vTaskDelay(200 / portTICK_PERIOD_MS);
+      }      
     m_cmd_wakeup = true;
     ESP_LOGI(TAG, "Vehicle is now awake");
+    return Success;
     } 
   else 
     {
-    res = Success;
     ESP_LOGI(TAG, "Vehicle is awake");
+    return Success;
     }
-  return res;
 }
 
 // lock: can can1 tx st 745 04 30 01 00 00
 OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandLock(const char* pin) {
   if(!IsCANwrite()) 
     {
-    ESP_LOGE(TAG, "CommandLock failed / no write access");
+    ESP_LOGE(TAG, "CommandLock failed / no write access");    
+    MyNotify.NotifyString("alert", "canwrite.noaccess", "Command failed: no CAN write access!");
     return Fail;
     }
   ESP_LOGI(TAG, "CommandLock");  
@@ -250,11 +264,11 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandLock(const char* pin) 
 
   if(m_indicator) 
     {
-    res = CommandCanVector(0x745, 0x765, {"30010000","30010000","30010000","30010000","30010000","30082002"}, false, false);
+    res = CommandCanVector(0x745, 0x765, {"30010000","30010000","30010000","30010000","30010000","30082002"}, false, true);
     }
   else 
     {
-    res = CommandCanVector(0x745, 0x765, {"30010000","30010000","30010000","30010000","30010000"}, false, false);
+    res = CommandCanVector(0x745, 0x765, {"30010000","30010000","30010000","30010000","30010000"}, false, true);
     }
     
   if(res == Success)  
@@ -283,6 +297,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandUnlock(const char* pin
   if(!IsCANwrite())
     {
     ESP_LOGE(TAG, "CommandUnlock failed / no write access");
+    MyNotify.NotifyString("alert", "canwrite.noaccess", "Command failed: no CAN write access!");
     return Fail;
     }
   ESP_LOGI(TAG, "CommandUnlock");
@@ -291,11 +306,11 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandUnlock(const char* pin
 
   if(m_indicator) 
     {
-    res = CommandCanVector(0x745, 0x765, {"30010001","30010001","30010001","30010001","30010001","30082002"}, false, false);
+    res = CommandCanVector(0x745, 0x765, {"30010001","30010001","30010001","30010001","30010001","30082002"}, false, true);
     }
   else 
     {
-    res = CommandCanVector(0x745, 0x765, {"30010001","30010001","30010001","30010001","30010001"}, false, false);
+    res = CommandCanVector(0x745, 0x765, {"30010001","30010001","30010001","30010001","30010001"}, false, true);
     }
 
   if(res == Success) 
@@ -541,6 +556,8 @@ void OvmsVehicleSmartEQ::NotifyVehicleIdling()
 void OvmsVehicleSmartEQ::NotifiedVehicleOn()
 {
   ESP_LOGI(TAG,"car is on");
+  m_12v_trickle_park_marker = 0;
+  m_12v_trickle_park_last_min = -1;
 }
 
 void OvmsVehicleSmartEQ::NotifiedVehicleOff()

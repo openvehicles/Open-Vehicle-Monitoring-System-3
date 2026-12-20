@@ -78,8 +78,8 @@ class esp32wifi : public pcp, public InternalRamAllocated
     void StartAccessPointClientMode(std::string apssid, std::string appassword, std::string stassid, std::string stapassword, uint8_t* stabssid=NULL);
     void StopStation();
     void StartConnect();
-    void Reconnect(OvmsWriter* writer);
-    wifi_active_scan_time_t GetScanTime();
+    void Reconnect(OvmsWriter* writer, int delay_secs=1);
+    int GetScanTime(wifi_active_scan_time_t& active);
     void Scan(OvmsWriter* writer, bool json=false);
     esp32wifi_mode_t GetMode();
     std::string GetSSID();
@@ -89,7 +89,12 @@ class esp32wifi : public pcp, public InternalRamAllocated
     void StartDhcpClient();
     void SetSTAWifiIP(std::string ip="", std::string sn="", std::string gw="");
     void SetAPWifiBW();
+    void SetSTAWifiMAC(std::string ssid="");
     bool WifiHasIp();
+    bool IsWifiOnline();
+    int GetFlapTimeout() const { return m_flap_timeout; }
+    bool IsFlapPaused(const uint8_t* bssid, const char* ssid, uint32_t* remaining = nullptr);
+    void ResetFlapPause();
 
   public:
     void EventWifiStaState(std::string event, void* data);
@@ -140,6 +145,17 @@ class esp32wifi : public pcp, public InternalRamAllocated
     float m_good_dbm;
     float m_bad_dbm;
     bool m_good_signal;
+    bool m_sta_bad_signal;
+    bool m_manual_disconnect;
+    int m_flap_timeout;                          //!< Wifi flapping reconnect pause timeout in minutes (0 = disabled, default 0)
+    static constexpr size_t WIFI_FLAP_MAX_ENTRIES = 3;  //!< Maximum number of flapping stations to track
+    struct wifi_flap_entry_t
+      {
+      uint32_t cooldown_until;                   //!< Monotonic timestamp until reconnect is paused (0 = unused)
+      uint32_t ssid_crc;                         //!< CRC32 of flapping station SSID (0 = none)
+      uint8_t bssid[6];                          //!< BSSID of flapping station
+      };
+    wifi_flap_entry_t m_flap_entries[WIFI_FLAP_MAX_ENTRIES];
     int m_ap2client_timeout;                     //!< Wifi Mode APClient to client timeout in minutes
     bool m_ap2client_enabled;                    //!< Wifi Mode APClient to client enable/disable
     bool m_ap2client_active;                     //!< Wifi Mode APClient enabled and timeout not reached

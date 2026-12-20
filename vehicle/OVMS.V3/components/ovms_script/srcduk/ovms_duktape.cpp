@@ -559,6 +559,78 @@ static duk_ret_t DukOvmsLoadModule(duk_context *ctx)
   return 1;
   }
 
+
+////////////////////////////////////////////////////////////////////////////////
+// DuktapeEvalJob: async background Javascript evaluation job
+// 
+// Basic usage:
+//  a) create job:              auto job = new DuktapeEvalJob(command)
+//  b) submit job to Duktape:   job->Dispatch()
+//  c) check job status:        if (job->CheckComplete())
+//  d) retrieve output:           job->GetOutput()
+//  e) finish:                  delete job
+// 
+
+DuktapeEvalJob::DuktapeEvalJob(std::string command, std::string id /*=""*/, std::string client /*=""*/)
+  : m_writer(1000)
+  {
+  m_command = command;
+  m_id = id;
+  m_client = client;
+  m_waitcompletion = xSemaphoreCreateBinary();
+  m_queued = false;
+  m_complete = false;
+  }
+
+DuktapeEvalJob::~DuktapeEvalJob()
+  {
+  OvmsMutexLock lock(&m_mutex);
+  if (m_waitcompletion)
+    {
+    if (m_queued)
+      {
+      // job has been queued, wait for completion:
+      xSemaphoreTake(m_waitcompletion, portMAX_DELAY);
+      }
+    vSemaphoreDelete(m_waitcompletion);
+    m_waitcompletion = NULL;
+    }
+  }
+
+bool DuktapeEvalJob::Dispatch(TickType_t queuewait /*=portMAX_DELAY*/)
+  {
+  OvmsMutexLock lock(&m_mutex);
+  // check state:
+  if (m_command.empty() || m_queued || !m_waitcompletion)
+    {
+    return false;
+    }
+  // queue job:
+  duktape_queue_t dmsg = {};
+  dmsg.type = DUKTAPE_evalnoresult;
+  dmsg.waitcompletion = m_waitcompletion;
+  dmsg.writer = &m_writer;
+  dmsg.body.dt_evalnoresult.text = m_command.c_str();
+  m_complete = false;
+  m_queued = MyDuktape.DuktapeDispatch(&dmsg, queuewait);
+  return m_queued;
+  }
+
+bool DuktapeEvalJob::CheckComplete(TickType_t semwait /*=0*/)
+  {
+  OvmsMutexLock lock(&m_mutex);
+  if (m_queued && !m_complete)
+    {
+    if (m_waitcompletion && xSemaphoreTake(m_waitcompletion, semwait) == pdTRUE)
+      {
+      m_queued = false;
+      m_complete = true;
+      }
+    }
+  return m_complete;
+  }
+
+
 ////////////////////////////////////////////////////////////////////////////////
 // DuktapeObject
 
@@ -1118,7 +1190,6 @@ void OvmsDuktape::EventScript(std::string event, void* data)
 
 bool OvmsDuktape::DuktapeDispatch(duktape_queue_t* msg, TickType_t queuewait /*=portMAX_DELAY*/)
   {
-  msg->waitcompletion = NULL;
   if (InDukTapeTask())
     {
     ProcessJob(*msg);
@@ -1632,13 +1703,14 @@ void OvmsDuktape::DukTapeInit()
 void OvmsDuktape::DukTapeTask()
   {
   duktape_queue_t msg;
+  TickType_t last_yield = xTaskGetTickCount();
 
   ESP_LOGI(TAG,"Duktape: Scripting task is running");
   esp_task_wdt_add(NULL); // WATCHDOG is active for this task
 
   while(1)
     {
-    if (xQueueReceive(m_duktaskqueue, &msg, pdMS_TO_TICKS(5000))==pdTRUE)
+    if (xQueueReceive(m_duktaskqueue, &msg, pdMS_TO_TICKS(5000)) == pdTRUE)
       {
       esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
       ProcessJob(msg);
@@ -1647,6 +1719,23 @@ void OvmsDuktape::DukTapeTask()
         // Signal the completion...
         xSemaphoreGive(msg.waitcompletion);
         }
+      if (uxQueueMessagesWaiting(m_duktaskqueue) > 0)
+        {
+        if ((xTaskGetTickCount() - last_yield) >= pdMS_TO_TICKS(5000))
+          {
+          // Yield briefly during sustained queue backlogs so IDLE1 can feed TWDT
+          vTaskDelay(1);
+          last_yield = xTaskGetTickCount();
+          }
+        }
+      else
+        {
+        last_yield = xTaskGetTickCount();
+        }
+      }
+    else
+      {
+      last_yield = xTaskGetTickCount();
       }
     esp_task_wdt_reset(); // Reset WATCHDOG timer for this task
     }

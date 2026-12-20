@@ -43,8 +43,6 @@
 
 typedef std::map<std::string, uint32_t> OvmsServerV3ClientMap;
 
-#define MQTT_CONN_NTOPICS 4   // active, command, request/metric, request/config
-
 class OvmsServerV3 : public OvmsServer, MongooseClient
   {
   public:
@@ -64,6 +62,7 @@ class OvmsServerV3 : public OvmsServer, MongooseClient
     void NetmanStop(std::string event, void* data);
     void Ticker1(std::string event, void* data);
     void Ticker60(std::string event, void* data);
+    void LivenessCheck();
     void RequestUpdate(const char* requested);
     void ProcessClientMetricRequest(const std::string& clientid, const std::string& payload);
     void ProcessClientConfigRequest(const std::string& clientid, const std::string& payload);
@@ -93,7 +92,7 @@ class OvmsServerV3 : public OvmsServer, MongooseClient
     bool m_tls;
     std::string m_topic_prefix;
     std::string m_will_topic;
-    std::string m_conn_topic[MQTT_CONN_NTOPICS];
+    std::vector<std::string> m_conn_topics;
     struct mg_connection *m_mgconn;
     int m_connretry;
     int m_connection_counter;
@@ -110,12 +109,18 @@ class OvmsServerV3 : public OvmsServer, MongooseClient
     int m_updatetime_charging;
     int m_updatetime_sendall;
     int m_updatetime_keepalive;
+    int m_updatetime_probe;
+    int64_t m_last_rx;
+    int64_t m_connected_since;
+    bool m_probe_sent;
     int m_max_per_call_sendall;
     int m_max_per_call_modified;
     bool m_updatetime_priority;
     bool m_legacy_event_topic;
     bool m_retain_depth_limit;
     bool m_updatetime_immediately;
+    bool m_liveness_enabled;
+    bool m_ota_paused;
     std::atomic<bool> m_have_immediately;
     bool m_connection_available;
     bool m_notify_info_pending;
@@ -129,16 +134,20 @@ class OvmsServerV3 : public OvmsServer, MongooseClient
     OvmsNotifyType* m_notify_data_waittype;
     OvmsNotifyEntry* m_notify_data_waitentry;
     OvmsServerV3ClientMap m_clients;
+    QueueHandle_t m_eventqueue;
 
   public:
     virtual void SetPowerMode(PowerMode powermode);
     void Connect();
     void Disconnect();
+    void NoteReceive();
     uint16_t NextMsgId();
     void TransmitAllMetrics();
     void TransmitModifiedMetrics();
     void TransmitPriorityMetrics();
     void TransmitImmediateMetrics();
+    void TransmitEvents();
+    void ClearEventQueue();
     uint16_t TransmitNotificationInfo(OvmsNotifyEntry* entry);
     uint16_t TransmitNotificationError(OvmsNotifyEntry* entry);
     uint16_t TransmitNotificationAlert(OvmsNotifyEntry* entry);
@@ -151,6 +160,7 @@ class OvmsServerV3 : public OvmsServer, MongooseClient
     void IncomingPubRec(uint16_t id);
     void IncomingEvent(std::string event, void* data);
     void RunCommand(std::string client, std::string id, std::string command);
+    void RunJavascriptCommand(std::string client, std::string id, std::string command);
     void AddClient(std::string id);
     void RemoveClient(std::string id);
     void CountClients();
@@ -161,6 +171,13 @@ class OvmsServerV3 : public OvmsServer, MongooseClient
     IdIncludeExcludeFilter m_metrics_filter;    // server.v3.include, server.v3.exclude
     IdIncludeExcludeFilter m_metrics_priority;  // server.v3.priority
     IdIncludeExcludeFilter m_metrics_immediately;  // server.v3.immediately
+
+#ifdef CONFIG_OVMS_SC_JAVASCRIPT_DUKTAPE
+  public:
+    void CheckDuktapeJobsCompleted();
+  private:
+    std::list<DuktapeEvalJob*> m_duktape_jobs;
+#endif
   };
 
 class OvmsServerV3Init
@@ -174,5 +191,6 @@ class OvmsServerV3Init
   };
 
 extern OvmsServerV3Init MyOvmsServerV3Init;
+extern OvmsServerV3 *MyOvmsServerV3;
 
 #endif //#ifndef __OVMS_SERVER_V3_H__
