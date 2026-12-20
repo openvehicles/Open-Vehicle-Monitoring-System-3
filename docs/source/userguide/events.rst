@@ -99,6 +99,8 @@ sd.mounted                                    The SD card is mounted and ready t
 sd.remove                                     The SD card has just been removed
 sd.unmounted                                  The SD card has completed unmounting
 sd.unmounting                                 The SD card is currently unmounting
+server.v2.app.connected                       One or more remote V2 Apps have connected
+server.v2.app.disconnected                    No remote V2 Apps are currently connected
 server.v2.authenticating                      V2 server connection is authenticating
 server.v2.connected                           V2 server connection established online
 server.v2.connecting                          V2 server connection in progress
@@ -107,6 +109,8 @@ server.v2.disconnected                        V2 server connection has been lost
 server.v2.stopped                             V2 server has been stopped
 server.v2.waitnetwork                         V2 server connection is waiting for network
 server.v2.waitreconnect                       V2 server is pausing before re-connection
+server.v3.app.connected                       One or more remote V3/MQTT Apps have connected
+server.v3.app.disconnected                    No remote V3/MQTT Apps are currently connected
 server.v3.authenticating                      V3 server connection is authenticating
 server.v3.connected                           V3 server connection established online
 server.v3.connecting                          V3 server connection in progress

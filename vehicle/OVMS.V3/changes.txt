@@ -8,12 +8,25 @@ Open Vehicle Monitor System v3 - Change log
     charging state, so the 12V reference voltage is taken correctly after charging.
     Enabled by default; to restore continuous polling: config set xhi sleep.enable no
     Settings are also available on the Features page (Hyundai Ioniq vFL → Features → Sleep Mode).
+    !! Take care to calibrate your 12V readings (Config → Vehicle → 12V Monitor) !!
   New metric:
     xhi.sleep                         -- Sleep mode active (polling stopped)
   New config:
     [xhi] sleep.enable                -- Stop polling while the car is off (bool, default: yes)
     [xhi] sleep.v12on                 -- 12V monitor charging level (V, default: 13.3)
     [xhi] sleep.delay                 -- Idle seconds before polling stops (default: 120)
+- Server V3 (MQTT):
+    - Emit V3-specific app connection events alongside `app.connected`/`app.disconnected` and listen
+      only to `server.v3.app.*` so V2 app connects do not trigger V3 metric transmissions.
+  New events:
+    server.v3.app.connected          -- one or more remote V3/MQTT apps have connected
+    server.v3.app.disconnected       -- no remote V3/MQTT apps are currently connected
+- Server V2 (MP):
+    - Emit V2-specific app connection events alongside `app.connected`/`app.disconnected`.and listen
+      only to `server.v2.app.*` so V3 app connects do not trigger V2 metric transmissions.
+  New events:
+    server.v2.app.connected          -- one or more remote V2 apps have connected
+    server.v2.app.disconnected       -- no remote V2 apps are currently connected
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
@@ -103,6 +116,11 @@ Open Vehicle Monitor System v3 - Change log
     - Improved `[network] wifi.bad.reconnect` handling: skip access points with RSSI at or below the
       configured `wifi.sq.bad` threshold during WiFi scans and ensure immediate disconnect/reconnect
       even if signal quality never reached the `wifi.sq.good` threshold after association.
+    - Added WiFi flapping timeout (`[network] wifi.flap.timeout`, configurable in the WiFi web UI,
+      default 5 minutes): when a WiFi connection drops due to bad signal while a cellular modem
+      connection is active, reconnecting to the same WiFi station (BSSID/SSID) is paused for the
+      configured duration while allowing connections to other known access points. The pause is
+      cleared automatically if the cellular connection is lost or upon manual WiFi restart/reconnect.
     - Power Management: use V2/V3-aware WiFi online state for `modemoff_wifi_delay`, `wifioff_if_disconnected`,
       and `modem_wifi_fallback` (with a 5-minute fallback delay on server link loss and immediate event-based
       fallback on `network.wifi.sta.bad` / `network.wifi.down`), and defer restoring `notcharging_timer`
@@ -110,6 +128,7 @@ Open Vehicle Monitor System v3 - Change log
   New configs:
     [network] wifi.conncheck.v2v3 (bool, default auto) -- require active V2/V3 server connection for online state
     [network] modem.prefer.on (bool, default false)    -- prefer cellular modem over WiFi when vehicle is on
+    [network] wifi.flap.timeout (int, default 5)       -- pause reconnect to same WiFi AP after bad-signal drop when modem is active (minutes, 0 = disabled)
 - Time / Cellular: added automatic timezone detection via cellular network (NITZ) and GPS lookup,
     and optional system time synchronization from cellular network (NITZ).
     When enabled (`[modem] enable.autotz`), cellular NITZ updates the timezone dynamically in memory
