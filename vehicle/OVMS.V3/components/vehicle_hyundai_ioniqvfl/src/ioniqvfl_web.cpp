@@ -73,8 +73,6 @@ void OvmsVehicleHyundaiVFL::WebCfgFeatures(PageEntry_t &p, PageContext_t &c)
     nmap["tpms.temp.alert"] = c.getvar("tpms_temp_alert");
     nmap["sleep.enable"] = (c.getvar("sleep_enable") == "yes") ? "yes" : "no";
     nmap["sleep.v12on"] = c.getvar("sleep_v12on");
-    nmap["sleep.v12off"] = c.getvar("sleep_v12off");
-    nmap["sleep.v12rise"] = c.getvar("sleep_v12rise");
     nmap["sleep.delay"] = c.getvar("sleep_delay");
 
     // store:
@@ -140,24 +138,20 @@ void OvmsVehicleHyundaiVFL::WebCfgFeatures(PageEntry_t &p, PageContext_t &c)
   c.input_checkbox("Stop polling while the car is off", "sleep_enable",
     nmap["sleep.enable"] != "no",
     "<p>Stops all CAN requests while the car is switched off and not charging, so the OVMS "
-    "doesn't keep the car's control units awake. The car state is detected by the 12V level "
-    "(the DC/DC converter charges the 12V battery while the car is on or charging).</p>"
-    "<p>Current state: <b><span class=\"metric\" data-metric=\"xhi.sleep\">?</span></b>, "
+    "doesn't keep the car's control units awake. The car state is detected by the 12V "
+    "battery monitor (the DC/DC converter charges the 12V battery while the car is on or charging).</p>"
+    "<p>Current state: sleeping <b><span class=\"metric\" data-metric=\"xhi.sleep\">?</span></b>, "
+    "12V charging <b><span class=\"metric\" data-metric=\"v.e.charging12v\">?</span></b>, "
     "12V: <b><span class=\"metric\" data-metric=\"v.b.12v.voltage\" data-prec=\"2\">?</span></b>"
     "&nbsp;<span class=\"unit\">V</span></p>");
-  c.input_slider("Wakeup level", "sleep_v12on", 4, "V", -1,
+  c.input_slider("12V charging level", "sleep_v12on", 4, "V", -1,
     nmap["sleep.v12on"].empty() ? 13.3 : std::stof(nmap["sleep.v12on"]), 13.3, 12.5, 15.0, 0.1,
-    "<p>12V at or above this level means the car is on or charging.</p>");
-  c.input_slider("Sleep level", "sleep_v12off", 4, "V", -1,
-    nmap["sleep.v12off"].empty() ? 13.0 : std::stof(nmap["sleep.v12off"]), 13.0, 12.0, 14.5, 0.1,
-    "<p>12V below this level means the DC/DC converter is off.</p>");
-  c.input_slider("Wakeup on rise", "sleep_v12rise", 4, "V", -1,
-    nmap["sleep.v12rise"].empty() ? 0.4 : std::stof(nmap["sleep.v12rise"]), 0.4, 0.1, 2.0, 0.1,
-    "<p>A 12V rise of this amount within one minute also wakes up the polling "
-    "(independent of the 12V calibration).</p>");
+    "<p>12V average above this level means the car is on or charging "
+    "(charging threshold of the 12V battery monitor).</p>");
   c.input_slider("Sleep delay", "sleep_delay", 4, "s", -1,
     nmap["sleep.delay"].empty() ? 120 : std::stof(nmap["sleep.delay"]), 120, 10, 900, 10,
-    "<p>Time the 12V must stay below the sleep level before polling is stopped.</p>");
+    "<p>Time the car must be idle (12V not charging, ignition off, not charging) "
+    "before polling is stopped.</p>");
   c.fieldset_end();
 
   c.print("<hr>");
