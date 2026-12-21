@@ -270,6 +270,8 @@ Command                           Function
   are tested on the car. The lowest value is 2 A, because at 1 A the car stops and starts the charge again and again.
 * A climate start does not stop a charge that is in progress.
 * If the charge is complete and the charge cable stays connected, a climate start does not start a new charge.
+* If you stop a charge with ``charge stop`` and the charge cable stays connected, a climate start can start a
+  charge again. The charge continues after climate control stops.
 * While climate control operates, OVMS does not stop a charge. Stop climate control first.
 * A charge start clears "climatise on battery power" in profile 0. Without this, a charge start without a cable
   started climate control on battery power. The next climate start sets the setting again.
