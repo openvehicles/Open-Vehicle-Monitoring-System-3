@@ -107,7 +107,7 @@ Open Vehicle Monitor System v3 - Change log
     xvg.v.c.bcu.mode                 -- charge mode (off, AC, DC, conditioning, ...)
     xvg.v.c.bcu.state                -- charge state (idle, running, completed, aborted: <reason>, ...)
     xvg.v.c.bcu.remaining            -- remaining charge time in minutes (-1 = none)
-    xvg.v.c.bcu.startreason          -- what started the charge (timer 1-4, immediately, ...)
+    xvg.v.c.bcu.startreason          -- what started the charge (timer 1-3, immediately, ...)
     xvg.v.c.bcu.raw                  -- charge status bytes (diagnosis)
     xvg.v.c.plug.state               -- plugged / unplugged
     xvg.v.c.plug.supply              -- power supply state (inactive, active, charging station connected)
