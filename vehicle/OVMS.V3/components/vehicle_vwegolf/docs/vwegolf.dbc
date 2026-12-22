@@ -35,9 +35,9 @@ BO_ 401 BMS_PowerBus: 8 BMS
  SG_ BatCurrent : 12|12@1+ (1,-2047) [-2047|2048] "A" OVMS
  SG_ BatVoltage : 24|12@1+ (0.25,0) [0|1023.75] "V" OVMS
 
-BO_ 687 BMS_TripEnergy: 8 BMS
- SG_ EnergyRecd : 32|15@1+ (0.002778,0) [0|91] "Wh" OVMS
- SG_ EnergyUsed : 48|15@1+ (0.002778,0) [0|91] "Wh" OVMS
+BO_ 687 BMS_DischargeCounter: 8 BMS
+ SG_ DischargeCounter : 21|10@1+ (1,0) [0|1023] "As" OVMS
+ SG_ DischargeOverflow : 31|1@1+ (1,0) [0|1] "" OVMS
 
 BO_ 1158 GPS_Position: 8 Gateway
  SG_ Latitude : 0|27@1+ (1e-006,0) [0|90] "deg" OVMS
@@ -226,7 +226,7 @@ CM_ BO_ 2536702224 "KCAN (extended 29-bit ID 0x17330110). J533 gateway BAP statu
 CM_ BO_ 253 "KCAN. Vehicle speed from ESP. Confirmed from captures.";
 CM_ BO_ 305 "KCAN. State of charge from BMS. Confirmed. 0xFE is a startup sentinel (127.0%) — discard.";
 CM_ BO_ 401 "KCAN. HV bus current and voltage from BMS. Confirmed from captures.";
-CM_ BO_ 687 "KCAN. Trip energy counters from BMS. Encoding inferred; physical plausibility confirmed.";
+CM_ BO_ 687 "KCAN and FCAN. Discharge counter from BMS (BMS_05 in the MLBevo DBC), not used by OVMS. Bytes 4-7 are the recovered / used energy fields there, but the e-Golf BMS leaves them at 0 (three cars, driving included).";
 CM_ BO_ 1158 "KCAN. GPS position. Encoding inferred from RE. Sign bits for S/W hemisphere not yet decoded — positive values only.";
 CM_ BO_ 1411 "KCAN. ZV_02 central locking and door open status. Confirmed from captures. Door and rear-lock bits are driver / passenger based (DoorFL = driver, DoorFR = passenger, DoorRL / DoorRR = rear driver / passenger side); OVMS swaps them to left / right on a right-hand-drive car (LH_EPS_01).";
 CM_ BO_ 976 "KCAN. TSG_FT_01, driver's door control unit: window position and door lock. Confirmed from captures (LHD car).";
@@ -258,8 +258,8 @@ CM_ SG_ 1646 ClimaRunning "Bit 1 of byte[2]. 0x38 byte value=off, 0x3A=on. Prima
 CM_ SG_ 1719 ParkTime "17-bit field in d[2][7:4]:d[3]:d[4][4:0]. Encoding not fully confirmed — inferred from firmware bit extraction. Value in seconds (plausible against known parked snapshot).";
 CM_ SG_ 305 SoC "Factor 0.5 %/LSB. Max valid raw = 0xFD (126.5%). Raw 0xFE is ECU startup sentinel — firmware discards it.";
 CM_ SG_ 401 BatCurrent "Unsigned raw with offset: raw 2047 = 0 A. Positive = discharge, negative = charge (OVMS convention: power sign is negated).";
-CM_ SG_ 687 EnergyRecd "Factor 10 Ws/LSB converted to Wh (divide by 3600). Regeneration energy recovered this trip.";
-CM_ SG_ 687 EnergyUsed "Factor 10 Ws/LSB converted to Wh (divide by 3600). Energy consumed this trip.";
+CM_ SG_ 687 DischargeCounter "Charge out of the battery, modulo 1024. Reset to 0 when the ignition switches. Regeneration does not subtract. Within 0.3 % of the discharge current from 0x191 over two drives.";
+CM_ SG_ 687 DischargeOverflow "Set when DischargeCounter first wraps, cleared when it is reset.";
 CM_ SG_ 1158 Latitude "Factor 1e-6 deg/LSB. Magnitude only (27 bits). Apply LatSign for hemisphere.";
 CM_ SG_ 1158 LatSign "0=North, 1=South. Bit 55 (d[6] MSB). Inferred from bit layout; confirmed 0 for known N/E location. Needs S/W capture to fully verify.";
 CM_ SG_ 1158 Longitude "Factor 1e-6 deg/LSB. Magnitude only (28 bits). Apply LonSign for hemisphere.";
