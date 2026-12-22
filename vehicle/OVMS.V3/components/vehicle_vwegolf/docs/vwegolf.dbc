@@ -268,7 +268,7 @@ CM_ SG_ 1411 Locked "Locking mode: 2 = locked, 1 = unlocked, whatever the lock m
 CM_ SG_ 976 WindowPos "0 = closed, ~200 raw (100 %) = fully open. Use only when WindowPosValid is set (clear in the first frames after a wake).";
 CM_ SG_ 976 WindowClosedStop "1 = window at its closed stop. The rear windows read raw 2 there, so OVMS reports 0 % when this bit is set.";
 CM_ SG_ 810 SteeringSide "1 = left-hand drive (seen on-car), 2 = right-hand drive (OEM OCU firmware, not yet seen on a car).";
-CM_ SG_ 1428 ChargeType "Active HV mode, not a cable indicator: 0 also with a cable plugged in and no charge, 3 during remote climate without a cable.";
+CM_ SG_ 1428 ChargeType "Active HV mode, not a cable indicator: 0 also with a cable plugged in and no charge, 3 while climate runs on a parked car, with or without a cable. It is 3 during a charge too (seen on CCS), so AC and DC cannot be told apart then.";
 CM_ SG_ 1428 PlugStatus "Source of v.d.cp. Steps 1-2-3 at plug-in and 3-2-1 at unplug on AC and CCS. 0 only in the first frames after a bus wake: not a cable state.";
 CM_ SG_ 1428 ChargeTimerMode "Raw value 1 = timer active. Other values = timer inactive.";
 CM_ SG_ 1428 CabinSetpoint "Factor 0.5 degC/LSB, offset +15.5 degC. Range 15.5–31.5 degC.";
