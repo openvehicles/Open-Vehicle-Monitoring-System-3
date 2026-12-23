@@ -75,15 +75,18 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
 
     // The J533 gateway rebroadcasts the powertrain/HV frames the module reads — gear (0x187),
     // VIN (0x6B4), SoC, pack current/voltage, speed — onto KCAN (CAN3) with the comfort/clima traffic,
-    // so a single KCAN tap sees everything while KCAN is awake (confirmed in drive captures: gear and
-    // VIN both appear on KCAN). CAN1 (OBD) is diagnostic-only and inaccessible while asleep.
-    RegisterCanBus(3, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);  // KCAN — comfort / clima (everything we read)
+    // so a single KCAN tap sees everything while KCAN is awake, except 0x191 on some cars
+    // (it exists only on FCAN there, see the FCAN comment below). Confirmed in drive captures:
+    // gear and VIN both appear on KCAN. CAN1 (OBD) is diagnostic-only, inaccessible while asleep.
+    RegisterCanBus(3, CAN_MODE_ACTIVE, CAN_SPEED_500KBPS);  // KCAN — comfort / clima
 
     // FCAN (CAN2), listen-only, as a fallback for charging: the car keeps AC charging with KCAN asleep,
     // and FCAN then still carries the BCU status (0x17332510) and the charge / battery frames, with the
     // same payloads as on KCAN (seen on the car). Listen mode never transmits, so it can't wake
     // or disturb the bus. FCAN runs ~900 frames/s; the MCP2515 hardware filter passes only that set
-    // (~70/s), see SetFcanFilter(). Frames are used only while KCAN is idle (IncomingFrameCan2).
+    // (~70/s), see SetFcanFilter(). Frames are used only while KCAN is idle, plus 0x191 while KCAN
+    // is awake without a fresh KCAN 0x191; on some cars 0x191 exists only on FCAN, so there the
+    // FCAN copy is the only one (IncomingFrameCan2).
     RegisterCanBus(2, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
     SetFcanFilter();
     // A can2 restart resets the MCP2515 and turns its filter off (mcp2515::Start()): a shell
@@ -238,9 +241,15 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
     m_fcan_idle_ticks = 0;  // FCAN activity counts for the car state even while KCAN is awake
     m_obd_fcan_ms = VWeGolfNowMs();  // OBD send gate
 
-    // FCAN charging fallback. While KCAN is awake it carries all of these frames itself, so FCAN is
-    // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands.
-    if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) return;
+    // FCAN charging fallback. While KCAN is awake it carries these frames itself, so FCAN is
+    // ignored then: nothing is decoded twice, and KCAN alone drives the BCU commands. Exception:
+    // on some cars 0x191 exists only on FCAN; while KCAN has not delivered a 0x191 within the bus
+    // timeout, the FCAN one drives the battery metrics (and, while 0x594 says charging, v.c.* too).
+    if (m_bus_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) {
+        if (p_frame->MsgID == 0x191 && m_kcan_191_idle_ticks >= VWEGOLF_BUS_TIMEOUT_SECS)
+            DecodeFrame(p_frame);
+        return;
+    }
     switch (p_frame->MsgID) {
         case 0x131:  // SOC
         case 0x191:  // BMS current / voltage / power (and charge current / power while charging)
@@ -259,6 +268,8 @@ void OvmsVehicleVWeGolf::IncomingFrameCan2(CAN_frame_t* p_frame) {
 
 void OvmsVehicleVWeGolf::IncomingFrameCan3(CAN_frame_t* p_frame) {
     m_bus_idle_ticks = 0;
+    // Reset the FCAN 0x191 fallback gate (IncomingFrameCan2)
+    if (p_frame->MsgID == 0x191) m_kcan_191_idle_ticks = 0;
     m_obd_kcan_ms = VWeGolfNowMs();  // OBD send gate
     if (p_frame->MsgID == bap::egolf::kCanIdStatus) m_kcan_bcu_rx++;  // `wakeup` waits for the BCU
 
@@ -1122,6 +1133,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     // Count consecutive seconds of KCAN silence. IncomingFrameCan3 resets this to 0
     // whenever a frame arrives, so it measures how long since the last activity.
     if (m_bus_idle_ticks < 254) m_bus_idle_ticks++;
+    if (m_kcan_191_idle_ticks < 254) m_kcan_191_idle_ticks++;
     if (m_fcan_idle_ticks < 254) m_fcan_idle_ticks++;
     if (m_oem_ocu_idle_ticks < 254) m_oem_ocu_idle_ticks++;
 

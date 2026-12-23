@@ -97,7 +97,9 @@ static int replay_crtd(OvmsVehicleVWeGolf* v, const char* path) {
             frame.origin = v->m_can3;
             v->IncomingFrameCan3(&frame);
         } else if (bus == 2) {
-            // FCAN: the charging fallback, used only while KCAN is idle (IncomingFrameCan2).
+            // FCAN: the charging fallback while KCAN is idle, plus 0x191 while KCAN is awake
+            // without one. The default fixture carries 0x191 on KCAN, so the 0x191 fallback does
+            // not fire there; a dual-bus capture without it on KCAN does use it (IncomingFrameCan2).
             frame.origin = v->m_can2;
             v->IncomingFrameCan2(&frame);
         } else {
