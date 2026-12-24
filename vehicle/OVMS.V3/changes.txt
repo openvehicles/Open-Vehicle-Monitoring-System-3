@@ -1,6 +1,8 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Nissan Leaf: v.e.drivemode reports 0 D, 1 Eco, 2 B-Mode, 3 B-Mode with Eco.
+    Eco needs the model year set to 2013 or later, or ZE1.
 - Hyundai Ioniq vFL: sleep mode, all polling stops while the car is switched off and not charging,
     so the OVMS no longer keeps the car's control units awake. The car state is detected by the
     standard 12V battery monitor (now enabled for this vehicle): the DC/DC converter charges the

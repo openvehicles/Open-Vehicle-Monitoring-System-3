@@ -64,7 +64,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::BodyCommandStart(BodyComma
     return Fail;
     }
   // before 2013 the charge port lid has a manual release
-  if (command == BODY_CHARGEPORT && MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+  if (command == BODY_CHARGEPORT && cfg_modelyear < 2013)
     {
     return NotImplemented;
     }

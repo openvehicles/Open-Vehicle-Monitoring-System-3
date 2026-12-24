@@ -75,6 +75,7 @@ Charge Interruption Alerts  Yes
 Theft Alarm                 Yes (2013-2017 models) [6]_
 Charge Connector Lock       Switch position only (2013-2017 models) [7]_
 Rear Defogger               Request only (2013-2017 models) [8]_
+Drive Mode                  Yes (Eco on 2013 and later models) [9]_
 =========================== ==============
 
 .. [1] OVMS currently supports all models of Nissan LEAF and all models of Nissan e-NV200
@@ -92,6 +93,8 @@ Rear Defogger               Request only (2013-2017 models) [8]_
 .. [7] ``xnl.v.c.lock.switch`` is the position of the charge connector lock switch (``lock``, ``auto`` or ``unlock``), from 0x510 byte 4 bits 2-1. The car does not report whether the connector is latched. Needs the model year set to 2013 or later. Seen on a 2015 model only.
 
 .. [8] ``xnl.cc.reardefrost`` is the rear defogger relay request of the BCM (0x35d byte 0 bits 2-1). Needs the model year set to 2013 or later. Seen on a 2015 model only.
+
+.. [9] ``v.e.drivemode``: 0 D, 1 Eco, 2 B-Mode, 3 B-Mode with Eco. B-Mode is read on every model, Eco needs the model year set to 2013 or later, or ZE1.
 
 ----------------
 Vehicle controls
