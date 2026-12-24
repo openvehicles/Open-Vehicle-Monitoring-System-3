@@ -423,7 +423,7 @@ Open Vehicle Monitor System v3 - Change log
     "xvg charge profile set" edits one profile's fields (profile 0 = charge current / min SoC /
     target temperature; charge locations 1-3 = charge/climate flags, charge current, target SoC)
     via a read-modify-write that preserves every other stored field, with maxCurrent hard-capped.
-    "xvg charge timer list/set/enable/disable/clear" manage the recurring departure timers, each
+    "xvg charge timer list/set/enable/disable" manage the recurring departure timers, each
     bound to a charge profile. See the built-in command help for the arguments of each.
 - VW e-Golf: front windscreen heating for remote cabin pre-conditioning. "xvg charge profile set 0
     frontwindow on|off" (alias "fw") sets or clears the front window heater option of the global

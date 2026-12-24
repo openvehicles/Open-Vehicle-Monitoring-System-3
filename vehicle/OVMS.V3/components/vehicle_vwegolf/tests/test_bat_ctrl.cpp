@@ -83,11 +83,11 @@ static const uint32_t NM_WAKE_ID = 0x1B000000u | VWEGOLF_NM_WAKE_NODE;  // 0x1B0
 static const uint32_t BAP_CMD_ID = 0x17332501;                          // ASG / command
 static const uint32_t BAP_STS_ID = 0x17332510;                          // FSG / status
 
-// Frame `body` as a BAP status telegram (op=STATUS, LSG 0x25, `func`) exactly as the BCU
+// Frame `body` as a BAP telegram (LSG 0x25, `func`; a STATUS by default) exactly as the BCU
 // would, and feed each resulting CAN frame to the vehicle on the status id — so the climate
 // reassembler sees the real segmented stream, not a hand-built shortcut.
 static void inject_bap_status(OvmsVehicleVWeGolf* v, uint8_t func,
-                              const std::vector<uint8_t>& body) {
+                              const std::vector<uint8_t>& body, bap::Opcode op = bap::OP_STATUS) {
     auto sink = [&](const uint8_t* frame, uint8_t dlc) -> bool {
         CAN_frame_t f{};
         f.MsgID = BAP_STS_ID;
@@ -97,8 +97,7 @@ static void inject_bap_status(OvmsVehicleVWeGolf* v, uint8_t func,
         v->IncomingFrameCan3(&f);
         return true;
     };
-    bap::sendElement(sink, bap::OP_STATUS, bap::egolf::kLsg, func, body.data(),
-                     static_cast<uint16_t>(body.size()));
+    bap::sendElement(sink, op, bap::egolf::kLsg, func, body.data(), static_cast<uint16_t>(body.size()));
 }
 
 // Inject the BCU's arm-write echo (49 59 bx, bit7 set, OVMS asgId 3): the controller waits for this
@@ -837,6 +836,7 @@ void test_error_code_named() {
     inject_arm_echo(v);                                                                // -> trigger
     auto err = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x58, 0x42});
     v->IncomingFrameCan3(&err);
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_NONE, "refused: no console result");
     for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
     CHECK(MyNotify.last_subtype == "xvg.charge" &&
           MyNotify.last_value == "Charge command failed: rejected by the battery control unit: "
@@ -2791,6 +2791,7 @@ void test_set_profile_truncated_name_aborts() {
     inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, body);
 
     CHECK(arm_write_body(kcan(v)).empty(), "truncated-name profile: NO write emitted (unsafe RMW aborted)");
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_FAILED, "... FAILED without a tick");
     for (int i = 0; i <= VWEGOLF_BATCTRL_WAKE_SECS + 1; i++) call_ticker1(v, i);
     CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_FAILED,
           "unsafe-to-edit profile reports FAILED, not a silent corruption");
@@ -2853,6 +2854,20 @@ static int timer_mask_written(canbus* bus) {
             mask = el.body[0];
     }
     return mask;
+}
+
+// Timer GETs on 0x17332501: bare "19 53" for TimerState / segmented "80 04 19 5x .." for slots 1-3.
+struct TimerGets { int bareState = 0, segState = 0, segSlots = 0, lastSlot = 0; };
+static TimerGets timer_gets(canbus* bus) {
+    TimerGets g;
+    for (auto& r : ext_frames(bus, BAP_CMD_ID)) {
+        if (r.len == 2 && r.data[0] == 0x19 && r.data[1] == 0x53) g.bareState++;
+        if (r.len == 8 && r.data[0] == 0x80 && r.data[1] == 0x04 && r.data[2] == 0x19) {
+            if (r.data[3] == 0x53) g.segState++;
+            if (r.data[3] >= 0x54 && r.data[3] <= 0x56) { g.segSlots++; g.lastSlot = r.data[3] - 0x53; }
+        }
+    }
+    return g;
 }
 
 void test_timer_list_readonly() {
@@ -2932,7 +2947,16 @@ void test_timer_set_writes_record_and_mask() {
         CHECK(rec[6] == 0x01, "refId = profile 1");
         CHECK(rec[7] == 0x00, "trailing pad 0x00");
     }
-    CHECK(timer_mask_written(kcan(v)) == 0x02, "enable mask RMW: 0x00 | slot-2 bit = 0x02");
+    CHECK(timer_mask_written(kcan(v)) == -1, "no enable mask yet: the record is not confirmed");
+    TimerGets g = timer_gets(kcan(v));
+    CHECK(g.segSlots == 0 && g.bareState == 0, "no GET next to the record");
+
+    // The BCU reports the stored record -> now the mask.
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    CHECK(timer_mask_written(kcan(v)) == 0x02, "record confirmed -> enable mask RMW: 0x00 | slot-2 bit = 0x02");
+    CHECK(timer_record_body(kcan(v), func).empty(), "the record is not written again");
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING, "not done before the mask echo");
 
     // BCU echoes the new mask -> confirmed.
     inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x02, 0x00});
@@ -2993,26 +3017,14 @@ void test_timer_set_uses_cache() {
     auto rec = timer_record_body(kcan(v), func);
     CHECK(rec.size() == 8 && func == bap::egolf::FUNC_TIMER_2,
           "record written immediately from cache at the handshake ack (no broadcast wait)");
+    CHECK(timer_mask_written(kcan(v)) == -1, "no mask before the record is confirmed");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
     CHECK(timer_mask_written(kcan(v)) == 0x03, "mask RMW from cache: 0x01 | slot-2 bit = 0x03");
 
     // BCU echoes the new mask -> confirmed.
     inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x03, 0x00});
     CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_READY, "SetTimer confirmed");
     delete v;
-}
-
-// Timer GETs on 0x17332501: bare "19 53" for TimerState / segmented "80 04 19 5x .." for slots 1-3.
-struct TimerGets { int bareState = 0, segState = 0, segSlots = 0; };
-static TimerGets timer_gets(canbus* bus) {
-    TimerGets g;
-    for (auto& r : ext_frames(bus, BAP_CMD_ID)) {
-        if (r.len == 2 && r.data[0] == 0x19 && r.data[1] == 0x53) g.bareState++;
-        if (r.len == 8 && r.data[0] == 0x80 && r.data[1] == 0x04 && r.data[2] == 0x19) {
-            if (r.data[3] == 0x53) g.segState++;
-            if (r.data[3] >= 0x54 && r.data[3] <= 0x56) g.segSlots++;
-        }
-    }
-    return g;
 }
 
 // TimerState answers a bare GET and ignores the segmented one; the slots the other way round. The bare
@@ -3060,6 +3072,7 @@ void test_timer_state_plain_get() {
     advance_to_profile_phase(v);
     g = timer_gets(kcan(v));
     CHECK(g.bareState == 0, "mask cached: no 19 53 during a timer write");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_1, timer_rec(7, 30, 0x3e, 1));
     CHECK(timer_mask_written(kcan(v)) == 0x01, "mask write from the cache (unchanged 0x01)");
     inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x01, 0x00});
     CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_READY, "confirmed on the write's echo");
@@ -3067,6 +3080,402 @@ void test_timer_state_plain_get() {
 }
 
 // ---------------------------------------------------------------------------
+
+// SetTimer(2, 07:00 Mon-Fri, `profile`) up to the wait for the car's enable mask.
+static void timer_set_start(OvmsVehicleVWeGolf* v, uint8_t profile) {
+    bap::egolf::Timer t;
+    t.hour = 7; t.minute = 0; t.weekdays = 0x3e; t.refId = profile;
+    CHECK(v->test_batctrl().SetTimer(2, t), "SetTimer accepted");
+    advance_to_profile_phase(v);
+}
+
+static OvmsVehicleVWeGolf* timer_set_new(uint8_t profile) {
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    timer_set_start(v, profile);
+    return v;
+}
+
+// ... up to the record write, with the car's enable mask `mask`.
+static OvmsVehicleVWeGolf* timer_set_at_record(uint8_t profile, uint8_t mask = 0x01) {
+    auto* v = timer_set_new(profile);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {mask, 0x00});
+    uint8_t func = 0;
+    CHECK(!timer_record_body(kcan(v), func).empty() && timer_mask_written(kcan(v)) == -1, "record sent, no mask");
+    kcan(v)->tx_log.clear();
+    return v;
+}
+
+static std::string timer_failure(OvmsVehicleVWeGolf* v) {
+    char s[192] = "";
+    return v->test_batctrl().TimerSetFailureText(s, sizeof(s)) ? s : "";
+}
+
+// The car refuses the record of timer 2 (79 55 41).
+static void inject_record_error(OvmsVehicleVWeGolf* v) {
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, {0x41}, bap::OP_ERROR);
+}
+
+static bool list_failed(OvmsVehicleVWeGolf* v) {
+    return v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_FAILED;
+}
+
+// A record or its echo is lost: only the record is repeated (plus a GET of that slot), and the mask waits for
+// the written values. A lost mask echo repeats only the mask.
+void test_timer_set_retries() {
+    printf("\ntest_timer_set_retries\n");
+    auto* v = timer_set_at_record(1);
+    uint8_t func = 0;
+
+    // Reports that are not the new record: the old one of this slot, the new values in another slot, too short.
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(9, 0, 0xc0, 1));
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 1, 0x3e, 1));
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3c, 1));
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_1, timer_rec(7, 0, 0x3e, 1));
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, {0xff, 0xff, 0xff, 7, 0, 0x3e, 1});
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x03, 0x00});
+    CHECK(ext_frames(kcan(v), BAP_CMD_ID).empty(), "other reports: nothing sent");
+
+    for (int i = 0; i < 2; i++) {
+        kcan(v)->tx_log.clear();
+        tick_secs(v, 2);
+        auto rec = timer_record_body(kcan(v), func);
+        TimerGets g = timer_gets(kcan(v));
+        CHECK(rec == timer_rec(7, 0, 0x3e, 1) && func == bap::egolf::FUNC_TIMER_2, "no echo for 2 s: record again");
+        CHECK(g.segSlots == 1 && g.lastSlot == 2 && g.bareState == 0, "... plus one GET, for slot 2");
+        CHECK(timer_mask_written(kcan(v)) == -1, "... and no mask");
+    }
+
+    // The periodic broadcast carries the written values: just as good as the echo.
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1), bap::OP_HEARTBEAT);
+    CHECK(timer_mask_written(kcan(v)) == 0x03, "heartbeat with the new values -> mask");
+
+    kcan(v)->tx_log.clear();
+    tick_secs(v, 2);
+    CHECK(timer_mask_written(kcan(v)) == 0x03 && timer_record_body(kcan(v), func).empty() &&
+          timer_gets(kcan(v)).segSlots == 0, "mask echo lost: only the mask again");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x03, 0x00});
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_READY, "confirmed on the mask echo");
+    delete v;
+}
+
+// The record can't be sent at first: no mask either, and the retry sends it.
+void test_timer_set_tx_fail() {
+    printf("\ntest_timer_set_tx_fail\n");
+    auto* v = timer_set_new(1);
+    kcan(v)->fail_tx = true;
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x01, 0x00});
+    kcan(v)->fail_tx = false;
+    kcan(v)->tx_log.clear();
+    tick_secs(v, 2);
+    uint8_t func = 0;
+    CHECK(timer_record_body(kcan(v), func).size() == 8, "TX failed: the record is sent on the retry");
+    CHECK(timer_mask_written(kcan(v)) == -1, "... and no mask");
+    delete v;
+}
+
+// The record never confirmed / refused / stored but the mask not confirmed: FAILED, and the text says what
+// the car's timer is. The mask is never written without a confirmed record.
+void test_timer_set_failures() {
+    printf("\ntest_timer_set_failures\n");
+    auto* v = timer_set_at_record(1);
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v), "record never confirmed: FAILED");
+    CHECK(timer_mask_written(kcan(v)) == -1, "... and the mask was never written");
+    CHECK(timer_failure(v) == "The car did not confirm the new settings of timer 2. It may still have the old ones.",
+          "... text: not confirmed");
+    CHECK(MyNotify.last_value.empty(), "no user notification from a console command");
+    delete v;
+
+    v = timer_set_at_record(1);
+    inject_record_error(v);
+    CHECK(list_failed(v), "record refused (0x41): FAILED without a tick");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    tick_secs(v, 4);
+    CHECK(list_failed(v), "... and still after it");
+    CHECK(ext_frames(kcan(v), BAP_CMD_ID).empty(), "... nothing sent after the refusal, also no mask");
+    CHECK(timer_failure(v) == "Timer 2 keeps its old settings.", "... text: old settings");
+    bap::egolf::Timer t;
+    t.weekdays = 0x3e; t.refId = 1;
+    CHECK(v->test_batctrl().SetTimer(2, t), "the next SetTimer is accepted");
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v) && timer_failure(v).empty(), "... and does not keep the text of the refused one");
+    delete v;
+
+    // After a retry the first record may be stored (answer lost), the error is for the second one or the GET.
+    for (bool tx_fails : {false, true}) {
+        v = timer_set_at_record(1);
+        kcan(v)->fail_tx = tx_fails;
+        tick_secs(v, 2);
+        kcan(v)->fail_tx = false;
+        inject_record_error(v);
+        char why[96] = "";
+        CHECK(list_failed(v) && v->test_batctrl().RejectionText(why, sizeof(why)), "error after a retry: FAILED");
+        CHECK(timer_failure(v) ==
+              "The car did not confirm the new settings of timer 2. It may still have the old ones.",
+              "... text: not known which settings the timer has");
+        delete v;
+    }
+    // ... and the next command starts afresh.
+    v = timer_set_at_record(1);
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    timer_set_start(v, 1);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x01, 0x00});
+    inject_record_error(v);
+    CHECK(timer_failure(v) == "Timer 2 keeps its old settings.", "... refused at its first record: old settings");
+    delete v;
+
+    v = timer_set_at_record(1);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, {0x41}, bap::OP_ERROR);
+    tick_secs(v, 4);
+    CHECK(list_failed(v) && timer_failure(v).find("did not confirm") != std::string::npos,
+          "an error for another function says nothing about the record");
+    delete v;
+
+    v = timer_set_at_record(1);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v), "mask never confirmed: FAILED");
+    CHECK(timer_failure(v) == "Timer 2 has the new settings, but the car did not confirm that it is on.",
+          "... text: stored, not confirmed on");
+    delete v;
+
+    // Not sent at all, or another command: no timer text.
+    v = new OvmsVehicleVWeGolf();
+    v->test_batctrl().SetTimer(2, t);
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v) && timer_failure(v).empty(), "car never answered: the general text only");
+    v->test_batctrl().EnableTimer(2, true);
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v) && timer_failure(v).empty(), "failed enable: no text about a record");
+    delete v;
+}
+
+// The BCU stores a profile that does not exist as profile 1, without an error. The old record can look the
+// same when only the profile is changed, so it takes answers to two re-sent records.
+void test_timer_set_other_profile() {
+    printf("\ntest_timer_set_other_profile\n");
+    g_tick_count = 1000;  // mock: 1 tick = 1 ms
+    auto* v = timer_set_at_record(3);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING &&
+          ext_frames(kcan(v), BAP_CMD_ID).empty(), "profile 1 instead of 3 before the retry: wait");
+
+    // A report that began before the retry, completed after it.
+    auto old1 = make_kcan_frame(v, BAP_STS_ID, {0x80, 0x08, 0x49, 0x55, 0xff, 0xff, 0xff, 0x07});
+    auto old2 = make_kcan_frame(v, BAP_STS_ID, {0xc0, 0x00, 0x3e, 0x01, 0x00});
+    v->IncomingFrameCan3(&old1);
+    g_tick_count = 1050;
+    tick_secs(v, 2);
+    v->IncomingFrameCan3(&old2);
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING, "report from before the retry: wait");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1), bap::OP_HEARTBEAT);
+    kcan(v)->tx_log.clear();
+    tick_secs(v, 2);
+    uint8_t func = 0;
+    CHECK(!timer_record_body(kcan(v), func).empty(), "a heartbeat does not decide either");
+
+    // First answer to a re-sent record; a second report without another re-send counts as the same answer.
+    g_tick_count = 1100;
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    // A re-send that fails in OVMS does not count either, only its GET could be answered.
+    kcan(v)->fail_tx = true;
+    tick_secs(v, 2);
+    kcan(v)->fail_tx = false;
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    kcan(v)->tx_log.clear();
+    tick_secs(v, 2);
+    CHECK(!timer_record_body(kcan(v), func).empty() &&
+          v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING, "one answer: another try");
+
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    CHECK(list_failed(v), "second re-sent record answered with profile 1: FAILED at once");
+    tick_secs(v, 1);
+    CHECK(ext_frames(kcan(v), BAP_CMD_ID).empty(), "... no mask, no further record");
+    CHECK(timer_failure(v) == "The car reports profile 1 for timer 2 instead of profile 3. "
+                              "OVMS did not switch the timer on.", "... text: other profile");
+    tick_secs(v, 2);
+    timer_set_start(v, 3);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x01, 0x00});
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    tick_secs(v, 2);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    tick_secs(v, 1);
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING, "... and counts its own answers");
+    delete v;
+
+    // The timer was on: it now runs with the new time and the car's profile, so the text must not sound like off.
+    v = timer_set_at_record(3, 0x02);
+    for (int i = 0; i < 2; i++) {
+        tick_secs(v, 2);
+        inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    }
+    tick_secs(v, 1);
+    CHECK(list_failed(v) && timer_failure(v) ==
+          "The car reports profile 1 for timer 2 instead of profile 3. The timer is still on with this profile. "
+          "To switch it off: xvg charge timer disable 2", "timer already on: the text says it is still on");
+    delete v;
+
+    // Only the profile changes, and the first record is lost: the old record first, then the new one.
+    v = timer_set_at_record(3);
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 1));
+    tick_secs(v, 2);
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_2, timer_rec(7, 0, 0x3e, 3));
+    CHECK(timer_mask_written(kcan(v)) == 0x03, "profile 3 reported after the retry -> mask");
+    delete v;
+    g_tick_count = 0;
+}
+
+// A failed write may have arrived with only its answer lost: the cached slot and mask are not used any more.
+void test_timer_cache_after_failure() {
+    printf("\ntest_timer_cache_after_failure\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto car = [&](uint8_t mask, const std::vector<uint8_t>& t2) {
+        inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {mask, 0x00});
+        inject_bap_status(v, bap::egolf::FUNC_TIMER_1, timer_rec(8, 30, 0x02, 1));
+        inject_bap_status(v, bap::egolf::FUNC_TIMER_2, t2);
+        inject_bap_status(v, bap::egolf::FUNC_TIMER_3, timer_rec(15, 0, 0x3e, 2));
+    };
+    auto sts = make_kcan_frame(v, BAP_STS_ID, {0x49, 0x58, 0x00});
+    v->IncomingFrameCan3(&sts);
+    car(0x02, timer_rec(9, 0, 0xc0, 1));
+
+    // set timer 2 to 09:15: no answer at all. The list then waits for the car instead of showing 09:00.
+    bap::egolf::Timer t;
+    t.hour = 9; t.minute = 15; t.weekdays = 0xc0; t.refId = 1;
+    CHECK(v->test_batctrl().SetTimer(2, t), "SetTimer accepted");
+    advance_to_profile_phase(v);
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v), "set without an answer: FAILED");
+    kcan(v)->tx_log.clear();
+    CHECK(v->test_batctrl().ListTimers(), "ListTimers accepted");
+    advance_to_profile_phase(v);
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING, "list after it: not from the cache");
+    TimerGets g = timer_gets(kcan(v));
+    CHECK(g.bareState == 1 && g.segSlots == 3, "... the car is asked for the mask and the slots");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x02, 0x00});
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_PENDING, "... the mask alone is not enough");
+    car(0x02, timer_rec(9, 15, 0xc0, 1));
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_READY, "... and its answers complete the list");
+    bap::egolf::Timer got[3];
+    uint8_t mask = 0;
+    v->test_batctrl().GetTimers(got, 3, mask, nullptr);
+    CHECK(got[1].hour == 9 && got[1].minute == 15 && mask == 0x02, "... with the car's 09:15");
+    tick_secs(v, 3);
+
+    // enable 1 arrives, its echo is lost. enable 3 must not write the old mask and switch timer 1 off again.
+    CHECK(v->test_batctrl().EnableTimer(1, true), "EnableTimer(1) accepted");
+    advance_to_profile_phase(v);
+    tick_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(list_failed(v), "enable without an echo: FAILED");
+    kcan(v)->tx_log.clear();
+    CHECK(v->test_batctrl().EnableTimer(3, true), "EnableTimer(3) accepted");
+    advance_to_profile_phase(v);
+    g = timer_gets(kcan(v));
+    CHECK(timer_mask_written(kcan(v)) == -1 && g.bareState == 1 && g.segSlots == 0,
+          "the mask is read first, and only the mask");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x03, 0x00});
+    CHECK(timer_mask_written(kcan(v)) == 0x07, "timer 1 stays on: 0x03 | slot-3 bit = 0x07");
+    inject_bap_status(v, bap::egolf::FUNC_TIMER_STATE, {0x07, 0x00});
+    tick_secs(v, 3);
+
+    // After a write that succeeded the cache stays in use.
+    CHECK(v->test_batctrl().ListTimers(), "ListTimers accepted");
+    advance_to_profile_phase(v);
+    CHECK(v->test_batctrl().ListStatus() == VWeGolfBatteryControl::LIST_READY, "after a success: list from the cache");
+    delete v;
+}
+
+void test_timer_same_schedule() {
+    printf("\ntest_timer_same_schedule\n");
+    bap::egolf::Timer a, b;
+    a.hour = b.hour = 7; a.weekdays = b.weekdays = 0x3e;
+    b.year = 0x1a; b.month = 12; b.day = 9; b.refId = 3;
+    CHECK(bap::egolf::sameSchedule(a, b), "recurring: date and profile don't count");
+    a.weekdays = b.weekdays = bap::egolf::WD_ONESHOT;
+    CHECK(!bap::egolf::sameSchedule(a, b), "one-shot: another date");
+    a.year = 0x1a; a.month = 12; a.day = 9;
+    CHECK(bap::egolf::sameSchedule(a, b), "one-shot: same date");
+}
+
+// `xvg charge timer set` as typed: argument checks (nothing is sent) and the result text.
+static std::string timer_set_cli(OvmsVehicleVWeGolf* v, std::vector<const char*> args) {
+    OvmsWriter w;
+    v->test_set_timer_cmd(&w, (int)args.size(), args.data());
+    return w.out;
+}
+
+void test_timer_set_command() {
+    printf("\ntest_timer_set_command\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    kcan(v)->tx_log.clear();
+    for (const char* p : {"0", "4", "-1", "home", ""})
+        CHECK(timer_set_cli(v, {"2", "09:00", "weekends", p}).find("Profile must be 1-3") == 0, "profile refused");
+    CHECK(timer_set_cli(v, {"2", "09:00", "weekends", "profile", "0"}).find("Profile must be 1-3") == 0,
+          "'profile 0' refused");
+    for (const char* d : {"mon,tuu,fri", "mon-thu", "mon,", ",mon", "mo", "", "once", "mondays", "monfri"})
+        CHECK(timer_set_cli(v, {"2", "09:00", d, "1"}).find("Days must be") == 0, d);
+    CHECK(kcan(v)->tx_log.empty(), "nothing sent to the car");
+    delete v;
+
+    // Type `timer set 2 09:15 <days> 3`; the car answers while the command waits: only the first `steps` of
+    // its answers and no tick if `steps` is given (a command run over MQTT can block the tick). `report` is
+    // the answer to the record, empty = refused.
+    auto run = [&](const char* days, const std::vector<uint8_t>& report, int steps = 1000) {
+        auto* c = new OvmsVehicleVWeGolf();
+        int step = 0;
+        g_delay_hook = [&](TickType_t) {
+            if (step > steps) return;
+            switch (step++) {
+                case 1: advance_to_profile_phase(c); break;
+                case 2: inject_bap_status(c, bap::egolf::FUNC_TIMER_STATE, {0x00, 0x00}); break;
+                case 3:
+                    if (report.empty()) inject_record_error(c);
+                    else                inject_bap_status(c, bap::egolf::FUNC_TIMER_2, report);
+                    break;
+                case 4: inject_bap_status(c, bap::egolf::FUNC_TIMER_STATE, {0x02, 0x00}); break;
+            }
+            if (step > 5) tick_secs(c, 1);
+        };
+        std::string out = timer_set_cli(c, {"2", "09:15", days, "3"});
+        g_delay_hook = nullptr;
+        delete c;
+        return out;
+    };
+    struct { const char* days; uint8_t mask; const char* shown; } ok[] = {
+        {"mon,tue,fri", 0x26, "Mon,Tue,Fri"}, {"Monday,Tues,SUN", 0x86, "Mon,Tue,Sun"},
+        {"mon-fri", 0x3e, "Mon-Fri"}, {"weekends", 0xc0, "Sat,Sun"}, {"daily", 0xfe, "daily"},
+        {"monday,tuesday,wednesday,thursday,friday,saturday,sunday,monday,sunday", 0xfe, "daily"},
+    };
+    for (auto& o : ok)
+        CHECK(run(o.days, timer_rec(9, 15, o.mask, 3)) ==
+              std::string("Writing timer 2: 09:15 ") + o.shown + ", profile 3 (waking vehicle)...\n"
+              "Timer 2 set and enabled.\n", o.days);
+
+    const std::string writing = "Writing timer 2: 09:15 daily, profile 3 (waking vehicle)...\n";
+    const std::string timeout = writing + "Timed out waiting for the vehicle.\n";
+    const std::string see     = "See 'xvg charge timer list'.\n";
+    const std::string refused = writing + "The command was rejected by the battery control unit: unknown error "
+                                "(error 0x41).\nTimer 2 keeps its old settings.\n" + see;
+    const auto stored = timer_rec(9, 15, 0xfe, 3);
+    CHECK(run("daily", {}) == refused, "refused: the reason and what the timer now is");
+    CHECK(run("daily", {}, 3) == refused, "no tick, refused: the same");
+    CHECK(run("daily", stored, 4) == writing + "Timer 2 set and enabled.\n", "no tick, all answered: success");
+    CHECK(run("daily", stored, 3) == timeout + "Timer 2 has the new settings, but the car did not confirm that "
+                                     "it is on.\n" + see, "no tick, mask echo lost: timed out + what is known");
+    CHECK(run("daily", stored, 2) == timeout + "The car did not confirm the new settings of timer 2. It may still "
+                                     "have the old ones.\n" + see, "no tick, record not answered: the same");
+    CHECK(run("daily", stored, 0) == timeout, "no tick, car never answered: timed out only");
+}
 
 // TimerState writes carry only the timer 1-3 bits: the e-Golf has three departure timers.
 void test_timer_mask_write_3_timers() {
@@ -3159,6 +3568,13 @@ void test_bat_ctrl_all() {
     test_timer_set_uses_cache();
     test_timer_state_plain_get();
     test_timer_mask_write_3_timers();
+    test_timer_set_retries();
+    test_timer_set_tx_fail();
+    test_timer_set_failures();
+    test_timer_set_other_profile();
+    test_timer_cache_after_failure();
+    test_timer_same_schedule();
+    test_timer_set_command();
     // command handling: one command at a time, trigger once, reply waits, armed-profile logging
     test_busy_guard();
     test_processing_holds_retry();
