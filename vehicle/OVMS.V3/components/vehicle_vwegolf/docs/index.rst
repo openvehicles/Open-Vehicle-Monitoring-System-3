@@ -18,11 +18,12 @@ The adapter connects to the harness connector of the J533 gateway. It gives OVMS
 Bus                     OVMS bus DB9 pins (H / L) Use
 ======================= ======== ================ =============================================================
 Comfort CAN (KCAN)      can3     8 / 6            Data while the car is awake, and all commands
-Powertrain CAN (FCAN)   can2     5 / 4            Charge data while KCAN is asleep (listen-only)
+Powertrain CAN (FCAN)   can2     5 / 4            Charge data while KCAN is asleep, 0x191 (listen-only)
 OBD CAN                 can1     7 / 2            Battery and charger data (optional)
 ======================= ======== ================ =============================================================
 
-While the car is awake, the gateway also sends the powertrain data on KCAN. During an AC charge, KCAN can go to
+While the car is awake, the gateway also sends the powertrain data on KCAN. On some cars, it does not send the
+battery current and voltage (0x191) there. OVMS then takes this frame from FCAN. During an AC charge, KCAN can go to
 sleep. OVMS then uses FCAN, see `Charging While KCAN Sleeps`_. For the OBD CAN, see `OBD Diagnostics (optional)`_.
 
 The adapter is an extension of the car harness. All pins are connected straight through. The CAN pairs are
@@ -385,7 +386,8 @@ Notes:
   through (approximately 70 per second). Thus the CPU load stays low. OVMS sets the filter again each time ``can2``
   starts, for example after ``can can2 start``. For a capture without the filter, clear it with
   ``can can2 setaccfilter`` (no arguments).
-* While KCAN is awake, OVMS ignores the FCAN frames. KCAN sends the same values.
+* While KCAN is awake, OVMS ignores the FCAN frames, because KCAN sends the same values. The exception is 0x191:
+  some cars send it only on FCAN. If KCAN is awake but sends no 0x191 for 10 s, OVMS takes 0x191 from FCAN.
 * ``power can2 off`` stops the use of FCAN until ``can can2 start listen 500000`` or a module restart.
 
 -------------------
