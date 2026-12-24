@@ -86,7 +86,7 @@ Drive Mode                  Yes (Eco on 2013 and later models) [9]_
 
 .. [4] For ZE0 (2011-2013) vehicles, select the "relative to fixed value" option for SOC display, as the "from dashboard display" method is not supported on these models. For ZE1 (2018+) vehicles, use the "from dashboard display" option for SOC. For further details, see the troubleshooting section :ref:`soc-and-soh-values-showing-0`.
 
-.. [5] For ZE1 models, a separate 8-wire CAN tap cable and DB9 connector are required. The standard OBD-II to DB9 cable supplied with OVMS cannot be used, as it only has 6 wires. Additionally, the OBD-II port itself cannot be used because the vehicle’s CAN gateway module powers down when the ignition is off, isolating the port from the rest of the vehicle. Instead, you need to build an adapter cable to tap into the CAN buses going to the CAN gateway module located behind the instrument cluster. See the :ref:`2018+ models (ZE1)` for more details.
+.. [5] For ZE1 models, a separate 8-wire CAN tap cable and DB9 connector are required. The standard OBD-II to DB9 cable supplied with OVMS cannot be used, as it only has 6 wires. Additionally, the OBD-II port itself cannot be used because the vehicle’s CAN gateway module powers down when the ignition is off, isolating the port from the rest of the vehicle. A special ZE1 CAN-tap cable is available to tap into the CAN buses going to the CAN gateway module located behind the instrument cluster. See the :ref:`2018+ models (ZE1)` for more details.
 
 .. [6] ``v.e.alarm`` follows the theft alarm flag of the BCM (0x358 byte 4 bit 2), and the events ``vehicle.alarm.armed`` and ``vehicle.alarm.unarmed`` follow its armed flag (byte 1 bit 3). The panic button of the key fob sets neither. Needs the model year set to 2013 or later. Seen on a 2015 model only.
 
@@ -208,15 +208,24 @@ or
 2018+ models (ZE1)
 ^^^^^^^^^^^^^^^^^^
 
-With all ZE1 models, The OBD-II port cannot be directly used because it is isolated from the rest of the vehicle by a CAN gateway module. The module will power down when the ignition is off and it will isolate the port from the rest of the vehicle. Meaning that you cannot send messages to the CAN bus anymore. Instead, you need to tap the CAN busses going to the CAN gateway behind the instrument cluster. You will need to build an adapter cable to plug into the CAN gateway port. The OBD-II cable coming with the OVMS module is not suitable for this purpose, as it only has 6 wires and the ZE1 models require an 8-wire CAN tap cable. This also means you cannot re-use the DB9 connector from the cable as all the needed wires are not connected. In other words this means you need to build the whole cable yourself.
+With all ZE1 models, The OBD-II port cannot be directly used because it is isolated from the rest of the vehicle by a CAN gateway module. The module will power down when the ignition is off and it will isolate the port from the rest of the vehicle. Meaning that you cannot send messages to the CAN bus anymore. Instead, we need to tap the CAN busses going to the CAN gateway behind the instrument cluster. A special ZE1 CAN-tap cable is available to plug into the CAN gateway port. 
 
-Making the CAN tap cable
-^^^^^^^^^^^^^^^^^^^^^^^^
+There are two options to obtain a cable: 
+
+1. Purchase Pre-made ZE1 CAN-tap cable
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A pre-made ZE1 CAN-tap cable is available from the OpenEnergyMonitor store, either as a `Standalone cable <https://shop.openenergymonitor.com/nissan-ze1-40-62kwh-leaf-can-tap-ovms-cable/>`_ or `part of a bundle with an OVMS module <https://shop.openenergymonitor.com/nissan-ze1-40-62kwh-open-vehicle-monitoring-system-ovms-wifi-4g-sim-ant-cable-included/>`_ 
+
+2. Make your own CAN tap cable
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The OBD-II cable coming with the OVMS module is not suitable for this purpose, as it only has 6 wires and the ZE1 models require an 8-wire CAN tap cable. This also means you cannot re-use the DB9 connector from the cable as all the needed wires are not connected. In other words this means you need to build the whole cable yourself.
 
 It is easiest if you source pre made parts and modify them to suit your needs. The parts you need are:
 
-* DB9 female connector to connect to the CAN tap cable, e.g.: https://www.aliexpress.com/item/1005006083154220.html
-* 24 pin male and female connector to connect in between the CAN gateway and the original 24 pin male connector going into the CAN gateway, e.g.: https://www.aliexpress.us/item/3256805736323340.html
+* `DB9 female connector <https://www.aliexpress.com/item/1005006083154220.html>`_ to connect to the CAN tap cable
+* `24 pin male and female connector <https://www.aliexpress.us/item/3256805736323340.html>`_ to connect in between the CAN gateway and the original 24 pin male connector going into the CAN gateway
 
 Detailed wiring instructions can be seen in :download:`this pdf<images/Leaf-ZE1-CAN-Tap-Wiring.pdf>`.
 These instructions are taken from `this GitHub issue comment <https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3/issues/323#issuecomment-2227069811>`_, thanks to @samr037. The example uses an intermediate CAT5 cable connector, but you can also wire the DB9 connector directly. `Here <https://nissanleaf.carhackingwiki.com/index.php/M101_(6CH_CAN_Gateway)>`_ is the CAN gateway 24 pin connector pinout for reference.
@@ -229,19 +238,23 @@ The final cable should look like the one in the image below.
 Installing the CAN tap cable
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Once you have the cable, you will need to remove the instrument cluster to access the CAN gateway module behind it. Before you start disassembling the car, remove the 12V battery connection to avoid generating any error codes! If you have Leaf Spy Pro available, you can clear the error codes after the installation is complete.
+Once you have the cable, you will need to remove the instrument cluster to access the CAN gateway module behind it. 
 
-Removing the instrument cluster may sound difficult at first, but in reality, it's quite easy to do. A step-by-step video guide for removing the instrument cluster is available here: https://www.youtube.com/watch?v=gkA1WDu8cq0&si=kII9XvEiAaXgggma. Once the instrument cluster is removed, the module is the one circled in the image below.
+Here's a `step-by-step video <https://www.youtube.com/watch?v=vJM0zzk46JA>`_ showing installation of the CAN-tap cable
+
+Before you start disassembling the car, remove the 12V battery connection to avoid generating any error codes! If you have Leaf Spy Pro available, you can clear the error codes after the installation is complete.
+
+Removing the instrument cluster may sound difficult at first, but in reality, it's quite easy to do. A step-by-step video guide for removing the instrument cluster is available `here <https://www.youtube.com/watch?v=gkA1WDu8cq0&si=kII9XvEiAaXgggma>`_. Once the instrument cluster is removed, the module is the one circled in the image below.
 
 .. image:: images/ze1-can-gateway-behind-instrument-cluster.jpg
    :width: 700px
 
-The CAN gateway is shown in the image below and can be removed by loosening a single screw.
+The CAN gateway is shown in the image below 
 
 .. image:: images/ze1-can-gateway-module.jpg
    :width: 700px
 
-After removing the instrument cluster, you need to connect the CAN tap cable between the module and the original 24-pin male header. Then, you can easily route the DB9 cable from behind the cluster to the area behind the driver's footwell cover, where you can conveniently access the OVMS module.
+Connect the CAN tap cable between the module and the original 24-pin male header. Then, you can easily route the DB9 cable from behind the cluster to the area behind the driver's footwell cover, where you can conveniently access the OVMS module.
 
 At this point, you can also route and connect the GPS and GSM antennas to the OVMS module. Both antennas can be placed on the dashboard on the left, as shown in the image below, and the wires can be tucked between the plastic panels. You can also place them elsewhere, as long as they have good signal reception.
 
