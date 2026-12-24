@@ -143,7 +143,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         },
         "<profile 0-3> <field value>...  (0: current/minsoc/temp; 1-3: flags/current/soc)", 3, 7);
 
-    // Departure timers (recurring). list = read-only; set/enable/disable/clear write to the car
+    // Departure timers (recurring). list = read-only; set/enable/disable write to the car
     // (on 0x17332501, like climate/charge). A timer binds to a charge profile by index -> its target SoC.
     OvmsCommand* cmd_timer = cmd_charge->RegisterCommand("timer", "Departure timers");
     cmd_timer->RegisterCommand(
@@ -156,7 +156,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
             CommandSetTimer(writer, argc, argv);
         },
-        "<slot 1-3> <HH:MM> <days> <profile 0-3>", 4, 5);
+        "<slot 1-3> <HH:MM> <days> <profile 1-3>", 4, 5);
     cmd_timer->RegisterCommand(
         "enable", "Enable a departure timer",
         [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
@@ -167,12 +167,6 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         "disable", "Disable a departure timer",
         [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
             CommandTimerEnable(writer, argc, argv, false);
-        },
-        "<slot 1-3>", 1, 1);
-    cmd_timer->RegisterCommand(
-        "clear", "Clear (blank + disable) a departure timer",
-        [this](int, OvmsWriter* writer, OvmsCommand*, int argc, const char* const* argv) {
-            CommandClearTimer(writer, argc, argv);
         },
         "<slot 1-3>", 1, 1);
 
@@ -1509,14 +1503,19 @@ bool OvmsVehicleVWeGolf::PollBatCtrlResult(OvmsWriter* writer) {
         vTaskDelay(pdMS_TO_TICKS(poll_ms));
     }
     if (st == VWeGolfBatteryControl::LIST_READY) return true;
-    char rejected[96];
-    if (st == VWeGolfBatteryControl::LIST_FAILED && m_batctrl.RejectionText(rejected, sizeof(rejected))) {
-        writer->printf("The command was %s.\n", rejected);
-        return false;
+    // Still pending: the tick that ends the command did not run while we waited (a command run over MQTT can
+    // block it, see VWeGolfBatteryControl::Begin). It ends the command later; say what is known now.
+    const bool timed_out = st != VWeGolfBatteryControl::LIST_FAILED;
+    char rejected[96], timer[192];
+    const bool has_rejected = !timed_out && m_batctrl.RejectionText(rejected, sizeof(rejected));
+    const bool has_timer    = m_batctrl.TimerSetFailureText(timer, sizeof(timer));
+    if (timed_out) writer->puts("Timed out waiting for the vehicle.");
+    if (has_rejected) writer->printf("The command was %s.\n", rejected);
+    if (has_timer) {
+        writer->puts(timer);
+        writer->puts("See 'xvg charge timer list'.");
     }
-    writer->puts(st == VWeGolfBatteryControl::LIST_FAILED
-                     ? "The vehicle did not respond (no data / not confirmed)."
-                     : "Timed out waiting for the vehicle.");
+    if (!timed_out && !has_rejected && !has_timer) writer->puts("The vehicle did not respond (no data / not confirmed).");
     return false;
 }
 
@@ -1583,26 +1582,27 @@ static bool vwe_ciequal(const char* a, const char* b) {
     }
 }
 
-// Weekday token ("mon".."sun", any case, >=3 letters) -> its egolf::Weekday bit, or 0.
+// Weekday token up to the next comma or the end: an English day name or its start, any case, >=3
+// letters ("mon", "Tues", "sunday") -> its egolf::Weekday bit, or 0.
 static uint8_t vwe_day_bit(const char* t) {
     static const struct { const char* n; uint8_t b; } days[] = {
-        {"mon", bap::egolf::WD_MON}, {"tue", bap::egolf::WD_TUE}, {"wed", bap::egolf::WD_WED},
-        {"thu", bap::egolf::WD_THU}, {"fri", bap::egolf::WD_FRI}, {"sat", bap::egolf::WD_SAT},
-        {"sun", bap::egolf::WD_SUN},
+        {"monday", bap::egolf::WD_MON},   {"tuesday", bap::egolf::WD_TUE}, {"wednesday", bap::egolf::WD_WED},
+        {"thursday", bap::egolf::WD_THU}, {"friday", bap::egolf::WD_FRI},  {"saturday", bap::egolf::WD_SAT},
+        {"sunday", bap::egolf::WD_SUN},
     };
     for (auto& d : days) {
-        bool m = true;
-        for (int i = 0; i < 3; i++) {
+        int i = 0;
+        for (; t[i] && t[i] != ','; i++) {
             char c = t[i]; if (c >= 'A' && c <= 'Z') c += 32;
-            if (c != d.n[i]) { m = false; break; }
+            if (c != d.n[i]) { i = 0; break; }  // also at the end of the name (its '\0')
         }
-        if (m) return d.b;
+        if (i >= 3) return d.b;
     }
     return 0;
 }
 
 // Parse a recurring-days spec into a weekday mask (bit0 one-shot stays clear). Accepts keywords
-// (daily / mon-fri / weekends) or a comma list (mon,tue,fri). Returns false if no day was recognized.
+// (daily / mon-fri / weekends) or a comma list (mon,tue,fri). Returns false if any part is not a day.
 static bool vwe_parse_weekdays(const char* s, uint8_t& mask) {
     mask = 0;
     static const struct { const char* kw; uint8_t m; } kws[] = {
@@ -1611,17 +1611,14 @@ static bool vwe_parse_weekdays(const char* s, uint8_t& mask) {
         {"weekends", 0xC0}, {"weekend", 0xC0},
     };
     for (auto& k : kws) if (vwe_ciequal(s, k.kw)) { mask = k.m; return true; }
-    char buf[64];
-    size_t j = 0;
-    for (size_t i = 0; s[i] && j + 1 < sizeof(buf); i++) buf[j++] = s[i];
-    buf[j] = '\0';
-    for (char* tok = buf; tok && *tok;) {
-        char* comma = strchr(tok, ',');
-        if (comma) *comma = '\0';
-        mask |= vwe_day_bit(tok);
-        tok = comma ? comma + 1 : nullptr;
+    for (const char* tok = s; tok;) {
+        const uint8_t bit = vwe_day_bit(tok);
+        if (bit == 0) return false;
+        mask |= bit;
+        tok = strchr(tok, ',');
+        if (tok) tok++;
     }
-    return mask != 0;
+    return true;
 }
 
 // Weekday mask -> human string (into out). One-shot shows "once"; recurring shows daily / Mon-Fri /
@@ -1828,12 +1825,12 @@ void OvmsVehicleVWeGolf::CommandListTimers(OvmsWriter* writer) {
 }
 
 void OvmsVehicleVWeGolf::CommandSetTimer(OvmsWriter* writer, int argc, const char* const* argv) {
-    // xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 0-3>  (recurring only)
+    // xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 1-3>  (recurring only)
     if (argc < 4) {
-        writer->puts("Usage: xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 0-3>");
+        writer->puts("Usage: xvg charge timer set <slot 1-3> <HH:MM> <days> <profile 1-3>");
         writer->puts("  days:    daily | mon-fri | weekends | a list e.g. mon,tue,fri");
         writer->puts("  profile: a charge location from 'xvg charge profile list' — it sets the target");
-        writer->puts("           SoC/current/temp. NB profile 0 (Optionen) has no SoC target = 100%.");
+        writer->puts("           SoC/current/temp. Profile 0 (Optionen) can't be used for a timer.");
         return;
     }
     int slot = atoi(argv[0]);
@@ -1846,15 +1843,15 @@ void OvmsVehicleVWeGolf::CommandSetTimer(OvmsWriter* writer, int argc, const cha
         return;
     }
     // Profile (refId) is REQUIRED — a timer has NO SoC target of its own; it inherits target SoC /
-    // current / temperature from the bound charge location. Defaulting to profile 0 would silently
-    // mean charge-to-100%, so make the user choose. Accepts "<n>" or "profile <n>".
+    // current / temperature from the bound charge location, so make the user choose. Not 0: the BCU
+    // stores it as profile 1, without an error. Accepts "<n>" or "profile <n>".
     const char* p = argv[3];
     if (vwe_ciequal(p, "profile")) {
         if (argc < 5) { writer->puts("Missing profile number after 'profile'."); return; }
         p = argv[4];
     }
     int r = atoi(p);
-    if (r < 0 || r > 3) { writer->puts("Profile must be 0-3 (see 'xvg charge profile list')."); return; }
+    if (r < 1 || r > 3) { writer->puts("Profile must be 1-3 (see 'xvg charge profile list')."); return; }
     uint8_t refId = (uint8_t)r;
 
     bap::egolf::Timer t;  // recurring: date bytes stay 0xFF (no fixed date); the car fires by weekday
@@ -1886,17 +1883,4 @@ void OvmsVehicleVWeGolf::CommandTimerEnable(OvmsWriter* writer, int argc, const 
     writer->printf("%s timer %d (waking vehicle)...\n", enable ? "Enabling" : "Disabling", slot);
     if (!PollBatCtrlResult(writer)) return;
     writer->printf("Timer %d %s.\n", slot, enable ? "enabled" : "disabled");
-}
-
-void OvmsVehicleVWeGolf::CommandClearTimer(OvmsWriter* writer, int argc, const char* const* argv) {
-    if (argc < 1) { writer->puts("Usage: xvg charge timer clear <slot 1-3>"); return; }
-    int slot = atoi(argv[0]);
-    if (slot < 1 || slot > VWeGolfBatteryControl::kNumTimers) { writer->puts("Slot must be 1-3."); return; }
-    if (!m_batctrl.ClearTimer((uint8_t)slot)) {
-        writer->puts("Timer clear unavailable — another command is in progress. Try again.");
-        return;
-    }
-    writer->printf("Clearing timer %d (waking vehicle)...\n", slot);
-    if (!PollBatCtrlResult(writer)) return;
-    writer->printf("Timer %d cleared (disabled).\n", slot);
 }

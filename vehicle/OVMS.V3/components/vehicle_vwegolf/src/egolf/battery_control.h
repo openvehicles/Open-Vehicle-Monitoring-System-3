@@ -157,9 +157,10 @@ inline float rawToTemp(uint8_t raw) { return rawToDeciDegC(raw) / 10.0f; }
 //   [3] hour
 //   [4] minute
 //   [5] weekdays bitmask (see Weekday; bit0 is the one-shot flag, NOT a day)
-//   [6] refId = assigned profile posId (0 = global "Optionen", 1.. = charge
-//       locations). The fired timer sources its target SoC / maxCurrent /
-//       temperature from THIS profile -- it is NOT a charge/climate mode.
+//   [6] refId = assigned profile posId (1.. = charge locations). The fired timer
+//       sources its target SoC / maxCurrent / temperature from THIS profile -- it
+//       is NOT a charge/climate mode. The BCU stores 0 (the global "Optionen") and
+//       a profile that does not exist as 1, without an error. [FW]
 //   [7] 0x00 pad (chargeSchedule/climateSchedule are hard-zero on the e-Golf)
 // Firmware: DSICarHybrid.setBatteryControlTimer(id,y,m,d,h,min,weekdays,refId);
 // refId proven via BatterManagerMainController.assignProfileToTimer().
@@ -192,7 +193,7 @@ struct Timer {
   uint8_t hour = 0;
   uint8_t minute = 0;
   uint8_t weekdays = 0;  // Weekday bitmask
-  uint8_t refId = 0;     // assigned profile posId (0 = global "Optionen")
+  uint8_t refId = 0;     // assigned profile posId (1.. = charge location)
   // [0:2] is a next-fire date. Observed: one-shot timers carry the date; recurring
   // timers carry 0xFF/0xFF/0xFF (they fire by weekday, no single date). NB the
   // timer's enable/disable is a SEPARATE message (func 0x13 TimerState), not this
@@ -202,7 +203,15 @@ struct Timer {
   bool recurring() const { return !oneShot(); }
 };
 
-// Encode/decode the 8-byte timer SET record. encode returns 8 (0 if cap<8).
+// Same time and days: does the car's record hold what was written? The date counts only for a one-shot
+// timer (the BCU reports a recurring one with 0xFF date bytes); the profile is compared by the caller.
+inline bool sameSchedule(const Timer& a, const Timer& b) {
+  if (a.hour != b.hour || a.minute != b.minute || a.weekdays != b.weekdays) return false;
+  return a.recurring() || (a.year == b.year && a.month == b.month && a.day == b.day);
+}
+
+// Encode/decode the 8-byte timer SET record. encode returns 8 (0 if cap<8). A record without any day
+// and without the one-shot flag (weekdays 0) is refused with error 0x41: a slot can't be emptied. [FW]
 inline size_t encodeTimer(uint8_t* out, size_t cap, const Timer& t) {
   if (cap < 8) return 0;
   out[0] = t.year;  out[1] = t.month;   out[2] = t.day;

@@ -180,14 +180,16 @@ class VWeGolfBatteryControl {
     // Read-only: collect the 4 timer slots + the TimerState enable mask (from the BCU's periodic
     // HEARTBEAT/STATUS broadcast on 0x17332510). Publishes LIST_READY when collected.
     bool ListTimers();
-    // Write a recurring departure timer into `slot` (1..4) and enable it. `t` is a full 8-byte record
-    // (date bytes 0xFF for recurring; weekday mask; refId = the bound profile 0..3). The record is
-    // written on 0x17332501 (our KCAN command id); the slot is then enabled via an RMW of the mask.
+    // Write a recurring departure timer into `slot` (1..3) and enable it. `t` is a full 8-byte record
+    // (date bytes 0xFF for recurring; weekday mask; refId = the bound profile 1..3). The record is
+    // written on 0x17332501 (our KCAN command id). Only once the car reports the slot with these values
+    // is it enabled via an RMW of the mask, so a lost or refused record can't enable the old timer.
     bool SetTimer(uint8_t slot, const bap::egolf::Timer& t);
+    // After a failed or timed out SetTimer(): write how far it came, i.e. what the car's timer now is, into out and
+    // return true. False if the record was never sent, or after another command.
+    bool TimerSetFailureText(char* out, size_t cap) const;
     // Enable/disable a slot: RMW the TimerState mask only (no record write).
     bool EnableTimer(uint8_t slot, bool enable);
-    // Clear a slot: write an inert recurring record (no weekdays -> never fires) and disable it.
-    bool ClearTimer(uint8_t slot);
     // Copy the timers captured by the last ListTimers() into out[0..min(maxOut,kNumTimers)); sets
     // enabledMask and seen[i] (whether slot i broadcast a record). Meaningful once LIST_READY.
     uint8_t GetTimers(bap::egolf::Timer* out, uint8_t maxOut, uint8_t& enabledMask, bool* seen) const;
@@ -231,7 +233,7 @@ class VWeGolfBatteryControl {
         BC_LIST,          // read-only: capture the whole profile array (all charge locations); NO write
         BC_PROFILE_SET,   // RMW selected fields of one profile (pos 0..3), NO trigger; confirm on echo
         BC_TIMER_LIST,    // read-only: collect the 4 departure timers + enable mask; NO write
-        BC_TIMER_SET,     // write one timer record (29 5x on 0x17332501) + RMW-enable it; confirm on echo
+        BC_TIMER_SET,     // write one timer record (29 5x on 0x17332501), confirm it, then RMW-enable it
         BC_TIMER_ENABLE,  // RMW the TimerState enable mask only (enable/disable a slot); confirm on echo
         BC_WINDOW_HEAT,   // arm op 0x04 / op2 windows (m_param) -> trigger start/stop; confirm from the heater state
     };
@@ -284,8 +286,10 @@ class VWeGolfBatteryControl {
         CP_PROFILE,    // ON: requested the profile array, waiting to read + arm profile 0
         CP_ARM_WAIT,   // arm write sent, waiting for its "49 59 bx" echo BEFORE the trigger — else the
                        // trigger races the (multi-frame) write and runs the STALE profile-0 op
+        CP_TIMER_RECORD,  // timer record sent, waiting for the car to report the slot with its values
+                          // BEFORE the enable mask — else a lost record enables the old timer
         CP_CONFIRM,    // trigger sent, waiting for the BCU's "49 58 <flag>" confirmation (window
-                       // heating: for the heater state in ClimateState)
+                       // heating: for the heater state in ClimateState; timers: for the mask echo)
         CP_DONE,       // confirmed; NM bridge releasing
     };
 
@@ -294,6 +298,7 @@ class VWeGolfBatteryControl {
     static vwegolf_nm::Reason NmReason(BcOp op, bool enable);  // the OCU's wake reason for a command
     bool TxFrame(const uint8_t* frame, uint8_t dlc);  // one BAP frame -> BCU command id (0x17332501)
     bool SendHandshake();   // channel-open GETs "19 42" + "19 41"
+    bool SendSegmentedGet(uint8_t func);  // GET "80 04 19 <0x40|func> <asgTxn> 00 00 04"
     bool SendProfileGet();  // GET ProfilesArray "19 59" (reply drives the arm)
     bool SendArm();         // RA0 read-modify-write: arm the global profile 0 for the in-flight op
     // Log-only check of a pos-0 record (RA0 / RA6) the BCU reports to OVMS while a trigger op is in flight,
@@ -303,16 +308,19 @@ class VWeGolfBatteryControl {
     bool SendProfileSetWrite();  // BC_PROFILE_SET: apply m_prof_edit onto m_prof_base and write it back
 
     // Departure-timer TX (all on kCanIdCommand / 0x17332501, like every other command — see TxFrame).
-    bool SendTimerReads();          // GET the timer table, and the mask while it is not cached
+    void SendTimerReads();          // GET the mask while it is not cached, for a list also the slots
+    void SendTimerGet(uint8_t slot);  // GET one slot's record
     bool SendTimerRecord();         // write m_timer_write into m_timer_slot (29 5x)
     bool SendTimerMask(uint8_t mask);  // write the TimerState enable mask (29 53)
     // Keep the persistent timer cache current from ANY timer status/broadcast frame (func 0x13 mask /
     // 0x14..17 record). Called for every such frame on 0x17332510, even with no command in flight, so a
     // later set/list can act on the cache immediately instead of waiting ~13 s for a fresh broadcast.
     void UpdateTimerCache(const bap::Element& el);
-    // Timer STATUS/HEARTBEAT handler: drive the in-flight timer command off the (already-updated) cache
-    // — write once the enable mask is known, confirm on the 49 53 echo, finish a list. RX task only.
+    // Timer STATUS/HEARTBEAT handler: drive the in-flight timer command off the (already-updated) cache.
+    // RX task only.
     void HandleTimerStatus(const bap::Element& el);
+    // CP_TIMER_RECORD: compare a report of the slot with the record written; equal -> write the mask.
+    void TimerRecordMaybeConfirm(const bap::Element& el);
     // Ambient BCU broadcasts, from either bus: the timer cache and the status properties below.
     void HandleAmbientStatus(const bap::Element& el);
 
@@ -348,9 +356,13 @@ class VWeGolfBatteryControl {
     bool HeaterAlreadyAsRequested() const;
     // If BC_TIMER_LIST and the cache holds the mask + every slot, publish it (instant list). CP_PROFILE only.
     void TimerListMaybeComplete();
-    // If BC_TIMER_SET/ENABLE and the enable mask is cached, RMW-write now (record + mask) and go to
-    // CP_CONFIRM. Returns true if the write was issued. CP_PROFILE only; no-op until the mask is known.
-    bool TimerWriteMaybeStart();
+    // If BC_TIMER_SET/ENABLE and the enable mask is cached, start the write: SET the record, ENABLE the
+    // mask. CP_PROFILE only; no-op until the mask is known.
+    void TimerWriteMaybeStart();
+    // RMW the enable mask for the target slot and go to CP_CONFIRM.
+    void StartTimerMask();
+    // RX path: the command has failed for good. Call it when the failure texts are final.
+    void FailCommand();
     bool isTimerOp() const {
         return m_op == BC_TIMER_LIST || m_op == BC_TIMER_SET || m_op == BC_TIMER_ENABLE;
     }
@@ -384,25 +396,38 @@ class VWeGolfBatteryControl {
     bap::egolf::Profile m_profiles[kMaxProfiles];   // captured profiles (valid when LIST_READY)
     uint8_t m_profile_count = 0;                    // number of valid entries in m_profiles[]
     // m_list_state is the shared CLI-command result signal (RX publishes, the command task polls): it
-    // reports the outcome of the console read/write ops — ListProfiles, ListTimers, Set/Enable/Clear
+    // reports the outcome of the console read/write ops — ListProfiles, ListTimers, Set/Enable
     // timer. LIST_PENDING while in flight, LIST_READY on success, LIST_FAILED on failure/timeout. The
     // remote ops (climate/charge/set-current) don't use it; they notify instead.
     volatile ListState m_list_state = LIST_NONE;
 
     // Departure-timer PERSISTENT cache: m_timers/m_timer_seen/m_timer_mask are filled from ANY timer
     // status/broadcast on 0x17332510 (UpdateTimerCache), always, and are NOT reset per command or on
-    // sleep — so set/list use them immediately. The car broadcasts on every change (incl. a one-shot
+    // sleep — so set/list use them immediately. Only a failed SET / ENABLE forgets the mask (SET: also its
+    // slot), since the write may have arrived unseen. The car broadcasts on every change (incl. a one-shot
     // firing, which wakes the bus), so the cache self-corrects; "not seen" means only never-yet-heard.
     // The m_timer_* write fields carry the pending SET/ENABLE.
     bap::egolf::Timer m_timers[kNumTimers];         // cached timer records (valid when seen[i])
     bool     m_timer_seen[kNumTimers]  = {};        // slot i has broadcast a record at least once
     uint8_t  m_timer_mask       = 0;                // cached TimerState enable mask (bits 0..3)
     bool     m_timer_mask_seen  = false;            // the enable mask has been cached at least once
-    uint8_t  m_timer_slot       = 0;                // SET/ENABLE target slot (1..4)
+    uint8_t  m_timer_slot       = 0;                // SET/ENABLE target slot (1..3)
     bap::egolf::Timer m_timer_write;                // SET: the record to write
-    bool     m_timer_write_record = false;          // SET writes a record; ENABLE does not
-    bool     m_timer_enable     = false;            // desired enabled state of the target slot
     uint8_t  m_timer_target_mask = 0;               // the enable mask we wrote (confirm when it echoes)
+    // SET: how far the record came, for TimerSetFailureText().
+    enum TimerRecordState : uint8_t {
+        TR_NOT_SENT = 0,
+        TR_SENT,           // sent, not confirmed: the car has the old or the new record
+        TR_REFUSED,        // the only one sent was refused with a BAP error: the car keeps the old record [FW]
+        TR_OTHER_PROFILE,  // reported with the new time and days but with m_timer_car_profile
+        TR_STORED,         // reported as written
+    };
+    TimerRecordState m_timer_record = TR_NOT_SENT;
+    uint8_t  m_timer_car_profile = 0;               // the profile the car reported (TR_OTHER_PROFILE)
+    bool     m_timer_retried    = false;            // the record was sent more than once
+    bool     m_timer_resent     = false;            // the record was sent again and is not answered yet...
+    uint32_t m_timer_resend_ms  = 0;                // ...last at this time
+    uint8_t  m_timer_other_answers = 0;             // re-sent records answered with another profile
 
     // Passive status state. m_status_seen[] holds each property's last body (index 0 = PlugState,
     // 1 = ChargeState, 2 = ClimateState) for change detection; len 0 = log the next one regardless

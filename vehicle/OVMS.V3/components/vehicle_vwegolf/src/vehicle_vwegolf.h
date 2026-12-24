@@ -326,12 +326,11 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // climatecontrol).
     void CommandWindowHeat(OvmsWriter* writer, bool enable, int argc, const char* const* argv);
 
-    // `xvg charge timer ...` handlers. list = read-only; set/enable/disable/clear write to the car
+    // `xvg charge timer ...` handlers. list = read-only; set/enable/disable write to the car
     // (recurring timers only). Each blocks (bounded) for the BatteryControl controller's result.
     void CommandListTimers(OvmsWriter* writer);
     void CommandSetTimer(OvmsWriter* writer, int argc, const char* const* argv);
     void CommandTimerEnable(OvmsWriter* writer, int argc, const char* const* argv, bool enable);
-    void CommandClearTimer(OvmsWriter* writer, int argc, const char* const* argv);
     // Block (bounded) polling the BatteryControl CLI result; true = LIST_READY, else prints the reason.
     bool PollBatCtrlResult(OvmsWriter* writer);
 
@@ -764,6 +763,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t test_charge_silent() const { return m_charge_silent; }
     uint8_t test_health_want() const { return m_health_want; }
     VWeGolfBatteryControl& test_batctrl() { return m_batctrl; }
+    void test_set_timer_cmd(OvmsWriter* w, int argc, const char* const* argv) { CommandSetTimer(w, argc, argv); }
     int test_fcan_filter_sets() const { return m_test_fcan_filter_sets; }
     int m_test_fcan_filter_sets = 0;  // SetFcanFilter() calls
 #endif
