@@ -301,12 +301,11 @@ Command                                             Function
                                                     ``climate`` or ``both``), ``current`` (2–32 A), ``soc``
                                                     (target charge level, 0–100 %)
 ``xvg charge timer list``                           Show the timers 1–3
-``xvg charge timer set <timer> <HH:MM> <days> <p>`` Set a weekly timer with profile ``<p>`` (0–3) and switch it
+``xvg charge timer set <timer> <HH:MM> <days> <p>`` Set a weekly timer with profile ``<p>`` (1–3) and switch it
                                                     on. Days: ``daily``, ``mon-fri``, ``weekends`` or a list,
                                                     for example ``mon,tue,fri``
 ``xvg charge timer enable <timer>``                 Switch the timer on
 ``xvg charge timer disable <timer>``                Switch the timer off
-``xvg charge timer clear <timer>``                  Clear the days of the timer and switch it off
 =================================================== ============================================================
 
 * ``xvg charge profile list`` shows the operation of each profile (``chg`` charge, ``cli`` climate, ``bat``
