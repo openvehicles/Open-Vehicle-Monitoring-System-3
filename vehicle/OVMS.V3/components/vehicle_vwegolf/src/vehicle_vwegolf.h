@@ -169,8 +169,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     ~OvmsVehicleVWeGolf();
 
     void IncomingFrameCan3(CAN_frame_t* p_frame) override;
-    // FCAN (can2, listen-only): charging fallback while KCAN sleeps, plus the 0x191 fallback
-    // while KCAN is awake but has not sent a 0x191 within the bus timeout (see the constructor).
+    // FCAN (can2, listen-only): 0x191 always, the other charging frames while KCAN sleeps (see the
+    // constructor).
     void IncomingFrameCan2(CAN_frame_t* p_frame) override;
     // OBD CAN (can1), only while the OBD diagnostics run (vehicle_vwegolf_obd.cpp).
     void IncomingFrameCan1(CAN_frame_t* p_frame) override;
@@ -210,9 +210,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void Ticker1(uint32_t ticker) override;
 
  private:
-    // Decode one frame into metrics. Called for every KCAN frame, for the FCAN charging set while
-    // KCAN sleeps, and for an FCAN 0x191 while KCAN is awake without a recent KCAN 0x191 — so it
-    // must not touch KCAN bus state (idle counters, OCU keepalive).
+    // Decode one frame into metrics. Called for every KCAN frame except 0x191, for every FCAN 0x191,
+    // and for the rest of the FCAN charging set while KCAN sleeps — so it must not touch KCAN bus
+    // state (idle counter, OCU keepalive).
     void DecodeFrame(CAN_frame_t* p_frame);
     // Program can2's MCP2515 acceptance filter so only the FCAN charging set reaches the CPU.
     void SetFcanFilter();
@@ -232,11 +232,6 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // The same for FCAN (can2): reset in IncomingFrameCan2 for every frame, also while KCAN is awake.
     // FCAN keeps running while the car AC-charges with KCAN asleep.
     uint8_t m_fcan_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
-    // Seconds since KCAN (can3) last delivered a 0x191. Reset in IncomingFrameCan3 on a 0x191,
-    // incremented each second in Ticker1. On cars that carry 0x191 only on FCAN, the FCAN 0x191
-    // drives the battery metrics while KCAN is awake but has not sent one within
-    // VWEGOLF_BUS_TIMEOUT_SECS (IncomingFrameCan2). Initialized to timeout: no KCAN 0x191 seen yet.
-    uint8_t m_kcan_191_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
 
     // Car-state model, from passive evidence only (bus activity, ignition, charging flag). Evaluated
     // once a second from Ticker1; sets xvg.v.state / xvg.v.state.reason, v.e.aux12v and the poll state.
