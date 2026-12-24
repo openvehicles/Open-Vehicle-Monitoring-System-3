@@ -89,6 +89,7 @@ BO_ 1428 ChargeManagement: 8 ChargeCtrl
  SG_ ChargeTimerMode : 21|2@1+ (1,0) [0|3] "" OVMS
  SG_ ChargeInProgress : 29|1@1+ (1,0) [0|1] "" OVMS
  SG_ ChargeType : 42|2@1+ (1,0) [0|3] "" OVMS
+ SG_ PlugStatus : 52|2@1+ (1,0) [0|3] "" OVMS
  SG_ CabinSetpoint : 56|5@1+ (0.5,15.5) [15.5|31.5] "degC" OVMS
 
 BO_ 1438 BMS_BatTemp: 8 BMS
@@ -112,7 +113,6 @@ BO_ 1516 ClimaStatus_5EC: 8 ClimaECU
 BO_ 1525 Instruments_Range: 8 Instruments
  SG_ RangeEst : 29|11@1+ (1,0) [0|2047] "km" OVMS
  SG_ RangeIdeal : 0|11@1+ (1,0) [0|2047] "km" OVMS
- SG_ ClimaIdle : 8|8@1+ (1,0) [0|255] "" OVMS
 
 BO_ 1626 BCM_01: 8 BCM
  SG_ HoodOpen : 31|1@1+ (1,0) [0|1] "" OVMS
@@ -235,11 +235,11 @@ CM_ BO_ 974 "KCAN. TSG_HFS_01, rear door driver side: window position. Its byte 
 CM_ BO_ 975 "KCAN. TSG_HBFS_01, rear door passenger side: window position. Rear locks are in ZV_02. Confirmed from captures.";
 CM_ BO_ 981 "KCAN. Licht_Anf_01 light requests. Bytes 0-1 are CRC / counter. Only the side-light bit is decoded (confirmed); the OEM OCU's stalk parking-light bits were not seen.";
 CM_ BO_ 810 "KCAN. LH_EPS_01 steering. Only the steering side is decoded.";
-CM_ BO_ 1428 "KCAN. HV charge management: duration, timer, plug type, cabin setpoint. Encoding partially confirmed.";
+CM_ BO_ 1428 "KCAN. HV charge management: duration, timer, active HV mode, plug status, cabin setpoint. Encoding partially confirmed.";
 CM_ BO_ 1438 "KCAN. HV battery pack temperature from BMS. Confirmed from captures.";
 CM_ BO_ 1482 "KCAN. HV battery usable energy content. Encoding inferred; values plausible.";
 CM_ BO_ 1514 "KCAN. Clima ECU broadcast status (StandklimaStatus_02). RemoteMode and status field values not yet fully decoded — logged at VERBOSE only.";
-CM_ BO_ 1525 "KCAN. Range estimates from instrument cluster. Confirmed from captures. Byte[1] also carries secondary clima idle flag (0x00=active, 0x01=idle). Confirmed Capture 1.";
+CM_ BO_ 1525 "KCAN. Range estimates from instrument cluster. Confirmed from captures. Bits 8-10 are the top of RangeIdeal, not a climate flag: climate on lowers the range, which can clear bit 8 (256 km).";
 CM_ BO_ 1626 "KCAN. BCM_01 bonnet/hood open indicator. Confirmed from captures. HoodOpen is the bonnet switch: set as soon as the release pops the bonnet, clear when it is closed (the bit the OEM OCU reads); drives v.d.hood. HoodOpenDelayed (MHWIVSchalter) is set exactly 10 s after HoodOpen and stayed set after closing with the ignition off; not used.";
 CM_ BO_ 1646 "KCAN. Interior cabin temperature sensor (InnenTemp). Confirmed. 0xFE is startup sentinel — discard. Byte[2] bit 1 also carries primary clima running flag.";
 CM_ BO_ 1712 "KCAN. Windshield/front area temperature sensor. Logged but not yet mapped to a standard metric.";
@@ -253,7 +253,6 @@ CM_ BO_ 2536711440 "KCAN RX from clima ECU (extended 29-bit ID 0x17332510). BAP 
 
 CM_ SG_ 949 ClimaRunning "Bit 7 of byte[0]. 1=clima running remotely. Confirmed Captures 1 and 2.";
 CM_ SG_ 1516 ClimaStatus "Raw byte at byte[5]. Observed: 0x04=clima idle, 0x07=clima active. Intermediate values not yet decoded.";
-CM_ SG_ 1525 ClimaIdle "Byte[1]. 0x00=clima active, 0x01=clima idle. Secondary indicator, confirmed Capture 1.";
 CM_ SG_ 1646 ClimaRunning "Bit 1 of byte[2]. 0x38 byte value=off, 0x3A=on. Primary remote clima running flag. Confirmed Captures 1 and 2.";
 CM_ SG_ 1719 ParkTime "17-bit field in d[2][7:4]:d[3]:d[4][4:0]. Encoding not fully confirmed — inferred from firmware bit extraction. Value in seconds (plausible against known parked snapshot).";
 CM_ SG_ 305 SoC "Factor 0.5 %/LSB. Max valid raw = 0xFD (126.5%). Raw 0xFE is ECU startup sentinel — firmware discards it.";
@@ -269,6 +268,8 @@ CM_ SG_ 1411 Locked "Locking mode: 2 = locked, 1 = unlocked, whatever the lock m
 CM_ SG_ 976 WindowPos "0 = closed, ~200 raw (100 %) = fully open. Use only when WindowPosValid is set (clear in the first frames after a wake).";
 CM_ SG_ 976 WindowClosedStop "1 = window at its closed stop. The rear windows read raw 2 there, so OVMS reports 0 % when this bit is set.";
 CM_ SG_ 810 SteeringSide "1 = left-hand drive (seen on-car), 2 = right-hand drive (OEM OCU firmware, not yet seen on a car).";
+CM_ SG_ 1428 ChargeType "Active HV mode, not a cable indicator: 0 also with a cable plugged in and no charge, 3 while climate runs on a parked car, with or without a cable. It is 3 during a charge too (seen on AC and CCS), so AC and DC cannot be told apart then.";
+CM_ SG_ 1428 PlugStatus "Source of v.d.cp. Steps 1-2-3 at plug-in and 3-2-1 at unplug on AC and CCS. 0 only in the first frames after a bus wake: not a cable state.";
 CM_ SG_ 1428 ChargeTimerMode "Raw value 1 = timer active. Other values = timer inactive.";
 CM_ SG_ 1428 CabinSetpoint "Factor 0.5 degC/LSB, offset +15.5 degC. Range 15.5–31.5 degC.";
 CM_ SG_ 1514 ClimaCabinTemp "Cabin temperature as measured by the Climatronic ECU sensor.";
@@ -286,11 +287,11 @@ CM_ SG_ 391 GearPosition "Nibble values: 2=Park 3=Reverse 4=Neutral 5=Drive 6=B-
 
 VAL_ 949 ClimaRunning 0 "Off" 1 "On" ;
 VAL_ 1516 ClimaStatus 4 "Idle" 7 "Active" ;
-VAL_ 1525 ClimaIdle 0 "Active" 1 "Idle" ;
 VAL_ 1646 ClimaRunning 0 "Off" 1 "On" ;
 VAL_ 391 GearPosition 2 "Park" 3 "Reverse" 4 "Neutral" 5 "Drive" 6 "B_mode" ;
 VAL_ 902 ActiveProfile 0 "Inactive" 2 "Normal" 5 "Eco" 8 "Eco_plus" ;
-VAL_ 1428 ChargeType 0 "None" 1 "AC_Type2" 2 "DC_CCS" ;
+VAL_ 1428 ChargeType 0 "None" 1 "AC_Type2" 2 "DC_CCS" 3 "ParkingClimate" ;
+VAL_ 1428 PlugStatus 0 "Init" 1 "No_plug" 2 "Plugged_not_locked" 3 "Plugged_locked" ;
 VAL_ 1428 ChargeTimerMode 0 "Inactive" 1 "Active" 2 "Unknown_2" 3 "Unknown_3" ;
 VAL_ 1428 ChargeInProgress 0 "Idle" 1 "Charging" ;
 VAL_ 1411 Locked 1 "Unlocked" 2 "Locked" ;

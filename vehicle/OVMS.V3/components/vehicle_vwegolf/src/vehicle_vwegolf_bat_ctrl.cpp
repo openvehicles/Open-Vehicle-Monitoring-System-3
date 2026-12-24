@@ -164,10 +164,8 @@ bool VWeGolfBatteryControl::SetTimer(uint8_t slot, const bap::egolf::Timer& t) {
         ESP_LOGW(TAG, "SetTimer refused: a BatteryControl command is already in flight");
         return false;
     }
-    m_timer_slot         = slot;
-    m_timer_write        = t;
-    m_timer_write_record = true;   // write the record...
-    m_timer_enable       = true;   // ...and enable the slot
+    m_timer_slot  = slot;
+    m_timer_write = t;
     return Begin(BC_TIMER_SET, /*enable=*/true, 0);
 }
 
@@ -177,23 +175,8 @@ bool VWeGolfBatteryControl::EnableTimer(uint8_t slot, bool enable) {
         ESP_LOGW(TAG, "EnableTimer refused: a BatteryControl command is already in flight");
         return false;
     }
-    m_timer_slot         = slot;
-    m_timer_write_record = false;  // mask-only RMW, no record write
-    m_timer_enable       = enable;
-    return Begin(BC_TIMER_ENABLE, enable, 0);
-}
-
-bool VWeGolfBatteryControl::ClearTimer(uint8_t slot) {
-    if (slot < 1 || slot > kNumTimers) return false;
-    if (Busy()) {
-        ESP_LOGW(TAG, "ClearTimer refused: a BatteryControl command is already in flight");
-        return false;
-    }
-    m_timer_slot         = slot;
-    m_timer_write        = bap::egolf::Timer();  // inert recurring record (no weekdays -> never fires)
-    m_timer_write_record = true;
-    m_timer_enable       = false;                // and disable the slot
-    return Begin(BC_TIMER_SET, /*enable=*/false, 0);
+    m_timer_slot = slot;
+    return Begin(BC_TIMER_ENABLE, enable, 0);  // mask-only RMW, no record write
 }
 
 uint8_t VWeGolfBatteryControl::GetTimers(bap::egolf::Timer* out, uint8_t maxOut,
@@ -271,11 +254,15 @@ bool VWeGolfBatteryControl::Begin(BcOp op, bool enable, uint16_t param) {
     m_bcu_seen      = false;
     m_list_state    = isCliOp() ? LIST_PENDING : LIST_NONE;  // CLI read/write ops publish PENDING to poll
     m_profile_count = 0;
-    // Timer collection state (the pending write fields m_timer_slot/write/enable are set by the caller
+    // Timer collection state (the pending write fields m_timer_slot/write are set by the caller
     // BEFORE Begin and must NOT be reset here).
     // The timer cache (m_timers / m_timer_mask / m_timer_seen) PERSISTS across commands and sleep — it
     // is filled continuously by UpdateTimerCache from ambient broadcasts. Only reset command progress.
     m_timer_target_mask = 0;
+    m_timer_record  = TR_NOT_SENT;
+    m_timer_retried = false;
+    m_timer_resent  = false;
+    m_timer_other_answers = 0;
     m_collect_secs = 0;
     m_phase         = CP_WAKE;
     m_phase_secs    = 0;
@@ -391,19 +378,25 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
             case CP_ARM_WAIT:
                 SendArm();  // arm-write echo lost — re-send the write; its echo releases the trigger
                 break;
+            case CP_TIMER_RECORD:
+                // No report of the slot with the written values: the record or its echo was lost. Write
+                // it again (same values, harmless if it did arrive) and also ask for the slot.
+                m_timer_retried   = true;
+                m_timer_resend_ms = BapNowMs();
+                m_timer_resent    = SendTimerRecord();
+                SendTimerGet(m_timer_slot);
+                break;
             case CP_CONFIRM:
                 // Re-fire the LAST step whose echo was lost. Timer set/enable is waiting on the
-                // TimerState mask echo -> re-send the record (SET) + mask. Write-only SET_CURRENT is
+                // TimerState mask echo -> re-send the mask. Write-only SET_CURRENT is
                 // waiting on its write echo -> re-write. Everything else (climate/charge, or SET_CURRENT
                 // auto-apply past its re-trigger) is waiting on the 49 58 -> re-fire the trigger. Never
                 // re-arm a climate/charge start (that resets the BCU's spin-up). A trigger the BCU
                 // answers with Processing (39 58) is not re-sent: each Processing restarts this backstop.
                 // Nor is a window heating trigger the BCU has answered: it now waits for the
                 // heater state, and every trigger is another start attempt.
-                if (isTimerOp()) {
-                    if (m_timer_write_record) SendTimerRecord();
-                    SendTimerMask(m_timer_target_mask);
-                } else if (m_op == BC_PROFILE_SET) SendProfileSetWrite();  // re-send the field write
+                if (isTimerOp()) SendTimerMask(m_timer_target_mask);
+                else if (m_op == BC_PROFILE_SET) SendProfileSetWrite();  // re-send the field write
                 else if (m_op == BC_SET_CURRENT && !m_apply) SendArm();
                 else if (!m_trigger_answered) {
                     // No Processing for the whole backstop time (it arrives every ~300 ms while the BCU
@@ -452,6 +445,13 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
         } else if (isCliOp()) {
             // Console read/write op: the CLI command reports the failure to its own writer, so don't
             // push a user notification (climate/charge notify because they're remote fire-and-forget).
+            if (m_op == BC_TIMER_SET || m_op == BC_TIMER_ENABLE) {
+                // The write may have arrived with only its answer lost, so the cached mask (SET: and slot)
+                // can be old: a list would show it as the car's, and the next mask RMW would undo the
+                // change. Forget it, the next command asks the car.
+                if (m_op == BC_TIMER_SET) m_timer_seen[m_timer_slot - 1] = false;
+                m_timer_mask_seen = false;
+            }
             m_list_state = LIST_FAILED;
             ESP_LOGW(TAG, "%s FAILED — releasing NM (no response / not confirmed)", what);
         } else {
@@ -592,10 +592,14 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
         // (the Ticker1 backstop retries only while the phase is live; CP_DONE stops it). Retrying
         // past a rejection would keep hammering the BCU and could then falsely confirm on a stray
         // later echo. Ticker1's terminal outcome notifies the failure and releases the wake bridge.
+        // After a retry the error can be for the second record or for the GET sent with it, while the car
+        // stored the first one: then it stays TR_SENT.
+        if (m_phase == CP_TIMER_RECORD && !m_timer_retried &&
+            bap::egolf::timerSlotForFunc(el.func) == m_timer_slot)
+            m_timer_record = TR_REFUSED;
         m_error = true;
         m_error_code = (el.bodyLen >= 1 && el.body != nullptr) ? el.body[0] : -1;
-        m_phase = CP_DONE;
-        if (m_wake_hold > 1) m_wake_hold = 1;  // release + notify on the next tick
+        FailCommand();
         if (m_error_code >= 0) {
             char name[48];
             bap::egolf::bapErrorName((uint8_t)m_error_code, name, sizeof(name));
@@ -626,8 +630,7 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
         } else if (refused) {
             // Stop: re-firing the trigger would only repeat the attempt (each one pulsed the windscreen).
             m_refused = true;
-            m_phase = CP_DONE;
-            if (m_wake_hold > 1) m_wake_hold = 1;  // release + notify on the next tick
+            FailCommand();
             ESP_LOGW(TAG, "%s START not completed: the BCU processed it and answered 49 58 00 — not retrying",
                      OpName());
         } else if (match) {
@@ -747,8 +750,7 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
                         // would write a SHORTER name and corrupt the record. Abort (fail fast, no write).
                         ESP_LOGW(TAG, "SetProfile: profile %u name too long to safely edit — aborting",
                                  m_prof_set_pos);
-                        m_phase = CP_DONE;
-                        if (m_wake_hold > 1) m_wake_hold = 1;  // terminal FAILED next tick (CLI op)
+                        FailCommand();
                         return;
                     }
                     m_have_profile0 = true;  // base captured; a lost write echo is re-sent by the backstop
@@ -764,8 +766,7 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
                 if (ares.complete || ares.malformed) {
                     ESP_LOGW(TAG, "SetProfile: profile %u not found in the vehicle's array",
                              m_prof_set_pos);
-                    m_phase = CP_DONE;
-                    if (m_wake_hold > 1) m_wake_hold = 1;
+                    FailCommand();
                 }
                 return;
             }
@@ -1294,6 +1295,14 @@ bool VWeGolfBatteryControl::HeaterAlreadyAsRequested() const {
     return running && want != 0 && (m_hs_heaters & want) == want;
 }
 
+void VWeGolfBatteryControl::FailCommand() {
+    m_phase = CP_DONE;                     // no more retries
+    if (m_wake_hold > 1) m_wake_hold = 1;  // Ticker1 releases the wake (and notifies) on the next tick
+    // Tell a waiting console command now, not on that tick: a command run over MQTT can block the tick
+    // while it waits (see Begin).
+    if (isCliOp()) m_list_state = LIST_FAILED;
+}
+
 bool VWeGolfBatteryControl::RejectionText(char* out, size_t cap) const {
     if (!m_error || cap == 0) return false;
     if (m_error_code < 0) {
@@ -1303,6 +1312,36 @@ bool VWeGolfBatteryControl::RejectionText(char* out, size_t cap) const {
         bap::egolf::bapErrorName((uint8_t)m_error_code, name, sizeof(name));
         snprintf(out, cap, "rejected by the battery control unit: %s (error 0x%02x)", name,
                  (unsigned)m_error_code);
+    }
+    return true;
+}
+
+bool VWeGolfBatteryControl::TimerSetFailureText(char* out, size_t cap) const {
+    if (m_op != BC_TIMER_SET || cap == 0) return false;
+    switch (m_timer_record) {
+        case TR_NOT_SENT:
+            return false;
+        case TR_SENT:
+            snprintf(out, cap, "The car did not confirm the new settings of timer %u. It may still have the old ones.",
+                     m_timer_slot);
+            break;
+        case TR_REFUSED:
+            snprintf(out, cap, "Timer %u keeps its old settings.", m_timer_slot);
+            break;
+        case TR_OTHER_PROFILE:
+            // The car has the new time and days, so a timer that was on now runs with them.
+            if (bap::egolf::timerEnabled(m_timer_mask, m_timer_slot))
+                snprintf(out, cap, "The car reports profile %u for timer %u instead of profile %u. The timer is still on "
+                         "with this profile. To switch it off: xvg charge timer disable %u",
+                         m_timer_car_profile, m_timer_slot, m_timer_write.refId, m_timer_slot);
+            else
+                snprintf(out, cap, "The car reports profile %u for timer %u instead of profile %u. "
+                         "OVMS did not switch the timer on.", m_timer_car_profile, m_timer_slot, m_timer_write.refId);
+            break;
+        case TR_STORED:
+            snprintf(out, cap, "Timer %u has the new settings, but the car did not confirm that it is on.",
+                     m_timer_slot);
+            break;
     }
     return true;
 }
@@ -1343,21 +1382,57 @@ void VWeGolfBatteryControl::TimerListMaybeComplete() {
     ESP_LOGI(TAG, "timer list ready from cache: mask 0x%x, all %u slots", m_timer_mask, kNumTimers);
 }
 
-bool VWeGolfBatteryControl::TimerWriteMaybeStart() {
-    // Issue the RMW write as soon as the enable mask is CACHED (no ~13 s broadcast wait) — the record
-    // (SET only) then the new mask; confirm on the 49 53 echo. Both gated on the mask being known, so a
-    // never-cached mask leaves NO partial state (we just wait for the first broadcast).
-    if ((m_op != BC_TIMER_SET && m_op != BC_TIMER_ENABLE) || m_phase != CP_PROFILE) return false;
-    if (!m_timer_mask_seen) return false;  // mask not cached yet -> wait for a broadcast to populate it
+void VWeGolfBatteryControl::TimerWriteMaybeStart() {
+    // Start the write as soon as the enable mask is CACHED (no ~13 s broadcast wait). Both ops are gated
+    // on the mask being known, so a never-cached mask leaves NO partial state (we just wait for it).
+    if ((m_op != BC_TIMER_SET && m_op != BC_TIMER_ENABLE) || m_phase != CP_PROFILE) return;
+    if (!m_timer_mask_seen) return;  // mask not cached yet -> wait for a broadcast to populate it
+    if (m_op == BC_TIMER_ENABLE) {
+        StartTimerMask();
+        return;
+    }
+    m_timer_record = TR_SENT;  // even if the TX fails: part of it may have gone out, and Ticker1 re-sends
+    SendTimerRecord();         // 29 5x on 0x17332501 (full record)
+    m_phase = CP_TIMER_RECORD;
+    m_phase_secs = 0;
+}
+
+void VWeGolfBatteryControl::StartTimerMask() {
+    // Only the timer 1-3 bits are written (see encodeTimerState), so the echo is compared on those. The
+    // target is set before the phase: Ticker1 (another task) re-sends it in CP_CONFIRM.
     const uint8_t bit = (uint8_t)(1u << (m_timer_slot - 1));
-    if (m_timer_write_record) SendTimerRecord();  // 29 5x on 0x17332501 (full record)
-    // Only the timer 1-3 bits are written (see encodeTimerState), so the echo is compared on those.
-    m_timer_target_mask = (uint8_t)((m_timer_enable ? (m_timer_mask | bit) : (m_timer_mask & (uint8_t)~bit)) &
+    m_timer_target_mask = (uint8_t)((m_enable ? (m_timer_mask | bit) : (m_timer_mask & (uint8_t)~bit)) &
                                     bap::egolf::kTimerMaskWritable);
-    SendTimerMask(m_timer_target_mask);           // 29 53 on 0x17332501 (enable-mask RMW)
+    SendTimerMask(m_timer_target_mask);  // 29 53 on 0x17332501 (enable-mask RMW)
     m_phase = CP_CONFIRM;
     m_phase_secs = 0;
-    return true;
+}
+
+void VWeGolfBatteryControl::TimerRecordMaybeConfirm(const bap::Element& el) {
+    // The BCU answers a timer record with a STATUS 49 5x carrying the stored values. Compare the values
+    // instead of taking any 49 5x as the echo: it may also answer a GET or report the old record. A
+    // HEARTBEAT (39 5x) with the written values is just as good, the car has the record then.
+    if (bap::egolf::timerSlotForFunc(el.func) != m_timer_slot || el.body == nullptr) return;
+    bap::egolf::Timer t;
+    if (!bap::egolf::decodeTimer(el.body, el.bodyLen, t)) return;
+    if (!bap::egolf::sameSchedule(t, m_timer_write)) return;  // the old record
+    if (t.refId == m_timer_write.refId) {
+        ESP_LOGI(TAG, "timer slot %u record confirmed", m_timer_slot);
+        m_timer_record = TR_STORED;
+        StartTimerMask();
+        return;
+    }
+    // Time and days as written, but another profile: the old record (only the profile was changed), or
+    // the BCU replaced a profile that does not exist. Decide once two re-sent records were each answered
+    // like this: a single one can be lost while the GET sent with it is answered with the old record.
+    if (el.opcode != bap::OP_STATUS || !m_timer_resent || (int32_t)(el.startMs - m_timer_resend_ms) < 0) return;
+    m_timer_resent = false;  // this one is answered
+    if (++m_timer_other_answers < 2) return;
+    ESP_LOGW(TAG, "timer slot %u: the car reports profile %u instead of %u — not enabled", m_timer_slot, t.refId,
+             m_timer_write.refId);
+    m_timer_car_profile = t.refId;
+    m_timer_record = TR_OTHER_PROFILE;
+    FailCommand();
 }
 
 void VWeGolfBatteryControl::HandleTimerStatus(const bap::Element& el) {
@@ -1367,6 +1442,8 @@ void VWeGolfBatteryControl::HandleTimerStatus(const bap::Element& el) {
 
     // SET / ENABLE: fire the write as soon as the enable mask is cached (no-op until then).
     if (m_phase == CP_PROFILE) { TimerWriteMaybeStart(); return; }
+
+    if (m_phase == CP_TIMER_RECORD) { TimerRecordMaybeConfirm(el); return; }
 
     // Confirm ONLY on a STATUS echo (49 53) of the enable mask matching what we wrote — NOT on a
     // periodic HEARTBEAT (39 53) broadcast, which would falsely confirm when the target equals the
@@ -1379,7 +1456,7 @@ void VWeGolfBatteryControl::HandleTimerStatus(const bap::Element& el) {
         m_phase      = CP_DONE;
         if (m_wake_hold > 2) m_wake_hold = 2;
         ESP_LOGI(TAG, "timer slot %u %s confirmed (mask echo -> 0x%x)", m_timer_slot,
-                 m_timer_write_record ? "set" : (m_timer_enable ? "enabled" : "disabled"),
+                 m_op == BC_TIMER_SET ? "set" : (m_enable ? "enabled" : "disabled"),
                  m_timer_mask);
     }
 }
@@ -1445,6 +1522,12 @@ bool VWeGolfBatteryControl::SendHandshake() {
     return true;
 }
 
+bool VWeGolfBatteryControl::SendSegmentedGet(uint8_t func) {
+    const uint8_t asgTxn = bap::egolf::asgTxnByte(bap::egolf::kAsgIdOvms, m_txn.next());
+    const uint8_t frame[8] = {0x80, 0x04, 0x19, (uint8_t)(0x40 | func), asgTxn, 0x00, 0x00, 0x04};
+    return TxFrame(frame, sizeof(frame));
+}
+
 bool VWeGolfBatteryControl::SendProfileGet() {
     // GET the ProfilesArray (func 0x19) as the factory OCU does on the wire, byte-for-byte except
     // the OVMS asgId nibble: a "80"-SEGMENTED get-all request "80 04 19 59 <asgTxn> 00 00 04".
@@ -1456,9 +1539,7 @@ bool VWeGolfBatteryControl::SendProfileGet() {
     //
     //   80 = start-segment ch0 | 04 = BAP message length (4) | 19 59 = GET func 0x19 header
     //   <asgTxn> = [asgId 3 | txn] | 00 = get-all param | 00 04 = trailing pad (ignored; matches OCU)
-    uint8_t asgTxn = bap::egolf::asgTxnByte(bap::egolf::kAsgIdOvms, m_txn.next());
-    uint8_t frame[8] = {0x80, 0x04, 0x19, 0x59, asgTxn, 0x00, 0x00, 0x04};
-    if (!TxFrame(frame, sizeof(frame))) {
+    if (!SendSegmentedGet(bap::egolf::FUNC_PROFILES_ARRAY)) {
         m_tx_fail = true;
         ESP_LOGW(TAG, "Climate profile-array GET TX rejected");
         return false;
@@ -1662,7 +1743,7 @@ bool VWeGolfBatteryControl::SendProfileSetWrite() {
 // Departure-timer TX (handshake + GET + record + enable-mask writes, all on kCanIdCommand / 0x17332501)
 // ---------------------------------------------------------------------------
 
-bool VWeGolfBatteryControl::SendTimerReads() {
+void VWeGolfBatteryControl::SendTimerReads() {
     // Actively GET the enable mask + timer table, besides collecting the HEARTBEAT broadcast (39 53 /
     // 39 5x), which comes only every ~11-13 s. Sent on kCanIdCommand (0x17332501) like every other
     // command — the gatewayed channel that reaches the BCU from our KCAN node.
@@ -1676,15 +1757,15 @@ bool VWeGolfBatteryControl::SendTimerReads() {
     if (!m_timer_mask_seen)
         bap::sendElement(sink, bap::OP_GET, bap::egolf::kLsg, bap::egolf::FUNC_TIMER_STATE, nullptr, 0);
 
-    // The slot records (func 0x14..0x16) answer the "80"-SEGMENTED form also used for the func-0x19
-    // profile GET, "80 04 19 <0x40|func> <asgTxn> 00 00 04", and ignore a bare "19 5x" GET.
-    auto get = [this](uint8_t func) {
-        uint8_t asgTxn = bap::egolf::asgTxnByte(bap::egolf::kAsgIdOvms, m_txn.next());
-        uint8_t frame[8] = {0x80, 0x04, 0x19, (uint8_t)(0x40 | func), asgTxn, 0x00, 0x00, 0x04};
-        TxFrame(frame, sizeof(frame));  // kCanIdCommand (0x17332501) — our bus's gatewayed channel
-    };
-    for (uint8_t slot = 1; slot <= kNumTimers; slot++) get(bap::egolf::funcForTimerSlot(slot));
-    return true;
+    // Only a list needs the slot records. The BCU also merges a pending GET with the answer to a write
+    // [FW], so without one the 49 5x after the record of a SET is its echo.
+    if (m_op != BC_TIMER_LIST) return;
+    for (uint8_t slot = 1; slot <= kNumTimers; slot++) SendTimerGet(slot);
+}
+
+void VWeGolfBatteryControl::SendTimerGet(uint8_t slot) {
+    // The slot records (func 0x14..0x16) answer the segmented form of the profile GET, not a bare "19 5x".
+    SendSegmentedGet(bap::egolf::funcForTimerSlot(slot));
 }
 
 bool VWeGolfBatteryControl::SendTimerRecord() {

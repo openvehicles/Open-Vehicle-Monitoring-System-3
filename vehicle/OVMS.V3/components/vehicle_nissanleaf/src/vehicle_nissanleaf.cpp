@@ -9,6 +9,7 @@
 ;    (C) 2011-2017  Mark Webb-Johnson
 ;    (C) 2011       Sonny Chen @ EPRO/DX
 ;    (C) 2017       Tom Parker
+;    (C) 2026       Beat-YT
 ;
 ; Permission is hereby granted, free of charge, to any person obtaining a copy
 ; of this software and associated documentation files (the "Software"), to deal
@@ -453,6 +454,7 @@ void OvmsVehicleNissanLeaf::ConfigChanged(OvmsConfigParam* param)
   if (!cfg_enable_write) PollSetState(POLLSTATE_OFF);
 
   cfg_ze1 = MyConfig.GetParamValueBool("xnl", "ze1", false);
+  cfg_modelyear = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
 
   // Apply the CAN2 MCP2515 hardware filter for the configured Leaf variant.
   SetCan2Mcp2515Filter(m_can2, true);
@@ -1414,9 +1416,15 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
       break;
     case 0x50a:
     { //Battery heating during below -17*C , request OK
-    if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+    if (cfg_modelyear >= 2013)
       {
       m_battery_heatergranted->SetValue(d[6] & 0x20); // Heater request granted
+      }
+    // Eco in byte 1 bit 7, B-Mode comes from 0x421 on CAN2
+    if (cfg_ze1 || cfg_modelyear >= 2013)
+      {
+      StandardMetrics.ms_v_env_drivemode->SetValue((StandardMetrics.ms_v_env_drivemode->AsInt() & 2) |
+                                                   ((d[1] & 0x80) ? 1 : 0));
       }
     }
     break;
@@ -1482,7 +1490,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
 
       bool hvac_calculated = false;
 
-      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+      if (cfg_modelyear < 2013)
       // leaving this legacy (mostly) code part until someone tests the new logic in <2013 cars.
       {
         // this might be a bit field? So far these 6 values indicate HVAC on
@@ -1506,7 +1514,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
         m_climate_remoteheat->SetValue(d[1] == 0x4b);
         m_climate_remotecool->SetValue(d[1] == 0x71);
       }
-      else if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2016)
+      else if (cfg_modelyear < 2016)
       {
         bool cooling = d[1] == 0x78 || /* cool only */
                        d[1] == 0x79 || /* cool + heat */
@@ -1965,7 +1973,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan1(CAN_frame_t* p_frame)
        * Battery heating needed below -17*C
        * TODO: Notify user in app that battery has entered this state!
        */
-      if ( d[4] && MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013 )
+      if ( d[4] && cfg_modelyear >= 2013 )
         {
         m_battery_heaterpresent->SetValue(d[4] & 0x01); // Heater pads present
         m_battery_heatrequested->SetValue(d[1] & 0x01); // Request permission to turn on
@@ -2012,7 +2020,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       break;
     case 0x358:
       // Alarm state from the BCM. Only used on 2013+ cars.
-      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+      if (cfg_modelyear >= 2013)
         {
         // byte 1 bit 3 clear = alarm armed
         bool armed = (d[1] & 0x08) == 0;
@@ -2030,7 +2038,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
       memcpy(m_bcm_control, d, 8);
       m_bcm_control_time = m_can2_rx_time;
       // Rear defogger relay request from the BCM. Only used on 2013+ cars.
-      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+      if (cfg_modelyear >= 2013)
         {
         m_climate_reardefrost->SetValue(d[0] & 0x06);
         }
@@ -2069,6 +2077,9 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
           if (cfg_enable_write) PollSetState(POLLSTATE_RUNNING);
           break;
         }
+      // v.e.drivemode: 0 D, 1 Eco, 2 B-Mode, 3 B-Mode with Eco; B-Mode is shifter position 7, Eco comes from 0x50a
+      StandardMetrics.ms_v_env_drivemode->SetValue((StandardMetrics.ms_v_env_drivemode->AsInt() & 1) |
+                                                   (((d[0] >> 3) & 7) == 7 ? 2 : 0));
       ESP_LOGV(TAG, "IncomingFrameCan2 Gear: %d", StandardMetrics.ms_v_env_gear->AsInt());
       break;
     case 0x50a:
@@ -2092,7 +2103,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
     case 0x510:
       // Position of the charge connector lock switch. Only used on 2013+ cars.
       // The state of the latch itself is not on the bus.
-      if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2013)
+      if (cfg_modelyear >= 2013)
         {
         switch ((d[4] >> 1) & 3)
           {
@@ -2194,7 +2205,7 @@ void OvmsVehicleNissanLeaf::IncomingFrameCan2(CAN_frame_t* p_frame)
         case 0: // off
           // Before 2013 the ready lamp stops when the car is off, so clear the flag here.
           // Not on later cars: a late ready lamp frame would turn the car on again.
-          if (m_ready && !cfg_ze1 && MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+          if (m_ready && !cfg_ze1 && cfg_modelyear < 2013)
             {
             m_ready = false;
             }
@@ -2226,7 +2237,7 @@ void OvmsVehicleNissanLeaf::SendCommand(RemoteCommand command)
   canbus *tcuBus;
   bool advancedCommand = false;
 
-  if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) >= 2016)
+  if (cfg_modelyear >= 2016)
     {
     ESP_LOGV(TAG, "Model year => 2016, sending command on CAR Bus");
     length = 4;
@@ -2342,7 +2353,7 @@ void OvmsVehicleNissanLeaf::RemoteCommandTimer()
       xTimerStart(m_ccDisableTimer, 0);
       }
 
-    if (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013)
+    if (cfg_modelyear < 2013)
     {
       // nl_remote_command_ticker is set to REMOTE_COMMAND_REPEAT_COUNT in
       // RemoteCommandHandler() and we decrement it every 10th of a
@@ -2449,12 +2460,12 @@ void OvmsVehicleNissanLeaf::Ticker10(uint32_t ticker)
   }
   // assume charge port has been closed 2min after pilot signal finished
   else if ( StandardMetrics.ms_v_charge_pilot->IsStale()
-    && ((MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) < 2013) || StandardMetrics.ms_v_gen_pilot->IsStale())
+    && ((cfg_modelyear < 2013) || StandardMetrics.ms_v_gen_pilot->IsStale())
     && StandardMetrics.ms_v_door_chargeport->AsBool() )
     {
     std::string str = StandardMetrics.ms_v_charge_substate->AsString();
     if      (str == "timerwait") ;
-    else if (str == "powerwait" && (MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR) > 2012));
+    else if (str == "powerwait" && (cfg_modelyear > 2012));
     else StandardMetrics.ms_v_door_chargeport->SetValue(false);
     }
   }
@@ -2893,13 +2904,11 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandWakeup()
 {
   if (!cfg_enable_write) return Fail; // Disable commands unless canwrite is true
 
-  int model_year = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
-
-  if (model_year <= 2012) {
+  if (cfg_modelyear <= 2012) {
     return CommandWakeupZE0();
   }
 
-  if (model_year <= 2015) {
+  if (cfg_modelyear <= 2015) {
     return CommandWakeupAZE0();
   }
 
@@ -3003,9 +3012,8 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandClimateControl(bool
   }
 
 // 2013-2015 cars ignore the TCU lock and unlock frames, the BCM does it with a body command
-static bool UseBodyLock()
+static bool UseBodyLock(int model_year)
   {
-  int model_year = MyConfig.GetParamValueInt("xnl", "modelyear", DEFAULT_MODEL_YEAR);
   return MyConfig.GetParamValueBool("xnl", "control.enabled", false) && model_year >= 2013 && model_year <= 2015;
   }
 
@@ -3016,7 +3024,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandLock(const char* pi
     ESP_LOGE(TAG, "Lock: PIN check failed");
     return Fail;
     }
-  if (UseBodyLock())
+  if (UseBodyLock(cfg_modelyear))
     {
     return BodyCommandStart(BODY_LOCK);
     }
@@ -3030,7 +3038,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleNissanLeaf::CommandUnlock(const char* 
     ESP_LOGE(TAG, "Unlock: PIN check failed");
     return Fail;
     }
-  if (UseBodyLock())
+  if (UseBodyLock(cfg_modelyear))
     {
     return BodyCommandStart(BODY_UNLOCK);
     }
