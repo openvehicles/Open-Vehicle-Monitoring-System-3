@@ -319,8 +319,6 @@ struct StandardMetricsType {
     OvmsMetricBool*   ms_v_bat_12v_voltage_alert = new OvmsMetricBool("ms_v_bat_12v_voltage_alert");
     OvmsMetricFloat*  ms_v_bat_range_est        = new OvmsMetricFloat("ms_v_bat_range_est");
     OvmsMetricFloat*  ms_v_bat_range_ideal      = new OvmsMetricFloat("ms_v_bat_range_ideal");
-    OvmsMetricFloat*  ms_v_bat_energy_used      = new OvmsMetricFloat("ms_v_bat_energy_used");
-    OvmsMetricFloat*  ms_v_bat_energy_recd      = new OvmsMetricFloat("ms_v_bat_energy_recd");
     OvmsMetricFloat*  ms_v_bat_pack_vmin          = new OvmsMetricFloat("ms_v_bat_pack_vmin");
     OvmsMetricFloat*  ms_v_bat_pack_vmax          = new OvmsMetricFloat("ms_v_bat_pack_vmax");
     OvmsMetricFloat*  ms_v_bat_pack_tmin          = new OvmsMetricFloat("ms_v_bat_pack_tmin");

@@ -383,20 +383,6 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                      // StandardMetrics.ms_v_bat_voltage->AsFloat());
             break;
         }
-        case 0x2AF:  // Trip energy counters. 15-bit, factor 10 Ws → kWh.
-        {
-            // Regen energy: d[4] + d[5] bits [6:0]. Max raw 32767 * 10 = 327670 Ws.
-            tmp_f32 = (float)(d[4] | ((uint16_t)(d[5] & 0x7f) << 8)) * 10.0F / 3600000.0F;
-            StandardMetrics.ms_v_bat_energy_recd->SetValue(tmp_f32);
-
-            // Consumed energy: d[6] + d[7] bits [6:0].
-            tmp_f32 = (float)(d[6] | ((uint16_t)(d[7] & 0x7f) << 8)) * 10.0F / 3600000.0F;
-            StandardMetrics.ms_v_bat_energy_used->SetValue(tmp_f32);
-            // ESP_LOGV(TAG, "0x02AF recd=%.4f used=%.4f kWh",
-                     // StandardMetrics.ms_v_bat_energy_recd->AsFloat(),
-                     // StandardMetrics.ms_v_bat_energy_used->AsFloat());
-            break;
-        }
         // case 0x3D6: //Ladezustand
         //   {
         //     ESP_LOGD(TAG, "chargeState: %x", ((d[6] & 0x30)>>4));
