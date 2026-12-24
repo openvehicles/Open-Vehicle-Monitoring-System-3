@@ -5,9 +5,8 @@ VW e-Golf
 
 Vehicle Type: **VWEG**
 
-This vehicle type supports the VW e-Golf.
-Connection is made via the J533 gateway module, preferably using a harness
-adapter that plugs into the existing connector.
+This vehicle type supports the VW e-Golf. OVMS connects to the J533 gateway module. We recommend a harness adapter
+that connects to the existing connector.
 
 -------
 Adapter
@@ -39,10 +38,7 @@ female connector.
 Installation
 ------------
 
-Installation does not require removal of any trim pieces.
-The J533 gateway module is located under the steering wheel, above the pedals.
-Position yourself face-up under the dashboard — you should see the gateway
-module with its red connector from there.
+You do not have to remove trim parts. The J533 gateway module is under the steering wheel, above the pedals.
 
 .. image:: installing_position.jpg
     :width: 480px
@@ -50,8 +46,11 @@ module with its red connector from there.
 .. image:: gateway.jpg
     :width: 480px
 
-Unplug the red connector, plug in the adapter, connect the OVMS module to the
-adapter, and tuck it somewhere in the dashboard.
+1. Lie face-up under the dashboard. Find the gateway module with its red connector.
+2. Disconnect the red connector.
+3. Connect the adapter between the red connector and the gateway module.
+4. Connect the OVMS module to the adapter.
+5. Put the OVMS module in a safe position in the dashboard.
 
 -------------------
 Basic Configuration
@@ -75,36 +74,48 @@ Support Overview
 =========================== ==============
 Function                    Support Status
 =========================== ==============
-Hardware                    Any OVMS v3 (or later) module. Vehicle support: 2014–2020
-Vehicle Cable               Harness adapter for J533 gateway module (see above)
+Hardware                    Any OVMS v3 (or later) module. Vehicle support: 2014–2021
+Vehicle Cable               Harness adapter for the J533 gateway module (see `Adapter`_)
 GSM Antenna                 1000500 Open Vehicles OVMS GSM Antenna (or compatible)
 GPS Antenna                 1020200 Universal GPS Antenna (or compatible)
 SOC Display                 Yes
 Range Display               Yes
-Cabin Pre-heat/cool Control Yes
-GPS Location                Yes (decoded from KCAN frame 0x486)
+Cabin Pre-heat/cool Control Yes (see `Cabin Climate Control`_)
+GPS Location                Yes (KCAN frame 0x486)
 Speed Display               Yes
-Temperature Display         Yes (see list of metrics below)
-BMS v+t Display             Yes, with the OBD diagnostics, while charging (see below)
+Temperature Display         Yes (see `Temperatures`_)
+BMS v+t Display             Yes, with the OBD diagnostics (see `Cells and Modules`_)
 TPMS Display                No
-Charge Status Display       Yes
-Charge Interruption Alerts  No
-Charge Control              Charge-current limit, start/stop (see below)
+Charge Status Display       Yes (see `Climate and Charge Status`_)
+Charge Interruption Alerts  Yes, alert ``xvg.charge`` (see `Climate and Charge Status`_)
+Charge Control              Start, stop and current limit (see `Charge Control`_)
+Charge Profiles and Timers  Read and write (see `Charge Profiles and Departure Timers`_)
+Window Heating              Yes (see `Window Heating`_)
 Lock/Unlock Vehicle         No
 Valet Mode Control          No
-12V Charging Status         Yes (``v.e.charging12v``, see below)
-Doors, Windows, Lights      Doors, locks, window positions, bonnet, side lights (see below)
-Others
+12V Charging Status         Yes (see `12V Charging Status`_)
+Doors, Windows, Lights      Doors, locks, window positions, bonnet, side lights (see `Doors, Windows and Lights`_)
+Battery Health              Yes, with the OBD diagnostics (see `Battery Health`_)
+Web Pages                   Battery Monitor and e-Golf Dashboard (see `Web Pages`_)
 =========================== ==============
+
+The commands ``lock`` and ``unlock`` are not supported.
 
 -------------------
 12V Charging Status
 -------------------
 
-* ``v.e.charging12v`` is set while the DC-DC converter charges the 12V battery. The e-Golf has no alternator, so
-  this is whenever the HV system is up: the HV-system-active bit of KCAN frame 0x187 (bit 15, ``HV_Bordnetz_aktiv``
-  of ``Motor_EV_01`` in opendbc), HV charging in progress, or remote climate running. It clears when KCAN goes silent
-* OVMS Power Management (``power`` config) relies on this metric to tell whether the 12V battery is being charged
+``v.e.charging12v`` shows if the DC-DC converter charges the 12V battery. The e-Golf has no alternator. OVMS sets
+the metric when one of these conditions is true:
+
+* The HV system is active: KCAN frame 0x187, bit 15 (``HV_Bordnetz_aktiv`` of ``Motor_EV_01`` in opendbc).
+* A charge is in progress.
+* Remote climate control operates.
+
+When KCAN has no traffic for 10 s, OVMS clears the HV system condition. During an AC charge with KCAN asleep, the
+metric thus stays set.
+
+OVMS Power Management (``power`` config) uses this metric to find if the 12V battery gets a charge.
 
 ---------
 Car State
@@ -127,8 +138,7 @@ Metric                      Meaning
 Doors, Windows and Lights
 -------------------------
 
-All read from the comfort bus while the car is awake. The values are kept while the car sleeps (windows and locks
-cannot change then).
+OVMS reads these values from KCAN while the car is awake. OVMS keeps the last values while the car sleeps.
 
 ================================ =========================================================================
 Metric                           Meaning
@@ -141,26 +151,63 @@ Metric                           Meaning
 ``xvg.v.rhd``                    Steering side reported by the car: ``yes`` = right-hand drive
 ================================ =========================================================================
 
-* The car's unlock setting (infotainment menu: all doors, single door or vehicle side) decides which doors a key
-  fob press or a door handle unlocks, and on a car locked from inside a door's inside handle unlocks only that
-  door. Each door reports its own lock state: the per-door lock metrics show which doors are unlocked, and
-  ``v.e.locked`` reads ``no`` as soon as one door is unlocked
-* Left / right: the car reports doors, windows and locks per driver / passenger side. OVMS maps them to left / right
-  using ``xvg.v.rhd``. Verified on a left-hand-drive car and on a right-hand-drive car (UK); please report
-  anything shown on the wrong side in a
-  `GitHub issue <https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3/issues>`_
+* The unlock setting of the car (infotainment menu: all doors, single door or vehicle side) controls which doors a
+  key fob press or a door handle unlocks. On a car locked from the inside, an inside door handle unlocks only its
+  door.
+* Each door reports its lock state. The per-door lock metrics show which doors are unlocked. ``v.e.locked`` changes
+  to ``no`` when one door is unlocked.
+* The car reports doors, windows and locks for the driver side and the passenger side. OVMS uses ``xvg.v.rhd`` to
+  show them as left and right. This is tested on a left-hand-drive car and on a right-hand-drive car (UK). If a
+  value shows on the wrong side, please report it in a
+  `GitHub issue <https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3/issues>`_.
+* After a module restart, the door metrics have no value until the car sends them. The per-door lock metrics and
+  ``xvg.v.e.sidelights`` show ``no`` until the car sends them, also if a door is locked. The window metrics show -1.
+  ``v.e.locked`` keeps its value over a restart.
+
+-------
+Driving
+-------
+
+=========================== ==========================================================================
+Metric                      Meaning
+=========================== ==========================================================================
+``v.e.gear``                -1 = R, 0 = P or N, 1 = D or B
+``v.e.drivemode``           Driving profile: 1 = Normal, 2 = Eco, 3 = Eco+
+``xvg.v.recup``             Recuperation level: 0 = D0 (no recuperation), 1–3 = D1–D3, 4 = B.
+                            -1 = not in D or B, or the car is asleep
+=========================== ==========================================================================
+
+------------
+Temperatures
+------------
+
+=================================== =========================================================================
+Metric                              Meaning
+=================================== =========================================================================
+``v.e.temp``                        Outside temperature
+``v.e.cabintemp``                   Cabin temperature
+``v.b.temp``                        HV battery temperature
+``v.b.c.temp``                      Temperature of each battery module, with the OBD diagnostics (see
+                                    `Cells and Modules`_)
+``v.c.temp``                        Charger coolant temperature, during an AC charge with the OBD diagnostics
+``xvg.c.temp.socket.ac`` / ``.dc``  Temperatures of the AC and DC contacts of the charge socket, with the OBD
+                                    diagnostics (see `Charging Values`_)
+=================================== =========================================================================
+
+While the ignition is off, ``v.e.temp`` comes from the unfiltered value of the outside temperature sensor. While the
+ignition is on, it comes from the filtered value of the instrument cluster (the value on the dashboard). VW's
+telematics unit uses the same two sources.
 
 ---------------------
 Cabin Climate Control
 ---------------------
 
-* Temperature setpoint is set in the car's infotainment system (e-Manager)
-* Climatise on battery power is force-enabled
-* OVMS may show the car as charging/plugged-in even if it is not charging/plugged-in
-* Climate control heats or cools the cabin only. For window heating, see `Window Heating`_
-* The outside temperature ``v.e.temp`` comes from the outside sensor's unfiltered value while the car is switched off,
-  and from the instrument cluster's filtered value (the one on the dashboard) while it is on, as in VW's own
-  telematics unit
+* To start or stop climate control, enter ``climatecontrol on`` or ``climatecontrol off``.
+* The target temperature is in profile 0 of the car. To change it, use the infotainment system (e-Manager) or
+  ``xvg charge profile set 0 temp <°C>`` (see `Charge Profiles and Departure Timers`_).
+* A climate start sets "climatise on battery power" in profile 0. Thus climate control also operates when the car
+  is not plugged in.
+* Climate control heats or cools the cabin only. For window heating, see `Window Heating`_.
 
 --------------
 Window Heating
@@ -201,32 +248,78 @@ Command                           Function
 Charge Control
 --------------
 
-Charge control only applies to the default settings in the car, not the user defined charge locations/departure timers.
+OVMS uses profile 0 ("Optionen") of the car for charge control. The charge locations (profiles 1–3) and the
+departure timers do not change.
 
-This means:
+================================= ===========================================================================
+Command                           Function
+================================= ===========================================================================
+``charge start``                  Start an immediate charge with the settings of profile 0
+``charge stop``                   Stop the charge
+``charge current <A>``            Set the current limit in profile 0, 2 A to 32 A (32 A = Max)
+================================= ===========================================================================
 
-* Current limit does not apply by default if you have departure timers enabled because the car will not use the default settings.
-* The moment you use the charge control feature the car will switch to the default charge profile (profile 0,
-  "Optionen") and charge immediately with its settings, including its charge limit. Where profile 0 sets no limit
-  (``xvg charge profile list`` shows ``-`` under TgtSoC), the car charges to 100% SoC
-* You cannot switch back to your departure timer via OVMS, press the delayed charging button on the charge port
+* ``charge start`` uses the charge limit of profile 0. If profile 0 has no limit (``xvg charge profile list``
+  shows ``-`` under TgtSoC), the car charges to 100 %.
+* OVMS has no command to go back to charging by departure timer after ``charge start``.
+* ``charge current`` changes the current limit in profile 0. If no charge is in progress, OVMS changes only the
+  current and does not start a charge. If a charge is in progress, OVMS also sets profile 0 as ``charge start`` does,
+  and starts the charge again with the new current.
+* ``charge current`` accepts all whole values from 2 A to 32 A. The screen of the car shows only 5 A, 10 A, 13 A and
+  Max. It shows all other values as 10 A, but the car charges with the value from OVMS. 2 A, 5 A, 10 A, 13 A and Max
+  are tested on the car. The lowest value is 2 A, because at 1 A the car stops and starts the charge again and again.
+* A climate start does not stop a charge that is in progress.
+* If the charge is complete and the charge cable stays connected, a climate start does not start a new charge.
+* If you stop a charge with ``charge stop`` and the charge cable stays connected, a climate start can start a
+  charge again. The charge continues after climate control stops.
+* While climate control operates, OVMS does not stop a charge. Stop climate control first.
+* A charge start clears "climatise on battery power" in profile 0. Without this, a charge start without a cable
+  started climate control on battery power. The next climate start sets the setting again.
+* OVMS sends climate, window heating, charge start, charge stop and charge current commands one at a time. If one
+  of these commands is in progress (usually some seconds), OVMS refuses a new one and sends an alert, for example
+  "Charge refused: a Climate command is still running — try again shortly".
+* If the car accepts a climate, charge or window heating start and then reports it as failed (for example, climate
+  while the car is in use), the command ends at once with "not started by the car (it processed the start and
+  reported it failed)". OVMS does not send it again.
 
-Furthermore to make it compatible with climate control:
+------------------------------------
+Charge Profiles and Departure Timers
+------------------------------------
 
-* When climate control is started while charging you have to turn off climate control first before you can stop charging
-* Enabling climate control while plugged in will cause the car to start charging again
-* To avoid climate preconditioning from starting when using the charge start command while unplugged the flag "climatise on battery" is cleared
-* Climate, window heating, charge start / stop and charge current commands run one at a time, as each one goes
-  through the same profile in the car. A command sent while another is still running (usually a few seconds) is
-  refused with an alert, e.g. "Charge refused: a Climate command is still running — try again shortly"
-* If the car accepts a climate, charge or window heating start and then reports it as failed (for example,
-  climate while the car is in use), the command ends at once with "not started by the car (it processed the
-  start and reported it failed)". OVMS does not send it again.
+OVMS reads and writes the charge profiles and the departure timers of the car. Profile 0 ("Optionen") has the
+settings for an immediate charge and for climate control. Profiles 1–3 are the charge locations. Each command wakes
+the car if it is asleep, and shows the result after some seconds.
 
-Charge current limit accepts any whole amp value from 2A to 32A (32A = Max). The car's own screen only
-offers 5A, 10A, 13A and Max and shows any other value as 10A (display only); the car charges with the
-value that was set. 2A, 5A, 10A, 13A and Max have been tested on the car. 2A is the lowest value that
-charges steadily: at 1A the car keeps stopping and restarting the charge.
+=================================================== ============================================================
+Command                                             Function
+=================================================== ============================================================
+``xvg charge profile list``                         Show the profiles 0–3
+``xvg charge profile set 0 <field> <value>…``       Change profile 0. Fields: ``current`` (2–32 A), ``minsoc``
+                                                    (minimum charge level, 0–100 %), ``temp`` (target
+                                                    temperature, 15.5–30.0 °C)
+``xvg charge profile set 1|2|3 <field> <value>…``   Change a charge location. Fields: ``flags`` (``charge``,
+                                                    ``climate`` or ``both``), ``current`` (2–32 A), ``soc``
+                                                    (target charge level, 0–100 %)
+``xvg charge timer list``                           Show the timers 1–3
+``xvg charge timer set <timer> <HH:MM> <days> <p>`` Set a weekly timer with profile ``<p>`` (1–3) and switch it
+                                                    on. Days: ``daily``, ``mon-fri``, ``weekends`` or a list,
+                                                    for example ``mon,tue,fri``
+``xvg charge timer enable <timer>``                 Switch the timer on
+``xvg charge timer disable <timer>``                Switch the timer off
+=================================================== ============================================================
+
+* ``xvg charge profile list`` shows the operation of each profile (``chg`` charge, ``cli`` climate, ``bat``
+  climatise on battery power, ``fw`` / ``rw`` windscreen / rear window heating), the current limit, the minimum and
+  target charge levels and the temperature. ``-`` means "not set".
+* You can change up to three fields in one command, for example ``xvg charge profile set 1 soc 80 current 13``.
+* OVMS changes only the fields in the command. All other settings of the profile stay as they are.
+* A current below 2 A or above 32 A changes to 2 A or 32 A. OVMS shows a note.
+* The profile commands do not start a charge or climate control.
+* ``xvg charge timer list`` shows for each timer: ``on``, ``off`` or ``?`` (not received), the time, the days and
+  the profile. A one-time timer shows ``once`` and its date. OVMS cannot set one-time timers.
+* The e-Golf has three departure timers.
+* If another command is in progress, the command shows "another command is in progress". Try again after some
+  seconds.
 
 -------------------------
 Climate and Charge Status
@@ -248,7 +341,7 @@ Metric                              Meaning
 ``xvg.v.c.bcu.mode``                Charge mode: ``off``, ``AC``, ``DC``, ``conditioning`` …
 ``xvg.v.c.bcu.state``               Charge state: ``idle``, ``running``, ``completed``, ``aborted: <reason>`` …
 ``xvg.v.c.bcu.remaining``           Remaining charge time in minutes, in 5-minute steps (-1 = none)
-``xvg.v.c.bcu.startreason``         What started the charge: ``timer 1`` … ``timer 4``, ``immediately`` …
+``xvg.v.c.bcu.startreason``         What started the charge: ``timer 1`` … ``timer 3``, ``immediately`` …
 ``xvg.v.c.bcu.raw``                 The car's charge status bytes, for diagnosis
 ``xvg.v.c.plug.state``              ``plugged`` / ``unplugged``
 ``xvg.v.c.plug.supply``             Power supply: ``inactive``, ``active``, ``charging station connected``
@@ -256,41 +349,74 @@ Metric                              Meaning
 ``xvg.v.c.plug.lockerror``          Charge port lock error: ``no error``, ``auto-lock error``, ``unlock error``
 =================================== =========================================================================
 
-* The value names come from VW's firmware. Most abort reasons have not been seen on a car yet. A value the
-  firmware does not define reads ``unknown (N)``; ``no data`` means nothing has been received yet
-* The climate metrics reset once nothing has been received from the battery control unit for 30 s (climate cannot
-  run while the car sleeps). The plug and charge metrics keep their last values, as the car can charge while asleep
-* While the car is not switched on, ``v.e.hvac`` follows the remote climate state (on while ``running``). While it
-  is switched on, or before the climate status has been received, ``v.e.hvac`` comes from the climate control unit
-  as before. ``v.e.heating`` and ``v.e.cooling`` follow the climate mode
-* A "power reduction" reported while climating counts as ``running``: the car keeps heating at reduced power
-* Alerts: ``xvg.climate`` when remote climate or seat / window heating stops or does not start for a reason (sent
-  only if it does not run again within 15 s, and not when the driver switches the car on or opens it);
-  ``xvg.charge`` when charging is aborted or the charge port lock reports an error
-* When the battery control unit rejects a command, the failure alert and the command's output give the car's
-  error code. Codes seen on the car also get a name: "start refused, charge plug not locked (error 0x42)" was
-  sent for a charge start with the charge cable unplugged, and with it plugged in but not locked. Any other code
-  reads "unknown error (error 0xNN)"
+* The value names come from VW's firmware. Most abort reasons are not seen on a car yet. A value that the firmware
+  does not define shows as ``unknown (N)``. ``no data`` means that OVMS has not received a value yet.
+* The climate metrics reset when OVMS receives nothing from the battery control unit for 30 s. Climate control
+  cannot operate while the car sleeps. The plug and charge metrics keep their last values, because the car can
+  charge while it sleeps.
+* While the ignition is off, ``v.e.hvac`` follows the remote climate state (on while ``running``). While the ignition
+  is on, or before OVMS has received the climate state, ``v.e.hvac`` comes from the climate control unit.
+  ``v.e.heating`` and ``v.e.cooling`` follow the climate mode.
+* A "power reduction" during climate control counts as ``running``: the car continues to heat with less power.
+* Alert ``xvg.climate``: remote climate or seat / window heating stops or does not start, and the state shows the
+  reason. OVMS sends the alert only if the function does not operate again within 15 s. OVMS does not send it when
+  the driver switches the car on or opens it.
+* Alert ``xvg.charge``: the car aborts a charge, or the charge port lock reports an error.
+* When the battery control unit refuses a command, the alert and the command output show the error code of the car.
+  Codes seen on a car also show a name: the car sent "start refused, charge plug not locked (error 0x42)" for a
+  charge start without a charge cable, and with a cable plugged in but not locked. All other codes show as
+  "unknown error (error 0xNN)".
 
 --------------------------
 Charging While KCAN Sleeps
 --------------------------
 
-The car keeps AC charging with KCAN asleep, and FCAN then still carries the charge frames. While KCAN is
-silent (10 s without a frame), the module takes these from FCAN instead:
+During an AC charge, the car can stop the traffic on KCAN. FCAN then continues to send the charge data. When KCAN
+has no traffic for 10 s, OVMS takes these values from FCAN:
 
 * SoC (0x131), pack current / voltage / power and charge current / power (0x191), charging state, type and time to
   full (0x594), pack temperature (0x59E) and energy content (0x5CA)
-* The battery control unit's plug, charge and climate status (see `Climate and Charge Status`_)
+* The plug, charge and climate status of the battery control unit (see `Climate and Charge Status`_)
 
 Notes:
 
-* The range estimate is not in this set: it keeps its last value until KCAN wakes up
-* FCAN carries about 900 frames per second. A hardware filter in the CAN controller lets only the frames above
-  through (about 70 per second), so the extra CPU load stays small. It is set again whenever ``can2`` restarts,
-  e.g. after ``can can2 start``. For an unfiltered capture, clear it with ``can can2 setaccfilter`` (no arguments)
-* While KCAN is awake, FCAN frames are ignored: KCAN carries the same values
-* ``power can2 off`` stops the FCAN fallback until ``can can2 start listen 500000`` or a reboot
+* The range estimate is not in this list. It keeps its last value until KCAN wakes up.
+* FCAN sends approximately 900 frames per second. A hardware filter in the CAN controller lets only the frames above
+  through (approximately 70 per second). Thus the CPU load stays low. OVMS sets the filter again each time ``can2``
+  starts, for example after ``can can2 start``. For a capture without the filter, clear it with
+  ``can can2 setaccfilter`` (no arguments).
+* While KCAN is awake, OVMS ignores the FCAN frames. KCAN sends the same values.
+* ``power can2 off`` stops the use of FCAN until ``can can2 start listen 500000`` or a module restart.
+
+-------------------
+Diagnostic Commands
+-------------------
+
+================================= ===========================================================================
+Command                           Function
+================================= ===========================================================================
+``wakeup``                        Wake the car. If KCAN is already active, OVMS sends nothing. The command is
+                                  successful when the battery control unit answers within 3 s. OVMS then keeps
+                                  the car awake for 10 s (a wake session).
+``xvg offline``                   End the wake session immediately. This also cancels a climate, charge, window
+                                  heating, profile or timer command that is in progress.
+``xvg fold_mirrors``              Send a request to fold in the mirrors (cars with electric folding mirrors).
+                                  Not tested. See the notes below.
+================================= ===========================================================================
+
+Notes for ``xvg fold_mirrors``:
+
+* OVMS sends the request only during a wake session. ``wakeup`` starts a wake session only if the car is asleep.
+* If no wake session operates, OVMS keeps the request until the next wake session.
+* OVMS does not send the request while the telematics unit of the car (OCU) is active.
+
+---------
+Web Pages
+---------
+
+* **Battery Monitor** (Vehicle menu): the cell voltages and module temperatures. See `Cells and Modules`_.
+* **e-Golf Dashboard**: a web plugin with climate control, window heating, the target temperature and a status
+  overview. See :doc:`/plugin/v-vwegolf/README`.
 
 ---------------
 Battery Variant
@@ -437,7 +563,7 @@ Do not wake the car during the two 60-minute waits. For example, do not use remo
 
 1. Make sure that the battery is warmer than 10 °C (outside temperature above 5 °C).
 2. Drive until the charge level is below 10 %. A level below 5 % is better.
-3. Lock the car. Keep the key a minimum of 20 yards (approximately 18 m) away from the car.
+3. Lock the car. Keep the key a minimum of 18 m (20 yards) away from the car.
 4. Wait 60 minutes.
 5. Charge the battery to a minimum of 90 %. A charge to 100 % is better. Do not interrupt the charge.
 6. Lock the car. Keep the key away from the car again.
