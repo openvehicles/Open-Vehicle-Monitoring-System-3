@@ -91,6 +91,8 @@ class mcp2515 : public canbus
   protected:
     esp_err_t WriteFrame(const CAN_frame_t* p_frame);
     esp_err_t EnableRXFilter(bool enable);
+    esp_err_t StartController();
+    void BusTicker10(std::string event, void* data) override;
 
   public:
     void SetPowerMode(PowerMode powermode) override;
@@ -113,6 +115,7 @@ class mcp2515 : public canbus
     bool m_hw_present = false;
     uint8_t m_last_errflag = 0;
     uint8_t m_canctrl_mode;
+    uint32_t m_start_retry_ticker = 0;
     OvmsMutex m_write_mutex;
     OvmsCommand* m_cmd_canx;
   };

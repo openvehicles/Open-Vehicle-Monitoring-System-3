@@ -263,10 +263,31 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
     }
 
   canbus::Start(mode, speed);
-  uint8_t buf[16];
 
   m_mode = mode;
   m_speed = speed;
+  m_start_retry_ticker = 0;
+
+  // The controller occasionally fails to enter the requested mode, a second attempt normally succeeds.
+  // If this fails as well, BusTicker10() will retry.
+  if (StartController() == ESP_OK)
+    return ESP_OK;
+  ESP_LOGW(TAG, "%s: Start failed, retrying", this->GetName());
+  return StartController();
+  }
+
+
+/**
+ * StartController: configure & start the controller for the current mode & speed
+ *  The power mode is only set to "On" on success.
+ */
+esp_err_t mcp2515::StartController()
+  {
+  uint8_t buf[16];
+
+  // Discard frames left in the TX queue: the queue is only processed after a frame has been transmitted,
+  // but Write() appends to a non-empty queue, so old frames would block the transmission forever.
+  xQueueReset(m_txqueue);
 
   // RESET commmand
   m_spibus->spi_cmd(m_spi, buf, 0, 1, CMD_RESET);
@@ -283,7 +304,7 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
   // Disable filter checking and enable buffer 1 rollover
   EnableRXFilter(false);
   
-  SetTransceiverMode(mode);
+  SetTransceiverMode(m_mode);
 
   // Bus speed
   uint8_t cnf1 = 0;
@@ -714,7 +735,8 @@ esp_err_t mcp2515::Write(const CAN_frame_t* p_frame, TickType_t maxqueuewait /*=
   {
   OvmsMutexLock lock(&m_write_mutex);
 
-  if (m_mode != CAN_MODE_ACTIVE)
+  // Note: m_mode is set before the controller has been started, so also check the power mode
+  if (m_powermode != On || m_mode != CAN_MODE_ACTIVE)
     {
     ESP_LOGW(TAG,"Cannot write %s when not in ACTIVE mode",m_name);
     return ESP_FAIL;
@@ -1026,6 +1048,31 @@ void mcp2515::TxCallback(CAN_frame_t* p_frame, bool success)
         }
       }
     }
+  }
+
+
+/**
+ * BusTicker10: retry failed controller starts
+ *  Stop() sets the mode to "off", so a bus with a mode but without power has failed to start.
+ *  Start() may currently be running in another task, so only act on the second tick.
+ */
+void mcp2515::BusTicker10(std::string event, void* data)
+  {
+  if (!m_hw_present || m_mode == CAN_MODE_OFF || m_powermode != Off)
+    {
+    m_start_retry_ticker = 0;
+    }
+  else
+    {
+    // Retry every 10 seconds for the first minute, then once per minute:
+    m_start_retry_ticker++;
+    if (m_start_retry_ticker >= 2 && (m_start_retry_ticker <= 7 || m_start_retry_ticker % 6 == 0))
+      {
+      esp_err_t res = StartController();
+      ESP_LOGW(TAG, "%s: Bus is not running, restart %s", this->GetName(), (res == ESP_OK) ? "successful" : "failed");
+      }
+    }
+  canbus::BusTicker10(event, data);
   }
 
 

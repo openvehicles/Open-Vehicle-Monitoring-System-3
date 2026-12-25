@@ -1,6 +1,8 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- MCP2515 (can2/can3): retry failed bus starts ("Could not change mode") and discard frames left in the
+    TX queue on a restart, as these blocked all further transmissions until a module reboot.
 - Nissan Leaf: v.e.drivemode reports 0 D, 1 Eco, 2 B-Mode, 3 B-Mode with Eco.
     Eco needs the model year set to 2013 or later, or ZE1.
 - Hyundai Ioniq vFL: sleep mode, all polling stops while the car is switched off and not charging,
