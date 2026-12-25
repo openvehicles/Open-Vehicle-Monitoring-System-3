@@ -31,6 +31,14 @@ Open Vehicle Monitor System v3 - Change log
     server.v2.app.disconnected       -- no remote V2 apps are currently connected
 - Nissan Leaf: car on is detected from the ready lamp (0x50d byte 2 bits 7-6) for every model year.
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
+- VW e-Up: remote control requests (climate control, charge start/stop, charge current, temperature) issued
+    while another one is running are now queued instead of overwriting the running one, the latest
+    request per function wins. Turning climate control off now also works while it's still starting.
+    Requests wake the bus again if it falls asleep, and don't leave the control blocked on timeouts.
+    "wakeup" and "charge stop" now report failures. Failures of scheduled climate starts are only
+    notified once, and climate control can be turned off with SOC below 20% on battery.
+- Climate schedule: vehicles can set "m_climate_retry" on a temporary failure in CommandClimateControl() to
+    let the scheduler retry until the end of the schedule (used by VW e-Up if the CAN bus isn't running).
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
     in the ADC (`/xsq/adc`) and Trickle Charge (`/xsq/trickle`) web UI pages.

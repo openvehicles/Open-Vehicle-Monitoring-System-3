@@ -698,14 +698,8 @@ void OvmsVehicleVWeUp::Ticker1(uint32_t ticker)
       ESP_LOGD(TAG, "Ticker1: SOC crossed from %.2f to %.2f, autostop %d", m_chargestate_lastsoc, soc, chg_autostop);
       if (HasT26() && chg_autostop && suff_soc > 0) // exception for no limit (0): don't stop when we reach 100%
       {
-          if (profile0_state == PROFILE0_IDLE) {
-            ESP_LOGI(TAG, "Ticker1: SOC crossed sufficient SOC limit (%d%%), stopping charge", suff_soc);
-            StartStopChargeT26(false);
-          }
-          else {
-            ESP_LOGW(TAG, "Ticker1: Can't stop charge, profile0 communication already running");
-            MyNotify.NotifyString("alert", "Charge control", "Failed to stop charge on SoC limit!");
-          }
+          ESP_LOGI(TAG, "Ticker1: SOC crossed sufficient SOC limit (%d%%), stopping charge", suff_soc);
+          StartStopChargeT26(false); // will be delayed if profile0 communication is already running
       }
       else
       {
