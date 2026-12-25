@@ -551,10 +551,12 @@ void OvmsVehicleVWeUp::ConfigChanged(OvmsConfigParam *param)
   // Handle changed T26 settings:
   if (vweup_enable_t26)
   {
-    bool soc_above_max = StdMetrics.ms_v_bat_soc->AsFloat() >= StdMetrics.ms_v_charge_limit_soc->AsInt();
+    // Note: limit 0 = no limit, so the SoC is never above it
+    int soc_limit = StdMetrics.ms_v_charge_limit_soc->AsInt();
+    bool soc_above_max = soc_limit > 0 && StdMetrics.ms_v_bat_soc->AsFloat() >= soc_limit;
     // Note: v.c.limit.soc may differ from our config (car timer limit), so only react to actual config changes here
     if (m_cfg_chg_soclimit >= 0 && vweup_chg_soclimit_new != m_cfg_chg_soclimit) {
-      bool soc_above_old = StdMetrics.ms_v_bat_soc->AsFloat() >= m_cfg_chg_soclimit;
+      bool soc_above_old = m_cfg_chg_soclimit > 0 && StdMetrics.ms_v_bat_soc->AsFloat() >= m_cfg_chg_soclimit;
       if (vweup_chg_soclimit_new == 0 || vweup_chg_soclimit_new > StdMetrics.ms_v_bat_soc->AsFloat()) {
         ESP_LOGD(TAG, "ConfigChanged: SoC limit changed to above current SoC");
         if (IsCharging()) {

@@ -424,7 +424,7 @@ void OvmsVehicleVWeUp::IncomingFrameCan3(CAN_frame_t *p_frame)
     }
 
     case 0x320: // Speed
-      StdMetrics.ms_v_pos_speed->SetValue(((d[4] << 8) + d[3] - 1) / 190.0f);
+      StdMetrics.ms_v_pos_speed->SetValue(std::max((d[4] << 8) + d[3] - 1, 0) / 190.0f);
       UpdateTripOdo();
       if (HasNoOBD())
         CalculateAcceleration(); // only necessary until we find acceleration on T26
