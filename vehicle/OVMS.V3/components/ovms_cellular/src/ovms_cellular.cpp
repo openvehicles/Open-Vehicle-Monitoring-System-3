@@ -708,6 +708,14 @@ void modem::State1Enter(modem_state1_t newstate)
         {
         SetCellularModemDriver("auto");
         }
+      // Recover from a failed MUX start: a MuxStart timeout transitions
+      // directly here without stopping the mux, and StartMux() reuses an
+      // existing GsmMux — whose channels will never re-open. Tear PPP/NMEA/
+      // MUX down so every retry starts with a fresh state (all no-ops if
+      // nothing is running):
+      StopPPP();
+      StopNMEA();
+      StopMux();
       ClearNetMetrics();
       MyEvents.SignalEvent("system.modem.poweringon", NULL);
       PowerCycle();
