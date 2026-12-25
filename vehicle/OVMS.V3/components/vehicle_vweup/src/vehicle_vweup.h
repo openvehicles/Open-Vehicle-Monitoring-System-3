@@ -395,6 +395,7 @@ public:
   bool charge_timeout;
   uint8_t lever;
   uint8_t lever0_cnt;
+  int m_cfg_chg_soclimit = -1;          // last known config xvu chg_soclimit
   bool p_problem;
   bool chargestartstop;
   

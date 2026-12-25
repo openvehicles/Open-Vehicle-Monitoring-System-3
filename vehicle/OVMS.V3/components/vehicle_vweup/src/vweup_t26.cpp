@@ -424,14 +424,14 @@ void OvmsVehicleVWeUp::IncomingFrameCan3(CAN_frame_t *p_frame)
     }
 
     case 0x320: // Speed
-      StdMetrics.ms_v_pos_speed->SetValue(((d[4] << 8) + d[3] - 1) / 190);
+      StdMetrics.ms_v_pos_speed->SetValue(((d[4] << 8) + d[3] - 1) / 190.0f);
       UpdateTripOdo();
       if (HasNoOBD())
         CalculateAcceleration(); // only necessary until we find acceleration on T26
       break;
 
     case 0x527: // Outdoor temperature
-      StdMetrics.ms_v_env_temp->SetValue((d[5] - 100) / 2);
+      StdMetrics.ms_v_env_temp->SetValue((d[5] - 100) / 2.0f);
       break;
 
     case 0x381: // Vehicle locked
@@ -445,7 +445,7 @@ void OvmsVehicleVWeUp::IncomingFrameCan3(CAN_frame_t *p_frame)
 
     case 0x3E3: // Cabin temperature
       if (d[2] != 0xFF) {
-        StdMetrics.ms_v_env_cabintemp->SetValue((d[2] - 100) / 2);
+        StdMetrics.ms_v_env_cabintemp->SetValue((d[2] - 100) / 2.0f);
         // Set PEM inv temp to support older app version with cabin temp workaround display
         // StdMetrics.ms_v_inv_temp->SetValue((d[2] - 100) / 2);
       }
@@ -1679,7 +1679,7 @@ void OvmsVehicleVWeUp::CommandResetProfile0(int verbosity, OvmsWriter* writer, O
   uint8_t profile0_default[] = {0x90, 0x22, 0x49, 0x59, 0x27, 0x02, 0x40, 0x00, 
                                 0xd0, 0x01, 0x00, mode, 0x00, eup->climit_max, minSoC, 0xff,
                                 0xd1, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 
-                                0xd2, cc_temp, 0x00, unknown, 0x1e, 0x0a, 0x00, 0x00,
+                                0xd2, (uint8_t)((cc_temp-10)*10), 0x00, unknown, 0x1e, 0x0a, 0x00, 0x00,
                                 0xd3, 0x08, 0x4f, 0x70, 0x74, 0x69, 0x6f, 0x6e, 
                                 0xd4, 0x65, 0x6e};
   std::copy(profile0_default, profile0_default + sizeof(profile0_default), eup->profile0);

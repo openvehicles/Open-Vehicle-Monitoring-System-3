@@ -195,6 +195,11 @@ OvmsVehicleVWeUp::~OvmsVehicleVWeUp()
  */
 bool OvmsVehicleVWeUp::StartJobTask()
 {
+  // already running (T26 re-init)?
+  if (m_jobtask) {
+    return true;
+  }
+
   // create job queue:
   m_jobqueue = xQueueCreate(20, sizeof(VWeUpJob));
   if (!m_jobqueue) {
@@ -547,14 +552,16 @@ void OvmsVehicleVWeUp::ConfigChanged(OvmsConfigParam *param)
   if (vweup_enable_t26)
   {
     bool soc_above_max = StdMetrics.ms_v_bat_soc->AsFloat() >= StdMetrics.ms_v_charge_limit_soc->AsInt();
-    if (vweup_chg_soclimit_new != StdMetrics.ms_v_charge_limit_soc->AsInt()) {
+    // Note: v.c.limit.soc may differ from our config (car timer limit), so only react to actual config changes here
+    if (m_cfg_chg_soclimit >= 0 && vweup_chg_soclimit_new != m_cfg_chg_soclimit) {
+      bool soc_above_old = StdMetrics.ms_v_bat_soc->AsFloat() >= m_cfg_chg_soclimit;
       if (vweup_chg_soclimit_new == 0 || vweup_chg_soclimit_new > StdMetrics.ms_v_bat_soc->AsFloat()) {
         ESP_LOGD(TAG, "ConfigChanged: SoC limit changed to above current SoC");
         if (IsCharging()) {
           ESP_LOGD(TAG, "ConfigChanged: already charging, nothing to do");
           StdMetrics.ms_v_charge_state->SetValue("charging"); // switch from topoff mode to charging
         }
-        else if (soc_above_max) { // only start charge when previous max SoC was <= SoC
+        else if (soc_above_old) { // only start charge when previous max SoC was <= SoC
           ESP_LOGD(TAG, "ConfigChanged: trying to start charge...");
           fakestop = true;
           StartStopChargeT26(true);
@@ -562,13 +569,14 @@ void OvmsVehicleVWeUp::ConfigChanged(OvmsConfigParam *param)
       }
       else {
         ESP_LOGD(TAG, "ConfigChanged: SoC limit changed to below current SoC");
-        if (IsCharging() && !soc_above_max) { // only stop charge when previous max SoC was > SoC
+        if (IsCharging() && !soc_above_old) { // only stop charge when previous max SoC was > SoC
           ESP_LOGD(TAG, "ConfigChanged: stopping charge...");
           StartStopChargeT26(false);
         }
         StdMetrics.ms_v_charge_limit_soc->SetValue(vweup_chg_soclimit_new);
       }
     }
+    m_cfg_chg_soclimit = vweup_chg_soclimit_new;
     if (vweup_charge_current_new != profile0_charge_current && profile0_charge_current != 0) {
       if (vweup_charge_current_new != profile0_charge_current_old) {
         ESP_LOGD(TAG, "ConfigChanged: Charge current changed in ConfigChanged from %d to %d", profile0_charge_current, vweup_charge_current_new);
@@ -593,7 +601,7 @@ void OvmsVehicleVWeUp::ConfigChanged(OvmsConfigParam *param)
         ESP_LOGI(TAG, "Note: charge control may not work reliably without workaround.");
         if (profile0_charge_current == 1) {
           ESP_LOGD(TAG, "ConfigChanged: resetting charge current to %dA", profile0_charge_current_old);
-          SetChargeCurrent(profile0_cc_temp_old);
+          SetChargeCurrent((profile0_charge_current_old < 4) ? climit_max : profile0_charge_current_old);
         }
       }
       chg_workaround = chg_workaround_new;
@@ -618,7 +626,7 @@ void OvmsVehicleVWeUp::ConfigChanged(OvmsConfigParam *param)
   if (IsOBDReady())
   {
     std::string soh_source = MyConfig.GetParamValue("xvu", "bat.soh.source", "vw");
-    if (soh_source == "vw" && m_bat_soh_range->IsDefined())
+    if (soh_source == "vw" && m_bat_soh_vw->IsDefined())
       SetSOH(m_bat_soh_vw->AsFloat());
     else if (soh_source == "range" && m_bat_soh_range->IsDefined())
       SetSOH(m_bat_soh_range->AsFloat());
@@ -714,7 +722,8 @@ void OvmsVehicleVWeUp::Ticker1(uint32_t ticker)
       }
     }
   }
-  if (m_chargestate_lastsoc > suff_soc && soc < suff_soc) {
+  if (m_chargestate_lastsoc > suff_soc && soc < suff_soc && HasT26() &&
+      MyConfig.GetParamValueBool("xvu", "chg_autostop")) {
     ESP_LOGI(TAG, "Ticker1: SOC fell below sufficient SOC limit (%d%%), trying to restart charge...", suff_soc);
     fakestop = true;
     StartStopChargeT26(true);
