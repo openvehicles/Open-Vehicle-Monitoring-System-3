@@ -155,6 +155,11 @@ size_t canformat_pcap::put(CAN_log_message_t* message, uint8_t *buffer, size_t l
     // Just ignore it
     return consumed;
     }
+  if (m.record.phdr.len > sizeof(m.record.data))
+    {
+    ESP_LOGW(TAG, "DLC too long: %d", m.record.phdr.len);
+    return consumed;
+    }
   message->type = CAN_LogFrame_RX;
   message->frame.FIR.B.RTR = (idf & CANFORMAT_PCAP_FL_RTR)?CAN_RTR:CAN_no_RTR;
   message->frame.FIR.B.FF = (idf & CANFORMAT_PCAP_FL_EXT)?CAN_frame_ext:CAN_frame_std;
