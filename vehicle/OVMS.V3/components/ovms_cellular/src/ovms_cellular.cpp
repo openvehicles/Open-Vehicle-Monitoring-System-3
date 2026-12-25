@@ -1218,7 +1218,7 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
   // Log incoming data other than GPS NMEA
   ESP_LOGD(TAG, "mux-rx-line #%d (%d/%d): %s", channel, line.length(), buf->UsedSpace(), line.c_str());
 
-  if ((line.compare(0, 8, "CONNECT ") == 0)&&(m_state1 == NetStart)&&(m_state1_userdata == 1))
+  if ((line.compare(0, 7, "CONNECT") == 0)&&(m_state1 == NetStart)&&(m_state1_userdata == 1))
     {
     ESP_LOGI(TAG, "PPP Connection is ready to start");
     m_state1_userdata = 2;
