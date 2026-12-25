@@ -159,9 +159,9 @@ void swcan::TxCallback(CAN_frame_t* frame, bool success)
   }
 
 
-esp_err_t swcan::Start(CAN_mode_t mode, CAN_speed_t speed)
+esp_err_t swcan::StartController()
   {
-  esp_err_t ret = mcp2515::Start(mode,speed);
+  esp_err_t ret = mcp2515::StartController();
   SetTransceiverMode(tmode_normal);
   return ret;
   }

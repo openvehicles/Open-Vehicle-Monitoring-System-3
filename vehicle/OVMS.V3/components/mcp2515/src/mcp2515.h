@@ -91,7 +91,7 @@ class mcp2515 : public canbus
   protected:
     esp_err_t WriteFrame(const CAN_frame_t* p_frame);
     esp_err_t EnableRXFilter(bool enable);
-    esp_err_t StartController();
+    virtual esp_err_t StartController();
     void BusTicker10(std::string event, void* data) override;
 
   public:

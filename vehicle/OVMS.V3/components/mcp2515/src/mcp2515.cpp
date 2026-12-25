@@ -34,6 +34,7 @@ static const char *TAG = "mcp2515";
 #include <string.h>
 #include "mcp2515.h"
 #include "mcp2515_regdef.h"
+#include "metrics_standard.h"
 #include "soc/gpio_struct.h"
 #include "driver/gpio.h"
 #include "esp_intr_alloc.h"
@@ -285,6 +286,9 @@ esp_err_t mcp2515::StartController()
   {
   uint8_t buf[16];
 
+  // Reject writes until the controller is running (normally already done by Stop()):
+  pcp::SetPowerMode(Off);
+
   // Discard frames left in the TX queue: the queue is only processed after a frame has been transmitted,
   // but Write() appends to a non-empty queue, so old frames would block the transmission forever.
   xQueueReset(m_txqueue);
@@ -384,6 +388,9 @@ esp_err_t mcp2515::StartController()
     {
     ESP_LOGI(TAG, "%s: Started, SetPowerMode on", this->GetName());
     }
+  // Clear the TX queue again: a task waiting for space in the full queue has been released
+  // by the first reset and may have added its frame meanwhile.
+  xQueueReset(m_txqueue);
   pcp::SetPowerMode(On);
 
   // Safety net: unconditionally re-arm the GPIO level interrupt on every (re)start.
@@ -1070,6 +1077,8 @@ void mcp2515::BusTicker10(std::string event, void* data)
       {
       esp_err_t res = StartController();
       ESP_LOGW(TAG, "%s: Bus is not running, restart %s", this->GetName(), (res == ESP_OK) ? "successful" : "failed");
+      // Restart the RX stall detection, frames arriving right now are not a stall:
+      m_rxstall_since = monotonictime;
       }
     }
   canbus::BusTicker10(event, data);

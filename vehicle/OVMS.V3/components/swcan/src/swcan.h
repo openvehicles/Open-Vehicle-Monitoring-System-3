@@ -44,7 +44,6 @@ class swcan : public mcp2515
 
   public:
     static void Init();
-    esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed);
     esp_err_t Stop();
     void SetPowerMode(PowerMode powermode);
     void SetTransceiverMode(TransceiverMode opmode);
@@ -52,6 +51,9 @@ class swcan : public mcp2515
     void TxCallback(CAN_frame_t* frame, bool success);
     //void AutoInit();
     ovms_led * m_status_led, * m_tx_led, * m_rx_led;
+
+  protected:
+    esp_err_t StartController() override;
 
   private:
     void SystemUp(std::string event, void* data);
