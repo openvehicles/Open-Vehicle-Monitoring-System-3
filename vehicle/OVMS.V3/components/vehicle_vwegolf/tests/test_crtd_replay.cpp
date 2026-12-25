@@ -93,13 +93,11 @@ static int replay_crtd(OvmsVehicleVWeGolf* v, const char* path) {
 
         if (bus == 3) {
             // KCAN: everything the module reads (incl. gear 0x187 and VIN 0x6B4) is gatewayed onto
-            // KCAN while it is awake, so IncomingFrameCan3 decodes all of it.
+            // KCAN while it is awake, so IncomingFrameCan3 decodes all of it except 0x191.
             frame.origin = v->m_can3;
             v->IncomingFrameCan3(&frame);
         } else if (bus == 2) {
-            // FCAN: the charging fallback while KCAN is idle, plus 0x191 while KCAN is awake
-            // without one. The default fixture carries 0x191 on KCAN, so the 0x191 fallback does
-            // not fire there; a dual-bus capture without it on KCAN does use it (IncomingFrameCan2).
+            // FCAN: 0x191 always, the other charging frames while KCAN is idle (IncomingFrameCan2).
             frame.origin = v->m_can2;
             v->IncomingFrameCan2(&frame);
         } else {

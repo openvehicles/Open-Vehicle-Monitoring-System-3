@@ -188,6 +188,7 @@ struct Rig {
         return n;
     }
     void kcan(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan3(&c); }
+    void fcan(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan2(&c); }
     void can1_rx(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan1(&c); }
 
     static std::string counter_data(double kwh_in) {
@@ -247,7 +248,7 @@ struct Rig {
         for (int i = 0; i < n; i++) {
             g_tick_count += 1000;
             if (chg.data.u8[1] == 0xF0) counter_kwh += counter_kw / 3600;  // charging
-            kcan(kPack5A);
+            fcan(kPack5A);
             kcan(chg);
             if (gateway && base()->m_can1 && can1.m_mode == CAN_MODE_ACTIVE) can1_rx(kGateway);
             base()->Ticker1(1);

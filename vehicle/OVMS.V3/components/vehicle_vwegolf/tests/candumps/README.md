@@ -13,7 +13,7 @@ running firmware version, and prompts for a one-line description:
 
 ```bash
 bash tests/capture.sh        # capture can3 (default)
-bash tests/capture.sh can2   # capture can2 (FCAN, rarely needed)
+bash tests/capture.sh can2   # capture can2 (FCAN: 0x191, charging with KCAN asleep)
 ```
 
 Requires the laptop to be on the OVMS WiFi hotspot (`192.168.4.1`) with an SSH
@@ -55,16 +55,17 @@ access to two CAN buses:
 
 | CRTD tag | OVMS bus | Physical bus | Role |
 |---|---|---|---|
-| `3R11` / `3R29` | can3 | KCAN (convenience) | main bus: all metric data while awake, except 0x191 on some cars |
-| `2R11` / `2R29` | can2 | FCAN (powertrain) | listen-only fallback: charge data while KCAN sleeps, 0x191 where KCAN lacks it |
+| `3R11` / `3R29` | can3 | KCAN (convenience) | main bus: all metric data while awake, except 0x191 |
+| `2R11` / `2R29` | can2 | FCAN (powertrain) | listen-only: 0x191 always, the other charge data while KCAN sleeps |
 
 **Bridging direction:** the J533 gateway rebroadcasts the powertrain/HV frames
 (gear 0x187, VIN 0x6B4, SoC 0x131, speed 0x0FD, etc.) onto KCAN, confirmed in drive
 captures (0x187 and 0x6B4 appear on `3R11`). Pack I/V 0x191 depends on the car: some
 get it on KCAN too, on others it is only on FCAN (`2R11`).
 
-`IncomingFrameCan3` decodes KCAN. `IncomingFrameCan2` decodes the FCAN charging frames
-while KCAN is silent, and 0x191 also while KCAN is awake but has not sent one for 10 s.
+`IncomingFrameCan3` decodes KCAN, except 0x191. `IncomingFrameCan2` decodes 0x191 always,
+and the other FCAN charging frames while KCAN is silent. A capture of can3 alone gives no
+battery current, voltage or power in the replay.
 
 The CRTD bus number encodes the physical OVMS bus: `busnumber = m_busnumber + '1'`,
 so `2R11` = can2, `3R11` = can3.

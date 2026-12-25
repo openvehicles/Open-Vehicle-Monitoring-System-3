@@ -563,7 +563,7 @@ void test_sentinel_filters() {
         StandardMetrics.ms_v_bat_current->SetValue(10.0f);
         StandardMetrics.ms_v_bat_voltage->SetValue(350.0f);
         auto f = make_frame(0x191, {0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00});
-        v->IncomingFrameCan3(&f);
+        v->IncomingFrameCan2(&f);
         CHECK(near(StandardMetrics.ms_v_bat_current->AsFloat(), 10.0f),
               "0x191 bat_current not overwritten by 0xFF sentinel");
         CHECK(near(StandardMetrics.ms_v_bat_voltage->AsFloat(), 350.0f),
@@ -607,7 +607,7 @@ void test_sentinel_filters() {
 }
 
 // ---------------------------------------------------------------------------
-// Charge current / power mirroring (0x191 while charging, gated by 0x594)
+// Charge current / power mirroring (0x191 from FCAN while charging, gated by 0x594)
 // ---------------------------------------------------------------------------
 void test_charge_current_0x191() {
     printf("\ntest_charge_current_0x191\n");
@@ -621,7 +621,7 @@ void test_charge_current_0x191() {
     // Not charging yet: 0x191 must NOT touch the charge metrics.
     {
         auto* v = make_vehicle();
-        v->IncomingFrameCan3(&charge_frame);
+        v->IncomingFrameCan2(&charge_frame);
         CHECK(near(StandardMetrics.ms_v_bat_current->AsFloat(), -20.0f), "0x191 bat_current -20 A");
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 0.0f),
               "charge_current stays 0 A when not charging");
@@ -637,7 +637,7 @@ void test_charge_current_0x191() {
         auto on = make_frame(0x594, {0x00, 0xF0, 0x21, 0xA3, 0x06, 0x34, 0x30, 0x0D});
         v->IncomingFrameCan3(&on);
         CHECK(StandardMetrics.ms_v_charge_inprogress->AsBool(), "0x594 sets charge in progress");
-        v->IncomingFrameCan3(&charge_frame);
+        v->IncomingFrameCan2(&charge_frame);
         CHECK(near(StandardMetrics.ms_v_charge_current->AsFloat(), 20.0f),
               "charge_current +20 A while charging");
         CHECK(near(StandardMetrics.ms_v_charge_power->AsFloat(), 6.4f),
@@ -656,11 +656,8 @@ void test_charge_current_0x191() {
 }
 
 // ---------------------------------------------------------------------------
-// FCAN 0x191 while KCAN is awake. On some e-Golfs 0x191 exists only on FCAN (can2), never on
-// KCAN (can3): while KCAN is awake but has not delivered a 0x191 within VWEGOLF_BUS_TIMEOUT_SECS,
-// the FCAN 0x191 drives v.b.current / voltage / power (and v.c.current / power while 0x594 on KCAN
-// says charging). Once KCAN delivers a 0x191, the FCAN one changes nothing. Every other FCAN frame
-// stays ignored while KCAN is awake.
+// 0x191 always comes from FCAN (can2), also while KCAN (can3) is awake: some e-Golfs send it only
+// there. A 0x191 on KCAN is ignored. Every other FCAN frame stays ignored while KCAN is awake.
 // ---------------------------------------------------------------------------
 void test_fcan_191_kcan_awake() {
     printf("\ntest_fcan_191_kcan_awake\n");
@@ -673,7 +670,6 @@ void test_fcan_191_kcan_awake() {
     const CAN_frame_t chg_on = make_frame(0x594, {0x00, 0xF0, 0x21, 0xA3, 0x06, 0x34, 0x30, 0x0D});
     // Any other KCAN frame keeps KCAN awake (0x3C0, terminal 15 off, as in test_car_state).
     const CAN_frame_t kcan_other = make_frame(0x3C0, {0x00, 0x00, 0x00, 0x00});
-    auto tick = [](OvmsVehicleVWeGolf* v) { static_cast<OvmsVehicle*>(v)->Ticker1(1); };
     auto kcan = [](OvmsVehicleVWeGolf* v, const CAN_frame_t& f) {
         CAN_frame_t x = f; v->IncomingFrameCan3(&x);
     };
@@ -681,14 +677,13 @@ void test_fcan_191_kcan_awake() {
         CAN_frame_t x = f; v->IncomingFrameCan2(&x);
     };
 
-    // KCAN awake (other frames arriving) and no KCAN 0x191 within the bus timeout
-    // (fresh module: none seen yet) — an FCAN 0x191 updates the battery metrics.
+    // KCAN awake (other frames arriving): an FCAN 0x191 updates the battery metrics.
     {
         auto* v = make_vehicle();
         kcan(v, kcan_other);  // KCAN awake
         fcan(v, f191);
         CHECK(near(StandardMetrics.ms_v_bat_current->AsFloat(), -20.0f),
-              "KCAN awake, no KCAN 0x191: FCAN 0x191 -> bat_current -20 A");
+              "KCAN awake: FCAN 0x191 -> bat_current -20 A");
         CHECK(near(StandardMetrics.ms_v_bat_voltage->AsFloat(), 320.0f),
               "FCAN 0x191 -> bat_voltage 320 V");
         CHECK(near(StandardMetrics.ms_v_bat_power->AsFloat(), -6.4f),
@@ -701,8 +696,7 @@ void test_fcan_191_kcan_awake() {
     }
 
     // Same as above, and 0x594 on KCAN says charging — the FCAN 0x191 also updates the charge
-    // metrics, with the same values and signs as the same frame on KCAN (see
-    // test_charge_current_0x191: +20 A / +6.4 kW).
+    // metrics (values and signs as in test_charge_current_0x191: +20 A / +6.4 kW).
     {
         auto* v = make_vehicle();
         kcan(v, chg_on);  // charging flag from KCAN, KCAN awake
@@ -715,42 +709,37 @@ void test_fcan_191_kcan_awake() {
         delete v;
     }
 
-    // KCAN delivered a 0x191 within the last VWEGOLF_BUS_TIMEOUT_SECS seconds —
-    // an FCAN 0x191 changes no metric (write counts prove nothing was decoded).
+    // On a car that has 0x191 on both buses, only the FCAN one counts: a KCAN 0x191 writes nothing,
+    // before or after an FCAN one, and does not hold the FCAN one back.
     {
         auto* v = make_vehicle();
-        kcan(v, f191);  // KCAN 0x191: bat_current -20 A, counter reset
-        CHECK(near(StandardMetrics.ms_v_bat_current->AsFloat(), -20.0f), "KCAN 0x191 -> -20 A");
-        int w = g_metrics.write_count("ms_v_bat_current");
+        auto writes = [] { return g_metrics.write_count("ms_v_bat_current"); };
+        int w = writes();
+        kcan(v, f191);
+        CHECK(writes() == w, "KCAN 0x191 changes no metric");
         fcan(v, f191);
-        CHECK(g_metrics.write_count("ms_v_bat_current") == w,
-              "KCAN 0x191 fresh: FCAN 0x191 changes no metric");
-        // Still within the timeout 9 s later (other KCAN frames keep the bus awake):
-        for (int i = 0; i < VWEGOLF_BUS_TIMEOUT_SECS - 1; i++) { kcan(v, kcan_other); tick(v); }
-        w = g_metrics.write_count("ms_v_bat_current");
-        fcan(v, f191);
-        CHECK(g_metrics.write_count("ms_v_bat_current") == w,
-              "9 s after the KCAN 0x191: FCAN 0x191 still changes no metric");
+        CHECK(writes() == w + 1, "FCAN 0x191 right after a KCAN one is used");
+        kcan(v, f191);
+        CHECK(writes() == w + 1, "KCAN 0x191 after an FCAN one changes no metric");
         delete v;
     }
 
-    // KCAN stays awake but delivers no 0x191 for VWEGOLF_BUS_TIMEOUT_SECS seconds —
-    // FCAN 0x191 is used again (takeover). When KCAN delivers a 0x191 again, the case above
-    // applies again.
+    // An ignored KCAN 0x191 is still KCAN activity: it ends the FCAN fallback for the other frames.
+    {
+        auto* v = make_vehicle();  // KCAN silent since boot
+        kcan(v, f191);
+        fcan(v, chg_on);
+        CHECK(!StandardMetrics.ms_v_charge_inprogress->AsBool(),
+              "KCAN 0x191 counts as KCAN awake: FCAN 0x594 ignored");
+        delete v;
+    }
+
+    // KCAN silent: FCAN 0x191 is used too.
     {
         auto* v = make_vehicle();
-        kcan(v, f191);  // KCAN 0x191 at t=0
-        // The bus timeout of KCAN awake with other frames only (no 0x191 among them).
-        for (int i = 0; i < VWEGOLF_BUS_TIMEOUT_SECS; i++) { kcan(v, kcan_other); tick(v); }
-        int w = g_metrics.write_count("ms_v_bat_current");
         fcan(v, f191);
-        CHECK(g_metrics.write_count("ms_v_bat_current") == w + 1,
-              "no KCAN 0x191 for the timeout: FCAN 0x191 used again (takeover)");
-        kcan(v, f191);  // KCAN delivers 0x191 again
-        w = g_metrics.write_count("ms_v_bat_current");
-        fcan(v, f191);
-        CHECK(g_metrics.write_count("ms_v_bat_current") == w,
-              "KCAN 0x191 again: FCAN 0x191 changes no metric");
+        CHECK(near(StandardMetrics.ms_v_bat_current->AsFloat(), -20.0f),
+              "KCAN silent: FCAN 0x191 -> bat_current -20 A");
         delete v;
     }
 }
