@@ -39,8 +39,9 @@ static const char *TAG = "SIM7670";
 #include "ovms_events.h"
 #include "simcom_powering.h"
 
-const char model[] = "A7670";
-const char name[] = "Experimental support for SIMCOM A7670E";
+const char model_a76[] = "A7670";
+const char model_sim[] = "SIM7670";
+const char name[] = "Experimental support for SIMCOM A7670E/SIM7670";
 
 simcom7670* MySimcom7670 = NULL;
 
@@ -53,8 +54,11 @@ class simcom7670Init
 
 simcom7670Init::simcom7670Init()
   {
-  ESP_LOGI(TAG, "Registering Simcom A7670E modem driver (4660)");
-  MyCellularModemFactory.RegisterCellularModemDriver<simcom7670>(model,name);
+  ESP_LOGI(TAG, "Registering Simcom A7670E/SIM7670 modem driver (4660)");
+  MyCellularModemFactory.RegisterCellularModemDriver<simcom7670>(model_a76,name);
+  // SIM7670x modems (e.g. SIM7670G-MNGV) report their model in AT+CGMM as
+  // "SIM7670G-…", so register the same driver under the SIM7670 key as well:
+  MyCellularModemFactory.RegisterCellularModemDriver<simcom7670>(model_sim,name);
   }
 
 simcom7670::simcom7670()
