@@ -79,6 +79,10 @@ typedef enum {
 #define PROFILE0_WRITEREAD 6
 #define PROFILE0_SWITCH 7
 
+// after the last switch attempt, wait for this many further intervals for the car to respond
+#define PROFILE0_MAX_REWAKE 2
+#define PROFILE0_SWITCH_GRACE 3
+
 // keys that control behavior of profile0 state machine
 #define P0_KEY_NOP 0
 #define P0_KEY_READ 1
@@ -233,6 +237,10 @@ public:
   bool IsT26Ready() {
     return (m_can3 != NULL);
   }
+  // The bus may be registered but not running, i.e. stopped or failed to start:
+  bool IsT26Running() {
+    return (m_can3 != NULL && m_can3->GetPowerMode() == On);
+  }
 
   bool IsChargeModeAC() {
     return m_chg_type == CHGTYPE_AC;
@@ -326,6 +334,16 @@ public:
   void CCTempSet(int temperature);
   static void Profile0RetryTimer(TimerHandle_t timer);
   void Profile0RetryCallBack();
+  void Profile0Request(int key, int val, bool charge=false);
+  void Profile0Start(int key, int val, bool charge);
+  void Profile0StartPending();
+  bool Profile0HasPending();
+  bool Profile0ClimateRequested(bool on);
+  int p0_stalled_cnt = 0;               // seconds a request has been running without the retry timer
+  int profile0_rewoken = 0;             // number of times the bus has been woken again during the running request
+  bool Profile0CheckSwitch();
+  void Profile0Done();
+  void Profile0Fail();
   void WakeupT26();
   void WakeupT26Stage2();
   void WakeupT26Stage3();
@@ -396,7 +414,16 @@ public:
   uint8_t lever;
   uint8_t lever0_cnt;
   bool p_problem;
-  bool chargestartstop;
+  bool chargestartstop;                 // running PROFILE0_SWITCH request is for charge (true) / climate control (false)
+
+  // profile0 requests waiting for the running request to finish (-1 = none):
+  int p0_pending_climit = -1;
+  int p0_pending_cc_temp = -1;
+  int p0_pending_charge = -1;
+  int p0_pending_climate = -1;
+
+  bool climate_retry_failed = false;    // scheduled climate start failure has been notified
+  int cc_ended_cnt = 0;                 // seconds since car turned off climate control by itself
   
 private:
   RemoteCommand vweup_remote_command; // command to send, see RemoteCommandTimer()
