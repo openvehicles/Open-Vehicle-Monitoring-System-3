@@ -235,20 +235,37 @@ void test_wakeup_session() {
     delete v;
 }
 
-void test_wakeup_lock_request_rides_5a7() {
-    printf("\ntest_wakeup_lock_request_rides_5a7\n");
-    // Unchanged behaviour: a pending lock request goes out once in the next 0x5A7 frame.
+void test_wakeup_request_rides_5a7() {
+    printf("\ntest_wakeup_request_rides_5a7\n");
+    // A pending request (here: horn) goes out once in the next 0x5A7 frame.
     auto* v = make_vehicle();
     wake_answered(v);
-    v->CommandLock("1234");
+    v->CommandHorn();
     v->m_can3->tx_log.clear();
     tick(v);
     auto h = frames_5a7(v->m_can3);
-    CHECK(h.size() == 1 && h[0].data[6] == 0x02, "lock flag in byte 6 of the next 0x5A7");
+    CHECK(h.size() == 1 && h[0].data[6] == 0x01, "horn flag in byte 6 of the next 0x5A7");
     v->m_can3->tx_log.clear();
     tick(v);
     h = frames_5a7(v->m_can3);
     CHECK(h.size() == 1 && h[0].data[6] == 0x00, "sent once, then all zero again");
+    delete v;
+}
+
+void test_lock_unlock_not_implemented() {
+    printf("\ntest_lock_unlock_not_implemented\n");
+    // The car ignores lock / unlock requests without a signature: not available, and nothing is sent.
+    auto* v = make_vehicle();
+    wake_answered(v);
+    v->m_can3->tx_log.clear();
+    CHECK(v->CommandLock("1234") == NotImplemented, "lock: not implemented");
+    CHECK(v->CommandUnlock("1234") == NotImplemented, "unlock: not implemented");
+    CHECK(v->m_can3->tx_log.empty(), "nothing sent by the commands");
+    tick(v);
+    auto h = frames_5a7(v->m_can3);
+    bool zero = h.size() == 1;
+    for (auto& r : h) for (int i = 0; i < 8; i++) if (r.data[i]) zero = false;
+    CHECK(zero, "next 0x5A7 all zero");
     delete v;
 }
 
@@ -346,7 +363,8 @@ void test_wake_all() {
     test_batctrl_nm_reasons();
     test_batctrl_nm_release();
     test_wakeup_session();
-    test_wakeup_lock_request_rides_5a7();
+    test_wakeup_request_rides_5a7();
+    test_lock_unlock_not_implemented();
     test_wakeup_no_answer();
     test_wakeup_reset_fails();
     test_wakeup_bus_already_awake();

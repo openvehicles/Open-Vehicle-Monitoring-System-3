@@ -38,6 +38,11 @@ Open Vehicle Monitor System v3 - Change log
     [xsq] 12v.chg.threshold           -- 12V charging detection & ADC calibration voltage threshold (12.70–14.30 V, default: 13.10 V)
 - VW e-Golf: v.b.energy.used and v.b.energy.recd are no longer set. They were read from 0x2AF bytes 4-7,
     which the car leaves at 0. The v.b.energy.*.total metrics are not affected.
+- VW e-Golf: lock and unlock now report that they are not available (they reported success, but the car
+    did not react). The command to fold the mirrors is removed: there is no evidence that the car
+    supports it.
+  Removed command:
+    xvg fold_mirrors
 - VW e-Golf: remote climate, charge start / stop and charge current commands run one at a time. A
     command sent while another is still running is refused with an alert on xvg.climate /
     xvg.charge ("... refused: a Climate command is still running — try again shortly") instead of
