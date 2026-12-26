@@ -240,7 +240,7 @@ esp_err_t mcp2515::WriteRegAndVerify( uint8_t reg, uint8_t value, uint8_t read_b
     timeout += 10;
     } while ( (rcvbuf[0] != value) && (timeout < MCP2515_TIMEOUT) );
 
-  if (timeout >= MCP2515_TIMEOUT)
+  if (rcvbuf[0] != value)
     {
     ESP_LOGE(TAG, "%s: Could not set register (0x%02x to val 0x%02x)", this->GetName(), reg, value);
     return ESP_FAIL;
@@ -428,9 +428,9 @@ esp_err_t mcp2515::ChangeMode( uint8_t mode )
 
     } while ( ((rcvbuf[0] & CANCTRL_MODE) != mode) && (timeout < MCP2515_TIMEOUT) );
 
-  if (timeout >= MCP2515_TIMEOUT)
+  if ((rcvbuf[0] & CANCTRL_MODE) != mode)
     {
-    ESP_LOGE(TAG, "%s: Could not change mode to 0x%02x", this->GetName(), mode);
+    ESP_LOGE(TAG, "%s: Could not change mode to 0x%02x (CANSTAT 0x%02x)", this->GetName(), mode, rcvbuf[0]);
     return ESP_FAIL;
     }
 
@@ -535,6 +535,9 @@ esp_err_t mcp2515::EnableRXFilter(bool enable)
  *   cfg.mask[0].b.sid = 0x7ff;
  * 
  * Att: filter bits become relevant by setting the corresponding mask bit to 1.
+ *
+ * Att: if a mode change fails, the bus is restarted by BusTicker10(). As any (re)start,
+ * this clears the filter, so it needs to be set again (e.g. on event "power.canX.on").
  */
 esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   {
@@ -547,6 +550,9 @@ esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   uint8_t prev_mode = m_canctrl_mode;
   if (prev_mode != CANCTRL_MODE_CONFIG && ChangeMode(CANCTRL_MODE_CONFIG) != ESP_OK)
     {
+    // The request is still pending, so the controller may enter config mode later on
+    // and stay there. Mark the bus as not running to let BusTicker10() restart it:
+    pcp::SetPowerMode(Off);
     return ESP_FAIL;
     }
 
@@ -579,6 +585,8 @@ esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   // Exit config mode
   if (prev_mode != CANCTRL_MODE_CONFIG && ChangeMode(prev_mode) != ESP_OK)
     {
+    // The controller is stuck in config mode, let BusTicker10() restart the bus:
+    pcp::SetPowerMode(Off);
     return ESP_FAIL;
     }
 
@@ -1060,7 +1068,8 @@ void mcp2515::TxCallback(CAN_frame_t* p_frame, bool success)
 
 /**
  * BusTicker10: retry failed controller starts
- *  Stop() sets the mode to "off", so a bus with a mode but without power has failed to start.
+ *  Stop() sets the mode to "off", so a bus with a mode but without power has failed to start
+ *  (or to resume after a filter change, see SetAcceptanceFilter()).
  *  Start() may currently be running in another task, so only act on the second tick.
  */
 void mcp2515::BusTicker10(std::string event, void* data)
