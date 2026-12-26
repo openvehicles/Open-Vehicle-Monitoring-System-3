@@ -402,15 +402,7 @@ Command                           Function
                                   the car awake for 10 s (a wake session).
 ``xvg offline``                   End the wake session immediately. This also cancels a climate, charge, window
                                   heating, profile or timer command that is in progress.
-``xvg fold_mirrors``              Send a request to fold in the mirrors (cars with electric folding mirrors).
-                                  Not tested. See the notes below.
 ================================= ===========================================================================
-
-Notes for ``xvg fold_mirrors``:
-
-* OVMS sends the request only during a wake session. ``wakeup`` starts a wake session only if the car is asleep.
-* If no wake session operates, OVMS keeps the request until the next wake session.
-* OVMS does not send the request while the telematics unit of the car (OCU) is active.
 
 ---------
 Web Pages
