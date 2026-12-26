@@ -34,6 +34,7 @@ static const char *TAG = "mcp2515";
 #include <string.h>
 #include "mcp2515.h"
 #include "mcp2515_regdef.h"
+#include "metrics_standard.h"
 #include "soc/gpio_struct.h"
 #include "driver/gpio.h"
 #include "esp_intr_alloc.h"
@@ -239,7 +240,7 @@ esp_err_t mcp2515::WriteRegAndVerify( uint8_t reg, uint8_t value, uint8_t read_b
     timeout += 10;
     } while ( (rcvbuf[0] != value) && (timeout < MCP2515_TIMEOUT) );
 
-  if (timeout >= MCP2515_TIMEOUT)
+  if (rcvbuf[0] != value)
     {
     ESP_LOGE(TAG, "%s: Could not set register (0x%02x to val 0x%02x)", this->GetName(), reg, value);
     return ESP_FAIL;
@@ -263,10 +264,34 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
     }
 
   canbus::Start(mode, speed);
-  uint8_t buf[16];
 
   m_mode = mode;
   m_speed = speed;
+  m_start_retry_ticker = 0;
+
+  // The controller occasionally fails to enter the requested mode, a second attempt normally succeeds.
+  // If this fails as well, BusTicker10() will retry.
+  if (StartController() == ESP_OK)
+    return ESP_OK;
+  ESP_LOGW(TAG, "%s: Start failed, retrying", this->GetName());
+  return StartController();
+  }
+
+
+/**
+ * StartController: configure & start the controller for the current mode & speed
+ *  The power mode is only set to "On" on success.
+ */
+esp_err_t mcp2515::StartController()
+  {
+  uint8_t buf[16];
+
+  // Reject writes until the controller is running (normally already done by Stop()):
+  pcp::SetPowerMode(Off);
+
+  // Discard frames left in the TX queue: the queue is only processed after a frame has been transmitted,
+  // but Write() appends to a non-empty queue, so old frames would block the transmission forever.
+  xQueueReset(m_txqueue);
 
   // RESET commmand
   m_spibus->spi_cmd(m_spi, buf, 0, 1, CMD_RESET);
@@ -283,7 +308,7 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
   // Disable filter checking and enable buffer 1 rollover
   EnableRXFilter(false);
   
-  SetTransceiverMode(mode);
+  SetTransceiverMode(m_mode);
 
   // Bus speed
   uint8_t cnf1 = 0;
@@ -363,6 +388,9 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
     {
     ESP_LOGI(TAG, "%s: Started, SetPowerMode on", this->GetName());
     }
+  // Clear the TX queue again: a task waiting for space in the full queue has been released
+  // by the first reset and may have added its frame meanwhile.
+  xQueueReset(m_txqueue);
   pcp::SetPowerMode(On);
 
   // Safety net: unconditionally re-arm the GPIO level interrupt on every (re)start.
@@ -400,9 +428,9 @@ esp_err_t mcp2515::ChangeMode( uint8_t mode )
 
     } while ( ((rcvbuf[0] & CANCTRL_MODE) != mode) && (timeout < MCP2515_TIMEOUT) );
 
-  if (timeout >= MCP2515_TIMEOUT)
+  if ((rcvbuf[0] & CANCTRL_MODE) != mode)
     {
-    ESP_LOGE(TAG, "%s: Could not change mode to 0x%02x", this->GetName(), mode);
+    ESP_LOGE(TAG, "%s: Could not change mode to 0x%02x (CANSTAT 0x%02x)", this->GetName(), mode, rcvbuf[0]);
     return ESP_FAIL;
     }
 
@@ -507,6 +535,9 @@ esp_err_t mcp2515::EnableRXFilter(bool enable)
  *   cfg.mask[0].b.sid = 0x7ff;
  * 
  * Att: filter bits become relevant by setting the corresponding mask bit to 1.
+ *
+ * Att: if a mode change fails, the bus is restarted by BusTicker10(). As any (re)start,
+ * this clears the filter, so it needs to be set again (e.g. on event "power.canX.on").
  */
 esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   {
@@ -519,6 +550,9 @@ esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   uint8_t prev_mode = m_canctrl_mode;
   if (prev_mode != CANCTRL_MODE_CONFIG && ChangeMode(CANCTRL_MODE_CONFIG) != ESP_OK)
     {
+    // The request is still pending, so the controller may enter config mode later on
+    // and stay there. Mark the bus as not running to let BusTicker10() restart it:
+    pcp::SetPowerMode(Off);
     return ESP_FAIL;
     }
 
@@ -551,6 +585,8 @@ esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   // Exit config mode
   if (prev_mode != CANCTRL_MODE_CONFIG && ChangeMode(prev_mode) != ESP_OK)
     {
+    // The controller is stuck in config mode, let BusTicker10() restart the bus:
+    pcp::SetPowerMode(Off);
     return ESP_FAIL;
     }
 
@@ -714,7 +750,8 @@ esp_err_t mcp2515::Write(const CAN_frame_t* p_frame, TickType_t maxqueuewait /*=
   {
   OvmsMutexLock lock(&m_write_mutex);
 
-  if (m_mode != CAN_MODE_ACTIVE)
+  // Note: m_mode is set before the controller has been started, so also check the power mode
+  if (m_powermode != On || m_mode != CAN_MODE_ACTIVE)
     {
     ESP_LOGW(TAG,"Cannot write %s when not in ACTIVE mode",m_name);
     return ESP_FAIL;
@@ -1026,6 +1063,34 @@ void mcp2515::TxCallback(CAN_frame_t* p_frame, bool success)
         }
       }
     }
+  }
+
+
+/**
+ * BusTicker10: retry failed controller starts
+ *  Stop() sets the mode to "off", so a bus with a mode but without power has failed to start
+ *  (or to resume after a filter change, see SetAcceptanceFilter()).
+ *  Start() may currently be running in another task, so only act on the second tick.
+ */
+void mcp2515::BusTicker10(std::string event, void* data)
+  {
+  if (!m_hw_present || m_mode == CAN_MODE_OFF || m_powermode != Off)
+    {
+    m_start_retry_ticker = 0;
+    }
+  else
+    {
+    // Retry every 10 seconds for the first minute, then once per minute:
+    m_start_retry_ticker++;
+    if (m_start_retry_ticker >= 2 && (m_start_retry_ticker <= 7 || m_start_retry_ticker % 6 == 0))
+      {
+      esp_err_t res = StartController();
+      ESP_LOGW(TAG, "%s: Bus is not running, restart %s", this->GetName(), (res == ESP_OK) ? "successful" : "failed");
+      // Restart the RX stall detection, frames arriving right now are not a stall:
+      m_rxstall_since = monotonictime;
+      }
+    }
+  canbus::BusTicker10(event, data);
   }
 
 
