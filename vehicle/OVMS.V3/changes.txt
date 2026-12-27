@@ -31,6 +31,9 @@ Open Vehicle Monitor System v3 - Change log
     server.v2.app.disconnected       -- no remote V2 apps are currently connected
 - Nissan Leaf: car on is detected from the ready lamp (0x50d byte 2 bits 7-6) for every model year.
 - Nissan Leaf ZE1: car on is detected from the ready lamp.
+- VW e-Up: "wakeup" and "charge stop" now report failures. Failures of scheduled climate starts are only
+    notified once. The command to turn climate control off is no longer rejected with SOC below 20%
+    on battery.
 - smart EQ: replaced hardcoded 13.1 V threshold for 12V charging detection and ADC calibration
     with config `[xsq] 12v.chg.threshold` (float, default: 13.10 V), configurable via sliders
     in the ADC (`/xsq/adc`) and Trickle Charge (`/xsq/trickle`) web UI pages.

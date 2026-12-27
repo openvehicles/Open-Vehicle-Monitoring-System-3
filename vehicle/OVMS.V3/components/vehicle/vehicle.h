@@ -367,6 +367,7 @@ class OvmsVehicle : public InternalRamAllocated
     int m_precondition_last_triggered_min;    // Last minute schedule was triggered (0-59, -1=never)
     bool m_climate_restart;                   // Climate duration restart
     int m_climate_restart_ticker;             // Ticker to suppress repeated climate starts
+    bool m_climate_retry = false;             // Set by CommandClimateControl() on temporary failures: keep retrying schedule
 
     float m_drive_startsoc;                 // SOC at drive start (vehicle.on)
     float m_drive_startrange;               // Range estimation at drive start (vehicle.on)

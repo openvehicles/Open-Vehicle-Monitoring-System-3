@@ -206,6 +206,12 @@ void OvmsVehicleVWeUp::T26Init()
   lever0_cnt = 0;
   p_problem = false;
   chargestartstop = false;
+  p0_pending_climit = -1;
+  p0_pending_cc_temp = -1;
+  p0_pending_charge = -1;
+  p0_pending_climate = -1;
+  climate_retry_failed = false;
+  cc_ended_cnt = 0;
 
   StdMetrics.ms_v_env_locked->SetValue(true);
   StdMetrics.ms_v_env_headlights->SetValue(false);
@@ -271,6 +277,36 @@ void OvmsVehicleVWeUp::T26Ticker1(uint32_t ticker)
     t26_12v_wait_off--;
   }
   t26_12v_boost_last_cnt = t26_12v_boost_cnt;
+
+  // Fallback to start waiting profile0 requests, or to continue a request if the retry timer got lost:
+  if ((profile0_state != PROFILE0_IDLE || Profile0HasPending()) && !xTimerIsTimerActive(profile0_timer)) {
+    if (profile0_state == PROFILE0_IDLE || ++p0_stalled_cnt >= 5) {
+      if (profile0_state != PROFILE0_IDLE)
+        ESP_LOGW(TAG, "T26: Profile0 request stalled in state %d, continuing", profile0_state);
+      p0_stalled_cnt = 0;
+      xTimerStart(profile0_timer, 0);
+    }
+  }
+  else {
+    p0_stalled_cnt = 0;
+  }
+
+  // Scheduled climate control finished: re-enable failure notification
+  if (!m_climate_restart) {
+    climate_retry_failed = false;
+  }
+
+  // Car turned off climate control by itself? If so, let the OCU go to sleep
+  if (vweup_cc_on && !StdMetrics.ms_v_env_hvac->AsBool() && profile0_state == PROFILE0_IDLE) {
+    if (++cc_ended_cnt >= 30) {
+      ESP_LOGI(TAG, "T26: Climatecontrol has been turned off by the car");
+      vweup_cc_on = false;
+      cc_ended_cnt = 0;
+    }
+  }
+  else {
+    cc_ended_cnt = 0;
+  }
 }
 
 // Takes care of setting all the state appropriate when the car is on
@@ -643,11 +679,11 @@ void OvmsVehicleVWeUp::IncomingFrameCan3(CAN_frame_t *p_frame)
       break;
 
     case 0x69C:
-      if (!ocu_response) {
+      if (!ocu_response && (ocu_awake || t26_ring_awake || profile0_state >= PROFILE0_WAKE)) { // ignore late frames after bus sleep
         ESP_LOGD(TAG, "T26: 69C received, switching ocu_response to true");
         ocu_response = true;
       }
-      if((d[0] == 0x80 || d[0] == 0x90 || d[0] == 0xA0 || d[0] == 0xB0) && d[4]== 0x27 && !profile0_recv) // channel ID in d[4] needs to match the one from request
+      if((d[0] == 0x80 || d[0] == 0x90 || d[0] == 0xA0 || d[0] == 0xB0) && d[4]== 0x27 && !profile0_recv && profile0_state >= PROFILE0_REQUEST) // channel ID in d[4] needs to match the one from request
       {
         profile0_chan = (d[0] & 0x7F) >> 4;
         ESP_LOGD(TAG, "T26: profile0 message, header %02x -> channel %d", d[0], profile0_chan);
@@ -717,14 +753,21 @@ void OvmsVehicleVWeUp::SendCommand(RemoteCommand command)
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandWakeup()
 {
   ESP_LOGD(TAG, "T26: CommandWakeup called in state %d (key %d, val %d, mode %d, current %d, temp %d, recv %d)", profile0_state, profile0_key, profile0_val, profile0_mode, profile0_charge_current, profile0_cc_temp, profile0_recv);
-  if (HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
+  if (HasNoT26() || !IsT26Running() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: CommandWakeup failed: T26 not ready / no write access!");
     return Fail;
   }
-  profile0_key = P0_KEY_NOP;
+  if (profile0_state >= PROFILE0_REQUEST) {
+    ESP_LOGD(TAG, "T26: CommandWakeup: already communicating");
+    return Success;
+  }
+  wakeup_success = false;
   xSemaphoreTake(xWakeSemaphore, 0);
-  ESP_LOGD(TAG, "T26: CommandWakeup calling WakeupT26");
-  WakeupT26();
+  if (profile0_state == PROFILE0_IDLE) { // else wait for the running wakeup
+    profile0_key = P0_KEY_NOP;
+    ESP_LOGD(TAG, "T26: CommandWakeup calling WakeupT26");
+    WakeupT26();
+  }
   if (xSemaphoreTake(xWakeSemaphore, pdMS_TO_TICKS(2*profile0_retries*profile0_delay)))
   {
     ESP_LOGD(TAG, "T26: CommandWakeup wait for success over");
@@ -756,7 +799,8 @@ void OvmsVehicleVWeUp::WakeupT26()
     return;
   }
   memset(profile0_cntr, 0, sizeof(profile0_cntr));
-  WakeupT26Stage2();  
+  profile0_rewoken = 0;
+  WakeupT26Stage2();
 }
 
 void OvmsVehicleVWeUp::WakeupT26Stage2()
@@ -843,7 +887,7 @@ void OvmsVehicleVWeUp::WakeupT26Stage3()
       xTimerStart(profile0_timer, 0);
     }
   else
-    profile0_state = PROFILE0_IDLE;
+    Profile0Done();
   if (xWakeSemaphore != NULL) {
     wakeup_success = true;
     xSemaphoreGive(xWakeSemaphore);
@@ -954,31 +998,28 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandDeactivateValet(const ch
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandStartCharge()
 {
   ESP_LOGD(TAG, "T26: CommandStartCharge called");
-  if (HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
+  if (HasNoT26() || !IsT26Running() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: CommandStartCharge failed: T26 not ready / no write access!");
-    chargestartstop = false;
     return Fail;
   }
   else if (StdMetrics.ms_v_charge_inprogress->AsBool()) {
     ESP_LOGE(TAG, "Vehicle is already charging!");
-    chargestartstop = false;
     return Fail;
   }
   else if (!StdMetrics.ms_v_door_chargeport->AsBool()) {
     ESP_LOGE(TAG, "T26: Vehicle is not plugged!");
     if (xChargeSemaphore != NULL)
       xSemaphoreGive(xChargeSemaphore);
-    chargestartstop = false;
     return Fail;
   }
   else if (p_problem) {
     ESP_LOGE(TAG, "T26: invalid selector lever value, can't start charge! Microswitch possibly defective?");
     MyNotify.NotifyStringf("alert", "Drive Mode Selector", "Invalid selector lever value, can't start charge! Microswitch possibly defective?");
     p_problem = false;
-    chargestartstop = false;
     return Fail;
   }
   fakestop = false; // reset possible workaround charge stop
+  charge_timeout = false;
   xSemaphoreTake(xChargeSemaphore, 0);
   StartStopChargeT26(true);
   if (xSemaphoreTake(xChargeSemaphore, pdMS_TO_TICKS(3*profile0_retries*profile0_delay)))
@@ -990,7 +1031,6 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandStartCharge()
       return Fail;
     }
     else {
-      chargestartstop = false;
       return Success;
     }
   }
@@ -998,7 +1038,6 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandStartCharge()
   {
     ESP_LOGE(TAG, "T26: timeout waiting for CommandStartCharge to finish!");
     xSemaphoreGive(xChargeSemaphore);
-    chargestartstop = false;
     return Fail;
   }
 }
@@ -1006,36 +1045,36 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandStartCharge()
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandStopCharge()
 {
   ESP_LOGD(TAG, "T26: CommandStopCharge called");
-  if (HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
+  if (HasNoT26() || !IsT26Running() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: CommandStopCharge failed: T26 not ready / no write access!");
-    chargestartstop = false;
     return Fail;
   }
   else if (!StdMetrics.ms_v_charge_inprogress->AsBool()) {
     ESP_LOGE(TAG, "Vehicle is not charging!");
-    chargestartstop = false;
     return Fail;
   }
   else if (StdMetrics.ms_v_env_on->AsBool() && !chg_workaround) {
     ESP_LOGE(TAG, "Vehicle is on, can't stop charge without workaround!");
     MyNotify.NotifyStringf("alert", "Charge control", "Vehicle is on, can't stop charge without workaround!");
-    chargestartstop = false;
     return Fail;
   }
+  charge_timeout = false;
   xSemaphoreTake(xChargeSemaphore, 0);
   StartStopChargeT26(false);
-  if (xSemaphoreTake(xChargeSemaphore, pdMS_TO_TICKS(2*profile0_retries*profile0_delay)))
+  if (xSemaphoreTake(xChargeSemaphore, pdMS_TO_TICKS(3*profile0_retries*profile0_delay)))
   {
     ESP_LOGD(TAG, "T26: CommandStopCharge wait for success over");
     xSemaphoreGive(xChargeSemaphore);
-    chargestartstop = false;
+    if (charge_timeout) {
+      charge_timeout = false;
+      return Fail;
+    }
     return Success;
   }
   else
   {
     ESP_LOGE(TAG, "T26: timeout waiting for CommandStopCharge to finish!");
     xSemaphoreGive(xChargeSemaphore);
-    chargestartstop = false;
     return Fail;
   }
 }
@@ -1062,6 +1101,7 @@ void OvmsVehicleVWeUp::RequestProfile0()
   comfBus = m_can3;
   if (!comfBus || HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: RequestProfile0 failed: T26 not ready / no write access!");
+    Profile0Fail();
     return;
   }
   uint8_t length = 8;
@@ -1074,6 +1114,9 @@ void OvmsVehicleVWeUp::RequestProfile0()
   data[5] = 0x00; // all parts
   data[6] = 0x00; // start from index 0
   data[7] = 0x01; // request one profile
+  // discard an incompletely received profile:
+  profile0_recv = false;
+  profile0_idx = 0;
   comfBus->WriteStandard(0x69E, length, data);
   ESP_LOGD(TAG, "T26: Starting profile0 request timer...");
   xTimerStart(profile0_timer, 0);
@@ -1090,8 +1133,7 @@ void OvmsVehicleVWeUp::ReadProfile0(uint8_t *data)
     ESP_LOGE(TAG, "T26: ReadProfile0: profile buffer overrun -> aborting profile processing");
     xTimerStop(profile0_timer, 0);
     profile0_recv = false;
-    profile0_state = PROFILE0_IDLE;
-    profile0_key = P0_KEY_NOP;
+    Profile0Fail();
     return;
   }
 
@@ -1143,8 +1185,6 @@ void OvmsVehicleVWeUp::ReadProfile0(uint8_t *data)
           ESP_LOGD(TAG, "T26: Profile0 key=0, print profile0");
           for (uint8_t i = 0; i < profile0_len; i+=8)
             ESP_LOGI(TAG, "T26: Profile0: %02x %02x %02x %02x %02x %02x %02x %02x", profile0[i+0], profile0[i+1], profile0[i+2], profile0[i+3],profile0[i+4], profile0[i+5], profile0[i+6], profile0[i+7]);
-          profile0_state = PROFILE0_IDLE;
-          ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
           if (t26_init) {
             auto lock = MyConfig.Lock();
             profile0_charge_current_old = (profile0_charge_current < 4)? climit_max : profile0_charge_current;
@@ -1155,6 +1195,7 @@ void OvmsVehicleVWeUp::ReadProfile0(uint8_t *data)
             MyConfig.SetParamValueBool("xvu", "cc_onbat", profile0_cc_onbat);
             t26_init = false;
           }
+          Profile0Done();
           return;
         case P0_KEY_SWITCH:
           if (profile0_mode == profile0_val) {
@@ -1193,17 +1234,25 @@ void OvmsVehicleVWeUp::ReadProfile0(uint8_t *data)
           ESP_LOGE(TAG, "T26: Profile0 write error: key=%d!", profile0_key);
       }
       if (value_match) {
-        if (profile0_key == P0_KEY_SWITCH){ // we have a switch request, so try to switch now
+        if (profile0_key == P0_KEY_SWITCH && !chargestartstop && profile0_activate &&
+            profile0_state != PROFILE0_SWITCH && p0_pending_climate == 0) {
+          // climate control has been turned off again before we sent the start command
+          ESP_LOGI(TAG, "T26: Climatecontrol start cancelled");
+          if (!StdMetrics.ms_v_env_hvac->AsBool()) { // else keep waiting "off" request
+            MyNotify.NotifyString("info", "Climatecontrol", "Remote climatecontrol start cancelled");
+            p0_pending_climate = -1;
+          }
+          Profile0Done();
+        }
+        else if (profile0_key == P0_KEY_SWITCH){ // we have a switch request, so try to switch now
           ESP_LOGI(TAG, "T26: Profile0 value matches setting, ready to activate");
           ActivateProfile0();
         }
         else {
           ESP_LOGI(TAG, "T26: Profile0 value matches setting, done!");
-          profile0_state = PROFILE0_IDLE;
-          ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-          profile0_key = P0_KEY_NOP;
-          if (xCurrentSemaphore != NULL)
+          if (profile0_key == P0_KEY_CLIMIT && xCurrentSemaphore != NULL)
             xSemaphoreGive(xCurrentSemaphore);
+          Profile0Done();
         }
       }
       else if (profile0_state == PROFILE0_READ) {
@@ -1217,9 +1266,7 @@ void OvmsVehicleVWeUp::ReadProfile0(uint8_t *data)
       }
       else {
         ESP_LOGD(TAG, "T26: ReadProfile0 this shouldn't happen! Stopping.");
-        profile0_state = PROFILE0_IDLE;
-        ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-        profile0_key = P0_KEY_NOP;
+        Profile0Fail();
       }
     }
     else
@@ -1227,13 +1274,7 @@ void OvmsVehicleVWeUp::ReadProfile0(uint8_t *data)
       if (profile0_cntr[0] >= profile0_retries) {
         ESP_LOGE(TAG, "T26: maximum retries for reading profile0 exceeded! Stopping request.");
         MyNotify.NotifyString("alert", "Profile0", "Failed to read profile0!");
-        profile0_state = PROFILE0_IDLE;
-        ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-        profile0_key = P0_KEY_NOP;
-        if (xCurrentSemaphore != NULL) {
-          ESP_LOGD(TAG, "releasing current semaphore...");
-          xSemaphoreGive(xCurrentSemaphore);
-        }
+        Profile0Fail();
       }
       else {
         ESP_LOGD(TAG, "T26: ReadProfile0 invalid data! Retrying... %d", profile0_cntr[0]);
@@ -1252,6 +1293,7 @@ void OvmsVehicleVWeUp::WriteProfile0()
   comfBus = m_can3;
   if (!comfBus || HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: WriteProfile0 failed: T26 not ready / no write access!");
+    Profile0Fail();
     return;
   }
   if (profile0_state != PROFILE0_WRITEREAD){
@@ -1321,154 +1363,320 @@ void OvmsVehicleVWeUp::Profile0RetryTimer(TimerHandle_t timer)
   vweup->QueueJob({ VWUJ_T26_Profile0Retry });
 }
 
+/**
+ * Profile0Request: start a profile0 request, or schedule it to be started after the running one.
+ *  key: P0_KEY_SWITCH (val = on/off, charge = charge or climate control) / P0_KEY_CLIMIT / P0_KEY_CC_TEMP
+ */
+void OvmsVehicleVWeUp::Profile0Request(int key, int val, bool charge /*=false*/)
+{
+  int *pending =
+    (key == P0_KEY_CLIMIT)  ? &p0_pending_climit :
+    (key == P0_KEY_CC_TEMP) ? &p0_pending_cc_temp :
+    (charge)                ? &p0_pending_charge : &p0_pending_climate;
+
+  if (profile0_state == PROFILE0_IDLE) {
+    *pending = -1;
+    Profile0Start(key, val, charge);
+    return;
+  }
+
+  bool running = (profile0_key == key) &&
+    ((key == P0_KEY_SWITCH) ? (chargestartstop == charge && profile0_activate == (bool)val) : (profile0_val == val));
+  if (running) {
+    ESP_LOGD(TAG, "T26: Profile0Request: key %d, val %d already running", key, val);
+    *pending = -1;
+  }
+  else {
+    ESP_LOGI(TAG, "T26: Profile0Request: key %d, val %d delayed, request %d running (state %d)", key, val, profile0_key, profile0_state);
+    *pending = val;
+  }
+}
+
+/**
+ * Profile0Start: start request, rest runs asynchronously after wakeup
+ */
+void OvmsVehicleVWeUp::Profile0Start(int key, int val, bool charge)
+{
+  if (key == P0_KEY_SWITCH) {
+    bool cc_onbat = MyConfig.GetParamValueBool("xvu", "cc_onbat");
+    chargestartstop = charge;
+    profile0_activate = val;
+    if (charge) {
+      profile0_val = cc_onbat ? 5 : 1;
+      if (val && StdMetrics.ms_v_env_hvac->AsBool()) profile0_val += 2;
+    }
+    else {
+      profile0_val = cc_onbat ? 6 : 2;
+      if (val && StdMetrics.ms_v_charge_inprogress->AsBool()) profile0_val += 1;
+    }
+  }
+  else {
+    profile0_val = val;
+  }
+  profile0_key = key;
+  ESP_LOGD(TAG, "T26: Profile0Start: key %d, val %d calling WakeupT26", profile0_key, profile0_val);
+  WakeupT26();
+}
+
+/**
+ * Profile0ClimateRequested: check if turning climate control on/off is running or waiting
+ */
+bool OvmsVehicleVWeUp::Profile0ClimateRequested(bool on)
+{
+  return p0_pending_climate == (int)on ||
+    (profile0_state != PROFILE0_IDLE && profile0_key == P0_KEY_SWITCH && !chargestartstop && profile0_activate == on);
+}
+
+bool OvmsVehicleVWeUp::Profile0HasPending()
+{
+  return p0_pending_climit >= 0 || p0_pending_cc_temp >= 0 || p0_pending_charge >= 0 || p0_pending_climate >= 0;
+}
+
+/**
+ * Profile0StartPending: start next waiting request, skip requests already fulfilled
+ */
+void OvmsVehicleVWeUp::Profile0StartPending()
+{
+  while (profile0_state == PROFILE0_IDLE && Profile0HasPending()) {
+    int val;
+    if ((val = p0_pending_climit) >= 0) {
+      p0_pending_climit = -1;
+      if (val != profile0_charge_current)
+        Profile0Start(P0_KEY_CLIMIT, val, false);
+      else if (xCurrentSemaphore != NULL)
+        xSemaphoreGive(xCurrentSemaphore);
+    }
+    else if ((val = p0_pending_cc_temp) >= 0) {
+      p0_pending_cc_temp = -1;
+      if (val != profile0_cc_temp)
+        Profile0Start(P0_KEY_CC_TEMP, val, false);
+    }
+    else if ((val = p0_pending_charge) >= 0) {
+      p0_pending_charge = -1;
+      if ((bool)val != StdMetrics.ms_v_charge_inprogress->AsBool())
+        Profile0Start(P0_KEY_SWITCH, val, true);
+      else if (xChargeSemaphore != NULL)
+        xSemaphoreGive(xChargeSemaphore);
+    }
+    else if ((val = p0_pending_climate) >= 0) {
+      p0_pending_climate = -1;
+      // always send "off", as the car may still be about to follow a previous "on"
+      if (!val || !StdMetrics.ms_v_env_hvac->AsBool())
+        Profile0Start(P0_KEY_SWITCH, val, false);
+    }
+  }
+}
+
+/**
+ * Profile0Done: finish running request
+ */
+void OvmsVehicleVWeUp::Profile0Done()
+{
+  // A response during a request doesn't tell the bus state after it has been told to sleep:
+  if (!ocu_awake && !t26_ring_awake)
+    ocu_response = false;
+  xTimerStop(profile0_timer, 0);
+  memset(profile0_cntr, 0, sizeof(profile0_cntr));
+  profile0_recv = false;
+  profile0_key = P0_KEY_NOP;
+  profile0_state = PROFILE0_IDLE;
+  ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
+  if (Profile0HasPending())
+    xTimerStart(profile0_timer, 0); // → Profile0RetryCallBack → Profile0StartPending
+}
+
+/**
+ * Profile0Fail: abort running request, inform user & waiting command
+ */
+void OvmsVehicleVWeUp::Profile0Fail()
+{
+  int key = profile0_key;
+
+  if (profile0_state < PROFILE0_WRITE) {
+    // no response from the car, so do a full wakeup on the next request:
+    ocu_response = false;
+  }
+  if (profile0_state <= PROFILE0_WAKE) {
+    wakeup_success = false;
+    if (xWakeSemaphore != NULL)
+      xSemaphoreGive(xWakeSemaphore);
+  }
+
+  if (key == P0_KEY_SWITCH && chargestartstop) {
+    charge_timeout = true;
+    if (xChargeSemaphore != NULL)
+      xSemaphoreGive(xChargeSemaphore);
+    MyNotify.NotifyStringf("alert", "Charge control", "Failed to %s charge!", (profile0_activate)? "start" : "stop");
+  }
+  else if (key == P0_KEY_SWITCH) {
+    if (profile0_activate && p0_pending_climate == 0) {
+      // Turned off again meanwhile, so the user doesn't expect a start. No need to turn off if the start wasn't sent.
+      ESP_LOGI(TAG, "T26: Climatecontrol start cancelled");
+      if (profile0_state != PROFILE0_SWITCH && !StdMetrics.ms_v_env_hvac->AsBool())
+        p0_pending_climate = -1;
+    }
+    // Climate control will be retried every 10 seconds by the scheduler, so only notify once:
+    else if (profile0_activate && m_climate_restart && climate_retry_failed) {
+      ESP_LOGW(TAG, "T26: Failed to start scheduled climate control, retrying");
+    }
+    else {
+      MyNotify.NotifyStringf("alert", "Climatecontrol", "Failed to %s remote climate control!", (profile0_activate)? "start" : "stop");
+      climate_retry_failed = profile0_activate && m_climate_restart;
+    }
+  }
+  else if (key == P0_KEY_CLIMIT) {
+    charge_timeout = true;
+    if (xCurrentSemaphore != NULL)
+      xSemaphoreGive(xCurrentSemaphore);
+    MyNotify.NotifyString("alert", "Charge control", "Failed to change charge current!");
+    MyConfig.SetParamValueInt("xvu", "chg_climit", profile0_charge_current_old);
+  }
+  else if (key == P0_KEY_CC_TEMP) {
+    MyNotify.NotifyString("alert", "Climatecontrol", "Failed to change remote climatecontrol temperature!");
+    MyConfig.SetParamValueInt("xvu", "cc_temp", profile0_cc_temp_old);
+  }
+
+  Profile0Done();
+}
+
+/**
+ * Profile0CheckSwitch: check if the car has followed our switch request
+ */
+bool OvmsVehicleVWeUp::Profile0CheckSwitch()
+{
+  if (chargestartstop) {
+    if (profile0_activate != StdMetrics.ms_v_charge_inprogress->AsBool())
+      return false;
+    ESP_LOGI(TAG, "T26: Profile0 charge successfully turned %s",(profile0_activate)? "ON" : "OFF");
+    if (profile0_activate) {
+      fakestop = false;
+      if (StdMetrics.ms_v_bat_soc->AsInt() < MyConfig.GetParamValueInt("xvu", "chg_soclimit", 80))
+        StdMetrics.ms_v_charge_state->SetValue("charging");
+      else
+        StdMetrics.ms_v_charge_state->SetValue("topoff");
+    }
+    else
+      StdMetrics.ms_v_charge_state->SetValue("stopped");
+    if (xChargeSemaphore != NULL)
+      xSemaphoreGive(xChargeSemaphore);
+  }
+  else {
+    if (profile0_activate != StdMetrics.ms_v_env_hvac->AsBool())
+      return false;
+    ESP_LOGI(TAG, "T26: Profile0 climatecontrol successfully turned %s",(profile0_activate)? "ON" : "OFF");
+    MyNotify.NotifyStringf("info", "Climatecontrol", "Remote climatecontrol turned %s", (profile0_activate)? "on" : "off");
+    vweup_cc_on = profile0_activate;
+    climate_retry_failed = false;
+  }
+  Profile0Done();
+  return true;
+}
+
 void OvmsVehicleVWeUp::Profile0RetryCallBack()
 {
   ESP_LOGD(TAG, "T26: Profile0RetryCallBack in state %d (cntr: %d,%d,%d, key %d, val %d, mode %d, current %d, temp %d, recv %d)", profile0_state, profile0_cntr[0], profile0_cntr[1], profile0_cntr[2], profile0_key, profile0_val, profile0_mode, profile0_charge_current, profile0_cc_temp, profile0_recv);
 
   if (HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: Profile0RetryCallBack failed: T26 not ready / no write access! (%d, %d, %d)", HasOBD(), IsT26Ready(), vweup_enable_write);
+    p0_pending_climit = p0_pending_cc_temp = p0_pending_charge = p0_pending_climate = -1;
+    if (profile0_state != PROFILE0_IDLE)
+      Profile0Fail();
     return;
   }
-  else if (*max_element(profile0_cntr,profile0_cntr+3) >= profile0_retries) {
+
+  // Check success before counting the attempts, so the last attempt also gets evaluated:
+  if (profile0_state == PROFILE0_SWITCH && Profile0CheckSwitch())
+    return;
+
+  // The bus may fall asleep just after the request was started, so wake it again:
+  if (profile0_state >= PROFILE0_REQUEST && profile0_rewoken < PROFILE0_MAX_REWAKE &&
+      (!ocu_response || (profile0_state == PROFILE0_REQUEST && profile0_cntr[0] >= 2)) &&
+      !StdMetrics.ms_v_env_on->AsBool() &&
+      !(profile0_state == PROFILE0_SWITCH && !chargestartstop && profile0_activate && p0_pending_climate == 0)) {
+    ESP_LOGI(TAG, "T26: Comfort CAN fell asleep during request, waking again");
+    profile0_rewoken++;
+    ocu_response = false;
+    memset(profile0_cntr, 0, sizeof(profile0_cntr));
+    WakeupT26Stage2();
+    return;
+  }
+
+  bool exceeded = (profile0_state == PROFILE0_SWITCH)
+    ? (profile0_cntr[0] >= profile0_retries + PROFILE0_SWITCH_GRACE)
+    : (profile0_state != PROFILE0_IDLE && *max_element(profile0_cntr,profile0_cntr+3) >= profile0_retries);
+  if (exceeded) {
     ESP_LOGE(TAG, "T26: Profile0 max retries exceeded!");
     ESP_LOGD(TAG, "T26: voltage of 12V battery: %0.2f", StdMetrics.ms_v_bat_12v_voltage->AsFloat());
-    if (profile0_key == P0_KEY_SWITCH) {
-      if (chargestartstop) {
-        if (!fakestop)
-          charge_timeout = true;
-        if (xChargeSemaphore != NULL)
-          xSemaphoreGive(xChargeSemaphore);
-        MyNotify.NotifyStringf("alert", "Charge control", "Failed to %s charge!", (profile0_activate)? "start" : "stop");
-        chargestartstop = false;
-      }
-      else
-        MyNotify.NotifyStringf("alert", "Climatecontrol", "Failed to %s remote climate control!", (profile0_activate)? "start" : "stop");
-    }
-    else if (profile0_key == P0_KEY_CLIMIT) {
-      charge_timeout = true;
-      if (xCurrentSemaphore != NULL)
-        xSemaphoreGive(xCurrentSemaphore);
-      MyNotify.NotifyString("alert", "Charge control", "Failed to change charge current!");
-      MyConfig.SetParamValueInt("xvu", "chg_climit", profile0_charge_current_old);
-    }
-    else if (profile0_key == P0_KEY_CC_TEMP) {
-      MyNotify.NotifyString("alert", "Climatecontrol", "Failed to change remote climatecontrol temperature!");
-      MyConfig.SetParamValueInt("xvu", "cc_temp", profile0_cc_temp_old);
-    }
-    else if (profile0_state == PROFILE0_WAKE) {
-      if (xWakeSemaphore != NULL)
-        xSemaphoreGive(xWakeSemaphore);
-    }
-    memset(profile0_cntr, 0, sizeof(profile0_cntr));
-    profile0_state = PROFILE0_IDLE;
-    ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-    profile0_key = P0_KEY_NOP;
+    Profile0Fail();
+    return;
   }
-  else {
-    switch (profile0_state){
-      case PROFILE0_IDLE:
-        ESP_LOGE(TAG, "T26: Profile0RetryCallBack in state PROFILE0_IDLE shouldn't happen!");
-        break;
-      case PROFILE0_INIT:
-        profile0_key = P0_KEY_READ;
-        WakeupT26();
-        profile0_cntr[2]++;
-        break;
-      case PROFILE0_WAKE:
-        profile0_cntr[0]++;
-        ESP_LOGI(TAG, "T26: Profile0 wake retry %d...", profile0_cntr[0]);
-        WakeupT26Stage2();
-        break;
-      case PROFILE0_REQUEST:
-        profile0_cntr[0]++;
-        ESP_LOGI(TAG, "T26: Profile0 request attempt %d...", profile0_cntr[0]);
-        RequestProfile0();
-        break;
-      case PROFILE0_READ:
-        profile0_cntr[1]++;
-        ESP_LOGW(TAG, "T26: Profile0 read failed! Retrying... %d", profile0_cntr[1]);
-        profile0_cntr[0] = 0;
-        RequestProfile0();
-        break;
-      case PROFILE0_WRITE:
-      case PROFILE0_WRITEREAD:
-        profile0_cntr[2]++;
-        ESP_LOGI(TAG, "T26: Profile0 write attempt %d...", profile0_cntr[2]);
-        profile0_cntr[0] = 0;
-        RequestProfile0();
-        break;
-      case PROFILE0_SWITCH:
-        profile0_cntr[0]++;
-        ESP_LOGD(TAG, "T26: Profile0 switch attempt %d...", profile0_cntr[0]);
-        if (chargestartstop) {
-          ESP_LOGD(TAG, "T26: Profile0RetryCallBack to start/stop charge");
-          if (profile0_activate == StdMetrics.ms_v_charge_inprogress->AsBool()) {
-            ESP_LOGI(TAG, "T26: Profile0 charge successfully turned %s",(profile0_activate)? "ON" : "OFF");
-            profile0_state = PROFILE0_IDLE;
-            ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-            profile0_key = P0_KEY_NOP;          
-            if (xChargeSemaphore != NULL)
-              xSemaphoreGive(xChargeSemaphore);
-            if (profile0_activate) {
-              fakestop = false;
-              if (StdMetrics.ms_v_bat_soc->AsInt() < MyConfig.GetParamValueInt("xvu", "chg_soclimit", 80))
-                StdMetrics.ms_v_charge_state->SetValue("charging");
-              else
-                StdMetrics.ms_v_charge_state->SetValue("topoff");
-            }
-            else
-              StdMetrics.ms_v_charge_state->SetValue("stopped");
-          }
-          else {
-            ESP_LOGI(TAG, "T26: Profile0 charge %s attempt %d...", (profile0_activate)? "start" : "stop", profile0_cntr[0]);
-            ActivateProfile0();
-          }
-        }
-        else if (profile0_val & 2) { //|| (profile0_val & 4)) { // climatecontrol on/off
-          ESP_LOGD(TAG, "T26: Profile0RetryCallBack to start/stop climate control");
-          if (profile0_cntr[0] >= profile0_retries && !MyConfig.GetParamValueBool("xvu", "cc_onbat"))
-            ESP_LOGW(TAG, "Climatecontrol on battery disabled, is the car plugged in?");
-          if (profile0_activate == StdMetrics.ms_v_env_hvac->AsBool()) {
-            ESP_LOGI(TAG, "T26: Profile0 climatecontrol successfully turned %s",(profile0_activate)? "ON" : "OFF");
-            MyNotify.NotifyStringf("info", "Climatecontrol", "Remote climatecontrol turned %s", (profile0_activate)? "on" : "off");
-            vweup_cc_on = profile0_activate;
-            profile0_state = PROFILE0_IDLE;
-            ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-            profile0_key = P0_KEY_NOP;
-          }
-          else {
-            ESP_LOGI(TAG, "T26: Profile0 climatecontrol %s attempt %d...", (profile0_activate)? "start" : "stop", profile0_cntr[0]);
-            ActivateProfile0();
-          }
-        }
-        else {
-          ESP_LOGE(TAG, "T26: Profile0RetryCallBack ERROR: key=%d and val=%d!", profile0_key, profile0_val);
-        }
-        break;
-      default:
-        ESP_LOGE(TAG, "T26: Profile0 Retry Callback ERROR: profile0_state=%d!", profile0_state);
-        profile0_state = PROFILE0_IDLE;
-        ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
-        profile0_key = P0_KEY_NOP;
-    }
+
+  switch (profile0_state){
+    case PROFILE0_IDLE:
+      Profile0StartPending();
+      break;
+    case PROFILE0_INIT:
+      profile0_key = P0_KEY_READ;
+      WakeupT26();
+      break;
+    case PROFILE0_WAKE:
+      profile0_cntr[0]++;
+      ESP_LOGI(TAG, "T26: Profile0 wake retry %d...", profile0_cntr[0]);
+      WakeupT26Stage2();
+      break;
+    case PROFILE0_REQUEST:
+      profile0_cntr[0]++;
+      ESP_LOGI(TAG, "T26: Profile0 request attempt %d...", profile0_cntr[0]);
+      RequestProfile0();
+      break;
+    case PROFILE0_READ:
+      profile0_cntr[1]++;
+      ESP_LOGW(TAG, "T26: Profile0 read failed! Retrying... %d", profile0_cntr[1]);
+      profile0_cntr[0] = 0;
+      RequestProfile0();
+      break;
+    case PROFILE0_WRITE:
+    case PROFILE0_WRITEREAD:
+      profile0_cntr[2]++;
+      ESP_LOGI(TAG, "T26: Profile0 write attempt %d...", profile0_cntr[2]);
+      profile0_cntr[0] = 0;
+      RequestProfile0();
+      break;
+    case PROFILE0_SWITCH:
+      profile0_cntr[0]++;
+      if (profile0_cntr[0] <= profile0_retries &&
+          !(!chargestartstop && profile0_activate && p0_pending_climate == 0)) { // don't repeat "on" if "off" is waiting
+        ESP_LOGI(TAG, "T26: Profile0 %s %s attempt %d...", (chargestartstop)? "charge" : "climatecontrol", (profile0_activate)? "start" : "stop", profile0_cntr[0]);
+        if (!chargestartstop && profile0_cntr[0] >= profile0_retries && !MyConfig.GetParamValueBool("xvu", "cc_onbat"))
+          ESP_LOGW(TAG, "Climatecontrol on battery disabled, is the car plugged in?");
+        ActivateProfile0();
+      }
+      else {
+        ESP_LOGD(TAG, "T26: Profile0 waiting for the car to respond...");
+        xTimerStart(profile0_timer, 0);
+      }
+      break;
+    default:
+      ESP_LOGE(TAG, "T26: Profile0 Retry Callback ERROR: profile0_state=%d!", profile0_state);
+      Profile0Fail();
   }
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandSetChargeCurrent(uint16_t climit)
 {
   ESP_LOGD(TAG, "T26: CommandSetChargeCurrent called with %dA", climit);
-  if (profile0_charge_current == climit)
+  if (profile0_charge_current == climit && p0_pending_climit < 0 &&
+      (profile0_state == PROFILE0_IDLE || profile0_key != P0_KEY_CLIMIT))
   {
     ESP_LOGD(TAG, "T26: No change in charge current, ignoring request");
-    profile0_state = PROFILE0_IDLE;
-    ESP_LOGD(TAG, "T26: profile0 state change to %d", profile0_state);
     return Success;
-  } 
+  }
   if (HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: CommandSetChargeCurrent failed: T26 not ready / no write access! (setting back to %d))", profile0_charge_current_old);
     MyConfig.SetParamValueInt("xvu", "chg_climit", profile0_charge_current_old);
     return Fail;
   }
+  charge_timeout = false;
   xSemaphoreTake(xCurrentSemaphore, 0);
   if (climit !=1) { // don't set charge start/stop workaround current of 1A in xvu.chg_climit / recover from charge stop workaround
     ESP_LOGD(TAG, "calling SetParamValueInt with chg_climit = %d", climit);
@@ -1510,10 +1718,7 @@ void OvmsVehicleVWeUp::SetChargeCurrent(int climit)
     MyConfig.SetParamValueInt("xvu", "chg_climit", climit_max);
     return;
   }
-  profile0_key = P0_KEY_CLIMIT;
-  profile0_val = climit;
-  ESP_LOGD(TAG, "T26: SetChargeCurrent calling WakeupT26");
-  WakeupT26();
+  Profile0Request(P0_KEY_CLIMIT, climit);
 } 
 
 // "official" start/stop function; unfortunately sometimes charge keeps reverting to previous state after issuing (even multiple) PID 958 switch commands
@@ -1521,6 +1726,7 @@ void OvmsVehicleVWeUp::StartStopChargeT26(bool chargestart)
 {
   if (!StdMetrics.ms_v_door_chargeport->AsBool()) {
     ESP_LOGE(TAG, "T26: Vehicle is not plugged!");
+    charge_timeout = true;
     if (xChargeSemaphore != NULL)
       xSemaphoreGive(xChargeSemaphore);
     return;
@@ -1530,13 +1736,7 @@ void OvmsVehicleVWeUp::StartStopChargeT26(bool chargestart)
   ESP_LOGI(TAG, "T26: Charge turning %s", chargestart ? "ON" : "OFF");
   if (chg_workaround)
     StartStopChargeT26Workaround(chargestart);
-  profile0_key = P0_KEY_SWITCH;
-  profile0_val = MyConfig.GetParamValueBool("xvu", "cc_onbat")? 5 : 1;
-  if (chargestart && StdMetrics.ms_v_env_hvac->AsBool()) profile0_val += 2;
-  profile0_activate = chargestart;
-  chargestartstop = true;
-  ESP_LOGD(TAG, "T26: StartStopChargeT26 calling WakeupT26");
-  WakeupT26();
+  Profile0Request(P0_KEY_SWITCH, chargestart, true);
 }
 
 // Since "official" start/stop via PID 958 doesn't always work, we use a charge current of 1A as charge stop workaround
@@ -1570,10 +1770,7 @@ void OvmsVehicleVWeUp::CCTempSet(int temperature)
     ESP_LOGD(TAG, "T26: No change in temperature, ignoring request");
     return;
   }
-  profile0_key = P0_KEY_CC_TEMP;
-  profile0_val = temperature;
-  ESP_LOGD(TAG, "T26: CCTempSet calling WakeupT26");
-  WakeupT26();
+  Profile0Request(P0_KEY_CC_TEMP, temperature);
 }
 
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandClimateControl(bool climatecontrolon)
@@ -1584,12 +1781,19 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandClimateControl(bool clim
     m_climate_restart = false;
     m_climate_restart_ticker = 0;
     }
-  if (HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
-      ESP_LOGE(TAG, "T26: CommandClimateControl failed: T26 not ready / no write access!");
+  // If the bus isn't running, accept "off" only to cancel a start that would else be done when the bus is back:
+  bool cancel_start = !climatecontrolon && Profile0ClimateRequested(true);
+  if (HasNoT26() || !IsT26Ready() || !vweup_enable_write || (!IsT26Running() && !cancel_start)) {
+    ESP_LOGE(TAG, "T26: CommandClimateControl failed: T26 not ready / no write access!");
+    // Climate control will be retried every 10 seconds by the scheduler, so only notify once:
+    if (!climatecontrolon || !m_climate_restart || !climate_retry_failed)
       MyNotify.NotifyString("alert", "Climatecontrol", "Climatecontrol failed: CAN bus not ready / no write access!");
-      return Fail;
+    // The bus normally recovers within some seconds, so let the scheduler try again:
+    m_climate_retry = climatecontrolon && IsT26Ready() && !IsT26Running() && vweup_enable_write;
+    climate_retry_failed = m_climate_retry;
+    return Fail;
   }
-  else if (climatecontrolon == StdMetrics.ms_v_env_hvac->AsBool()) {
+  else if (climatecontrolon == StdMetrics.ms_v_env_hvac->AsBool() && !Profile0ClimateRequested(!climatecontrolon)) {
     ESP_LOGE(TAG, "T26: Climatecontrol already %s!", climatecontrolon? "on" : "off");
     MyNotify.NotifyStringf("alert", "Climatecontrol", "Climatecontrol already %s!", climatecontrolon? "on" : "off");
     return Fail;
@@ -1602,11 +1806,13 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandClimateControl(bool clim
   else if (climatecontrolon && lever != 0x20) {
     ESP_LOGE(TAG, "T26: CommandClimateControl failed: selector lever not in position P!");
     MyNotify.NotifyStringf("alert", "Climatecontrol", "Selector lever not in position P, can't turn on climatecontrol!");
+    m_climate_restart = false; // stop schedule
     return Fail;
   }
-  else if (!StdMetrics.ms_v_door_chargeport->AsBool() && StdMetrics.ms_v_bat_soc->AsFloat() < 20) { // XXX should check for power when plugged...
+  else if (climatecontrolon && !StdMetrics.ms_v_door_chargeport->AsBool() && StdMetrics.ms_v_bat_soc->AsFloat() < 20) { // XXX should check for power when plugged...
     ESP_LOGE(TAG, "T26: Can't start climatecontrol on battery with SoC below 20%%!");
-    MyNotify.NotifyString("alert", "Climatecontrol", "Can't start climatecontrol on battery with SoC below 20%%!");
+    MyNotify.NotifyString("alert", "Climatecontrol", "Can't start climatecontrol on battery with SoC below 20%!");
+    m_climate_restart = false; // stop schedule
     return Fail;
   }
   else if (climatecontrolon && !MyConfig.GetParamValueBool("xvu", "cc_onbat"))
@@ -1618,16 +1824,12 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeUp::CommandClimateControl(bool clim
     else if (!StdMetrics.ms_v_door_chargeport->AsBool()) {
       ESP_LOGE(TAG, "T26: Climatecontrol on battery disabled and unplugged, can't start!");
       MyNotify.NotifyString("alert", "Climatecontrol", "Climatecontrol on battery disabled and unplugged, can't start!");
+      m_climate_restart = false; // stop schedule
       return Fail;
     }
   }
   ESP_LOGI(TAG, "T26: CommandClimateControl turning %s", climatecontrolon ? "ON" : "OFF");
-  profile0_key = P0_KEY_SWITCH;
-  profile0_val = MyConfig.GetParamValueBool("xvu", "cc_onbat")? 6 : 2;
-  if (climatecontrolon && StdMetrics.ms_v_charge_inprogress->AsBool()) profile0_val += 1;
-  profile0_activate = climatecontrolon;
-  ESP_LOGD(TAG, "T26: CommandClimateControl calling WakeupT26");
-  WakeupT26();
+  Profile0Request(P0_KEY_SWITCH, climatecontrolon, false);
   return Success;
 }
 
@@ -1638,6 +1840,7 @@ void OvmsVehicleVWeUp::ActivateProfile0() // only sends on/off command, profile0
   comfBus = m_can3;
   if (!comfBus || HasNoT26() || !IsT26Ready() || !vweup_enable_write) {
     ESP_LOGE(TAG, "T26: ActivateProfile0 failed: T26 not ready / no write access!");
+    Profile0Fail();
     return;
   }
   uint8_t length = 4;
@@ -1660,9 +1863,13 @@ void OvmsVehicleVWeUp::CommandReadProfile0(int verbosity, OvmsWriter* writer, Ov
 {
   ESP_LOGD(TAG, "T26: CommandReadProfile0 called");
   OvmsVehicleVWeUp* eup = OvmsVehicleVWeUp::GetInstance(writer);
-  eup->profile0_key = P0_KEY_READ; // set read request, rest runs asynchronously after wakeup
-  ESP_LOGD(TAG, "T26: CommandReadProfile0 calling WakeupT26");
-  eup->WakeupT26();
+  if (!eup)
+    return;
+  if (eup->profile0_state != PROFILE0_IDLE) {
+    writer->puts("Error: profile0 communication already running, please retry");
+    return;
+  }
+  eup->Profile0Start(P0_KEY_READ, 0, false); // set read request, rest runs asynchronously after wakeup
 // XXX return profile0 so it is shown in app
 }
 
@@ -1670,6 +1877,12 @@ void OvmsVehicleVWeUp::CommandResetProfile0(int verbosity, OvmsWriter* writer, O
 {
   ESP_LOGD(TAG, "T26: CommandResetProfile0 called");
   OvmsVehicleVWeUp* eup = OvmsVehicleVWeUp::GetInstance(writer);
+  if (!eup)
+    return;
+  if (eup->profile0_state != PROFILE0_IDLE) {
+    writer->puts("Error: profile0 communication already running, please retry");
+    return;
+  }
   uint8_t mode = 0x02; // cc on battery disabled
   uint8_t minSoC = 30;
   uint8_t cc_temp_xvu = MyConfig.GetParamValueInt("xvu", "cc_temp", 20);

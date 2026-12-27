@@ -433,23 +433,37 @@ void OvmsVehicle::CheckPreconditionSchedule()
           return;
         }
 
+        m_climate_retry = false;
         vehicle_command_t result = CommandClimateControl(true);
 
-        if (result == Success)
+        if (result == Success || m_climate_retry)
           {
           m_climate_restart = true;
           m_climate_restart_ticker = duration - 1; // Subtract 1 minute for ticker countdown
           m_precondition_last_triggered_day = current_day;
           m_precondition_last_triggered_hour = current_hour;
           m_precondition_last_triggered_min = current_min;
-          ESP_LOGI(TAG, "Precondition activated successfully");
-          MyNotify.NotifyString("info", "climatecontrol.schedule",
-                                "Scheduled precondition started");
           }
         else
           {
           m_climate_restart = false;
           m_climate_restart_ticker = 0;
+          }
+
+        if (result == Success)
+          {
+          ESP_LOGI(TAG, "Precondition activated successfully");
+          MyNotify.NotifyString("info", "climatecontrol.schedule",
+                                "Scheduled precondition started");
+          }
+        else if (m_climate_retry)
+          {
+          ESP_LOGW(TAG, "Failed to activate precondition (result=%d), retrying for %d min", result, duration);
+          MyNotify.NotifyString("error", "climatecontrol.schedule",
+                                "Scheduled precondition failed to start, retrying");
+          }
+        else
+          {
           ESP_LOGE(TAG, "Failed to activate precondition (result=%d)", result);
           MyNotify.NotifyString("error", "climatecontrol.schedule",
                                 "Scheduled precondition failed to start");
