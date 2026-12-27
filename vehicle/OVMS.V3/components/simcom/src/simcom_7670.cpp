@@ -186,22 +186,6 @@ void simcom7670::StatusPoller()
 
 // State1Ticker needed for the Simcom7670 for a successful PPP connection.
 // Standard AT command (CGDATA=PPP) in modem State1Ticker fails
-bool simcom7670::State1Enter(modem::modem_state1_t newstate)
-  {
-  if (newstate == modem::PoweringOn)
-    {
-    // Recover from a failed MUX start: the generic state machine only stops
-    // the MUX on PowerOffOn/PoweredOff transitions, but a MuxStart timeout
-    // goes straight to PoweringOn. That leaves a stale GsmMux (StartMux()
-    // won't recreate it and it never re-opens its channels), so every retry
-    // times out again. Tear PPP/NMEA/MUX down here for a clean restart:
-    m_modem->StopPPP();
-    m_modem->StopNMEA();
-    m_modem->StopMux();
-    }
-  return modemdriver::State1Enter(newstate);
-  }
-
 modem::modem_state1_t simcom7670::State1Ticker1(modem::modem_state1_t state)
   {
   if (state == modem::PoweredOn)
