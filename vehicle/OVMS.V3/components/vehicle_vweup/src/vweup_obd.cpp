@@ -238,7 +238,7 @@ void OvmsVehicleVWeUp::OBDInit()
   // Init model year dependent cell module SOH history metrics:
   int cmods = (vweup_modelyear > 2019) ? 14 : 17;
   m_bat_cmod_hist.clear();
-  m_bat_cmod_hist.reserve(cmods);
+  m_bat_cmod_hist.resize(cmods);
   char mname[30];
   const char *sname;
   for (int i = 0; i < 17; i++)
@@ -1033,7 +1033,8 @@ void OvmsVehicleVWeUp::IncomingPollReply(const OvmsPoller::poll_job_t &job, uint
           if (PollReply.FromUint8("VWUP_BAT_MGMT_SOH_CAC", value, 4 + i)) {
             // map sensor layout to pack layout:
             int ci = (i % cmods) * 6 + (i / cmods);
-            cellsoh[ci] = ROUNDPREC(value / soh100 * 100.0f, 1);
+            if (ci < cellcount)
+              cellsoh[ci] = ROUNDPREC(value / soh100 * 100.0f, 1);
           }
         }
         m_bat_cell_soh->SetValue(cellsoh);
