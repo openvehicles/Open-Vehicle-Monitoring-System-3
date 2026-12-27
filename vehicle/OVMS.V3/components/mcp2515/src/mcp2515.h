@@ -77,6 +77,7 @@ class mcp2515 : public canbus
   public:
     esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed);
     esp_err_t Stop();
+    esp_err_t Reset() override;
     esp_err_t WriteReg( uint8_t reg, uint8_t value );
     esp_err_t WriteRegAndVerify( uint8_t reg, uint8_t value, uint8_t read_back_mask = 0xff);
     esp_err_t ChangeMode( uint8_t mode );
@@ -91,6 +92,10 @@ class mcp2515 : public canbus
   protected:
     esp_err_t WriteFrame(const CAN_frame_t* p_frame);
     esp_err_t EnableRXFilter(bool enable);
+    esp_err_t WriteAcceptanceFilter();
+    virtual esp_err_t StartController();
+    virtual void StopController();
+    void BusTicker10(std::string event, void* data) override;
 
   public:
     void SetPowerMode(PowerMode powermode) override;
@@ -113,6 +118,9 @@ class mcp2515 : public canbus
     bool m_hw_present = false;
     uint8_t m_last_errflag = 0;
     uint8_t m_canctrl_mode;
+    uint32_t m_start_retry_ticker = 0;
+    mcp2515_filter_config_t m_filter_cfg = {};  // requested filter, all 0 = no filter
+    OvmsMutex m_config_mutex;                   // serializes start, stop & filter changes; lock after m_write_mutex
     OvmsMutex m_write_mutex;
     OvmsCommand* m_cmd_canx;
   };
