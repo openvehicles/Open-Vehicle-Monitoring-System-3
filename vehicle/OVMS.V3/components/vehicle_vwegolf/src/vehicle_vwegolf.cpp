@@ -108,8 +108,6 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
         m_batctrl.Abort();  // also release any in-flight climate NM-wake bridge
         ESP_LOGI(TAG, "OCU keepalive stopped");
     });
-    cmd_vweg->RegisterCommand("fold_mirrors", "Fold mirrors in",
-                              [this](...) { CommandMirrorFoldIn(); });
 
     // Remote window heating, separate from cabin climate (`climatecontrol on|off`), the way the OCU
     // runs it: it arms profile 0 for the window heaters and fires the same immediate trigger.
@@ -127,7 +125,7 @@ OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
                             "[both|front|rear]", 0, 1);
 
     // Charge-profile / departure-timer management. `xvg charge profile list` dumps the car's charge
-    // profiles ("charge locations"); `xvg charge timer ...` lists and sets the 4 departure timers.
+    // profiles ("charge locations"); `xvg charge timer ...` lists and sets the 3 departure timers.
     OvmsCommand* cmd_charge  = cmd_vweg->RegisterCommand("charge", "Charge profile / timer management");
     OvmsCommand* cmd_profile = cmd_charge->RegisterCommand("profile", "Charge profiles (charge locations)");
     cmd_profile->RegisterCommand(
@@ -1259,29 +1257,6 @@ void OvmsVehicleVWeGolf::UpdateCarState() {
 // Vehicle commands
 // ---------------------------------------------------------------------------
 
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandLock(const char* pin) {
-    if (!PinCheck(pin)) {
-        ESP_LOGW(TAG, "CommandLock: PIN check failed");
-        return Fail;
-    }
-    m_lock_requested = true;
-    return Success;
-}
-
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandUnlock(const char* pin) {
-    if (!PinCheck(pin)) {
-        ESP_LOGW(TAG, "CommandUnlock: PIN check failed");
-        return Fail;
-    }
-    m_unlock_requested = true;
-    return Success;
-}
-
-OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandMirrorFoldIn() {
-    m_mirror_fold_in_requested = true;
-    return Success;
-}
-
 OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandHorn() {
     m_horn_requested = true;
     return Success;
@@ -1388,7 +1363,7 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandWakeup() {
 
 void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
     // The OCU's 0x5A7 (Licht_Anf_01), sent once a second from Ticker1 during a `wakeup` session, like
-    // the OCU's own 1 s cycle. All zero unless a mirror / lock / horn request is pending.
+    // the OCU's own 1 s cycle. All zero unless a horn / hazard lights / panic request is pending.
     // Hard gate: the car's OCU sends 0x5A7 too. Two senders with different data on one id cause bus
     // errors, so stand down until the OEM OCU has been silent for >= VWEGOLF_BUS_TIMEOUT_SECS.
     if (m_oem_ocu_idle_ticks < VWEGOLF_BUS_TIMEOUT_SECS) {
@@ -1399,38 +1374,12 @@ void OvmsVehicleVWeGolf::SendOcuHeartbeat() {
 
     uint8_t data[8] = {0};
 
-    // Mirror fold
-    if (m_mirror_fold_in_requested) {
-        tmp_u8 = 1;
-        data[5] = (((uint8_t)tmp_u8) << 7) & 0x80;
-        m_mirror_fold_in_requested = false;
-        ESP_LOGI(TAG, "Mirror fold in");
-    }
-
     // Horn
     if (m_horn_requested) {
         tmp_u8 = 1;
         data[6] = (((uint8_t)tmp_u8) >> 0) & 0x1;
         m_horn_requested = false;
         ESP_LOGI(TAG, "Horn");
-    }
-
-    // Door Lock //TODO there must be some vehicle specific identification send together with this
-    // signal so not working OOB
-    if (m_lock_requested >= 1) {
-        tmp_u8 = 1;
-        data[6] = (((uint8_t)tmp_u8) << 1) & 0x2;
-        m_lock_requested = false;
-        ESP_LOGI(TAG, "DoorLock");
-    }
-
-    // Door Unlock //TODO there must be some vehicle specific identification send together with this
-    // signal so not working OOB
-    if (m_unlock_requested) {
-        tmp_u8 = 1;
-        data[6] = (((uint8_t)tmp_u8) << 2) & 0x4;
-        m_unlock_requested = false;
-        ESP_LOGI(TAG, "DoorUnlock");
     }
 
     // Hazard lights

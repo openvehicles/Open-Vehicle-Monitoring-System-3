@@ -61,8 +61,8 @@
 // arm+trigger in flight at a time; see BcOp) — they differ only in the arm's op bits and the
 // confirm. Owns ALL of that state so vehicle_vwegolf.cpp stays free of BCU logic — it
 // only forwards a per-second tick and two RX frames. Independent of the `wakeup` session and its
-// 0x5A7 frame that vehicle_vwegolf.cpp uses for the body commands (mirror/lock/horn): this rides
-// its own spare-node NM wake and never touches that session.
+// 0x5A7 frame that vehicle_vwegolf.cpp uses for the body commands (horn/hazard lights/panic): this
+// rides its own spare-node NM wake and never touches that session.
 //
 // EVENT-DRIVEN: the command is a small state machine advanced by the BCU's own BAP replies
 // on 0x17332510, NOT by blind per-tick re-sending. Command() arms the wake bridge and
@@ -177,7 +177,7 @@ class VWeGolfBatteryControl {
     // All read/publish through the same wake->handshake path as the profile ops and report via
     // ListStatus()/LIST_* (one command in flight at a time; refused with false while busy).
     //
-    // Read-only: collect the 4 timer slots + the TimerState enable mask (from the BCU's periodic
+    // Read-only: collect the 3 timer slots + the TimerState enable mask (from the BCU's periodic
     // HEARTBEAT/STATUS broadcast on 0x17332510). Publishes LIST_READY when collected.
     bool ListTimers();
     // Write a recurring departure timer into `slot` (1..3) and enable it. `t` is a full 8-byte record
@@ -232,7 +232,7 @@ class VWeGolfBatteryControl {
         BC_SET_CURRENT,   // RMW maxCurrent only, NO trigger (settings edit); confirm on the write echo
         BC_LIST,          // read-only: capture the whole profile array (all charge locations); NO write
         BC_PROFILE_SET,   // RMW selected fields of one profile (pos 0..3), NO trigger; confirm on echo
-        BC_TIMER_LIST,    // read-only: collect the 4 departure timers + enable mask; NO write
+        BC_TIMER_LIST,    // read-only: collect the 3 departure timers + enable mask; NO write
         BC_TIMER_SET,     // write one timer record (29 5x on 0x17332501), confirm it, then RMW-enable it
         BC_TIMER_ENABLE,  // RMW the TimerState enable mask only (enable/disable a slot); confirm on echo
         BC_WINDOW_HEAT,   // arm op 0x04 / op2 windows (m_param) -> trigger start/stop; confirm from the heater state

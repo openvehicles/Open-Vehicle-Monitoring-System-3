@@ -301,7 +301,7 @@ it confirms, OVMS releases the bridge and the cluster sustains its own NM for th
 **Warning:** do not use the BAP start frame as a wake ping — if the first frame TX_Fails, a
 continuation arrives orphaned and the unit discards the partial long message.
 
-(The body commands — mirror fold / lock / horn — use a separate OCU `0x5A7` heartbeat path;
+(The body commands — horn / hazard lights / panic — use a separate OCU `0x5A7` heartbeat path;
 climate is independent of it.)
 
 ### Wake Ping (bus already active)

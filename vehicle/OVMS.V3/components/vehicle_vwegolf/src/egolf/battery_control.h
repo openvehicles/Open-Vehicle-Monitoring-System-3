@@ -227,8 +227,9 @@ inline bool decodeTimer(const uint8_t* rec, uint16_t len, Timer& out) {
   return true;
 }
 
-// TimerState (func 0x13): 2-byte body {enabledMask, 0x00}; bit i => timer (i+1)
-// programmed/enabled. [FW+WIRE]
+// TimerState (func 0x13): 2-byte body {enabledMask, runningMask}; bit i => timer (i+1).
+// enabledMask: programmed/enabled. [FW+WIRE]
+// runningMask: the timers running a charge now, only in the car's reports [WIRE]; a write sends 0x00.
 // Writes carry only the bits of timers 1-3: the e-Golf has three departure timers (the car's own
 // screen offers three, and the BCU's FunctionList has no timer 4 function, 0x17), so a timer 4 bit
 // is never written. Reads keep all four bits.

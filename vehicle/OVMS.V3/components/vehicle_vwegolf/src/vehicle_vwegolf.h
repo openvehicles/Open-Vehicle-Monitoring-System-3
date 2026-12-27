@@ -191,9 +191,6 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     vehicle_command_t CommandHorn();
     vehicle_command_t CommandPanic();
     vehicle_command_t CommandIndicators();
-    vehicle_command_t CommandMirrorFoldIn();
-    vehicle_command_t CommandLock(const char* pin) override;
-    vehicle_command_t CommandUnlock(const char* pin) override;
     vehicle_command_t CommandWakeup() override;
     vehicle_command_t CommandClimateControl(bool enable) override;
     // Charge control — shares the BatteryControl (LSG 0x25) command path with climate.
@@ -257,7 +254,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint8_t m_oem_ocu_idle_ticks = VWEGOLF_BUS_TIMEOUT_SECS;
 
     // Wake session: NM wake request as the spare node + the 0x5A7 frame (which carries the
-    // mirror / lock / horn request flags), both once a second from Ticker1, for
+    // horn / hazard lights / panic request flags), both once a second from Ticker1, for
     // VWEGOLF_WAKE_HOLD_SECS (longer while `xvg obd read wake` holds it, see m_read_hold). Started only by
     // `wakeup` or `xvg obd read wake`, so OVMS never shows up as a node unasked.
     bool m_wake_session = false;
@@ -275,12 +272,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // (0x17332510) and clima ECU status (0x5EA) frames.
     VWeGolfBatteryControl m_batctrl;
 
-    bool m_mirror_fold_in_requested = false;
     bool m_horn_requested = false;
     bool m_indicators_requested = false;
     bool m_panic_requested = false;
-    bool m_unlock_requested = false;
-    bool m_lock_requested = false;
 
     // VIN assembly state. Frame 0x6B4 carries the 17-char VIN split across three frames
     // identified by data[0]. We collect all three before committing to the metric.
