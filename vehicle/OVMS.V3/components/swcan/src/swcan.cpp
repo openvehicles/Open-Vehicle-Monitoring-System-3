@@ -166,9 +166,9 @@ esp_err_t swcan::StartController()
   return ret;
   }
 
-esp_err_t swcan::Stop()
+void swcan::StopController()
   {
-  esp_err_t ret = mcp2515::Stop();
+  mcp2515::StopController();
   SetTransceiverMode(tmode_sleep);
 
   if(m_useLeds)
@@ -178,8 +178,6 @@ esp_err_t swcan::Stop()
     m_tx_led->Set(false);
     m_rx_led->Set(false);
     }
-
-  return ret;
   }
 
 void swcan::DoSetTransceiverMode(bool mode0, bool mode1)

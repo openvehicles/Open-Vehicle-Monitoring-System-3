@@ -44,7 +44,6 @@ class swcan : public mcp2515
 
   public:
     static void Init();
-    esp_err_t Stop();
     void SetPowerMode(PowerMode powermode);
     void SetTransceiverMode(TransceiverMode opmode);
     bool AsynchronousInterruptHandler(CAN_frame_t* frame, uint32_t* framesReceived);
@@ -54,6 +53,7 @@ class swcan : public mcp2515
 
   protected:
     esp_err_t StartController() override;
+    void StopController() override;
 
   private:
     void SystemUp(std::string event, void* data);

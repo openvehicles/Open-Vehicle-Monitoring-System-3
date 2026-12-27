@@ -260,7 +260,7 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
   // Restarting an already started bus (e.g. for mode change)?
   if (m_mode != CAN_MODE_OFF)
     {
-    Stop();
+    StopController();
     }
 
   canbus::Start(mode, speed);
@@ -285,8 +285,9 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
 esp_err_t mcp2515::StartController()
   {
   uint8_t buf[16];
+  OvmsMutexLock lock(&m_config_mutex);
 
-  // Reject writes until the controller is running (normally already done by Stop()):
+  // Reject writes until the controller is running (normally already done by StopController()):
   pcp::SetPowerMode(Off);
 
   // Discard frames left in the TX queue: the queue is only processed after a frame has been transmitted,
@@ -305,9 +306,11 @@ esp_err_t mcp2515::StartController()
   m_canctrl_mode = CANCTRL_MODE_CONFIG;
 
 
-  // Disable filter checking and enable buffer 1 rollover
-  EnableRXFilter(false);
-  
+  // Enable buffer 1 rollover and apply the acceptance filter requested by the application (if any).
+  // The application relies on the filter, so don't start without it.
+  if (WriteAcceptanceFilter() != ESP_OK)
+    return ESP_FAIL;
+
   SetTransceiverMode(m_mode);
 
   // Bus speed
@@ -439,14 +442,44 @@ esp_err_t mcp2515::ChangeMode( uint8_t mode )
   }
 
 
+/**
+ * Stop: stop the bus on request of the application, this also removes the acceptance filter
+ *  Driver internal restarts need to use StopController() to keep the filter.
+ */
 esp_err_t mcp2515::Stop()
+  {
+  StopController();
+
+  OvmsMutexLock lock(&m_config_mutex);
+  m_filter_cfg = {};
+  return ESP_OK;
+  }
+
+
+/**
+ * Reset: restart the bus, keeping the status counters & the acceptance filter
+ *  Overrides the standard implementation, as that uses Stop().
+ */
+esp_err_t mcp2515::Reset()
+  {
+  CAN_status_t status = m_status;
+  esp_err_t res = Start(m_mode, m_speed);
+  m_status = status;
+  return res;
+  }
+
+
+/**
+ * StopController: stop the bus & send the controller to sleep (driver internal)
+ */
+void mcp2515::StopController()
   {
   if (!m_hw_present)
     {
     gpio_intr_disable((gpio_num_t)m_intpin);
     pcp::SetPowerMode(Off);
     m_mode = CAN_MODE_OFF;
-    return ESP_OK;
+    return;
     }
 
   // If already off, keep IRQ masked and skip all SPI transactions.
@@ -454,10 +487,16 @@ esp_err_t mcp2515::Stop()
     {
     gpio_intr_disable((gpio_num_t)m_intpin);
     pcp::SetPowerMode(Off);
-    return ESP_OK;
+    return;
     }
 
   canbus::Stop();
+
+  OvmsMutexLock lock(&m_config_mutex);
+
+  // Record that we are powered down. This needs to be done before the reset, so
+  // AsynchronousInterruptHandler() can detect an RX buffer read interrupted by the reset.
+  pcp::SetPowerMode(Off);
 
   // Keep IRQ masked while stopped/unpowered; Start() re-enables after init.
   gpio_intr_disable((gpio_num_t)m_intpin);
@@ -473,11 +512,13 @@ esp_err_t mcp2515::Stop()
   // Set SLEEP mode
   ChangeMode(CANCTRL_MODE_SLEEP);
 
-  // And record that we are powered down
-  pcp::SetPowerMode(Off);
   m_mode = CAN_MODE_OFF;
+  }
 
-  return ESP_OK;
+static bool IsFilterEmpty(const mcp2515_filter_config_t& cfg)
+  {
+  static const mcp2515_filter_config_t empty = {};
+  return memcmp(&cfg, &empty, sizeof(cfg)) == 0;
   }
 
 // Filter logic is such that if enabled mask and filters 0, 1 are
@@ -536,35 +577,56 @@ esp_err_t mcp2515::EnableRXFilter(bool enable)
  * 
  * Att: filter bits become relevant by setting the corresponding mask bit to 1.
  *
- * Att: if a mode change fails, the bus is restarted by BusTicker10(). As any (re)start,
- * this clears the filter, so it needs to be set again (e.g. on event "power.canX.on").
+ * The driver keeps a copy of the configuration and applies it on every (re)start of the bus,
+ * so the filter can also be set before the bus is started. It remains valid until changed,
+ * or until the application calls Stop().
+ *
+ * If changing the filter on a running bus fails, ESP_FAIL is returned, and BusTicker10()
+ * restarts the bus with the new filter.
  */
 esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
   {
-  uint8_t buf[16];
+  if (!m_hw_present)
+    return ESP_FAIL;
 
-  // Block TX in case of filter reconfiguration while started
-  OvmsMutexLock lock(&m_write_mutex);
+  // Block TX during the reconfiguration. This needs to be locked first: a writer may hold it while waiting
+  // for the CAN task, which in turn may need m_config_mutex to reset the bus.
+  OvmsMutexLock write_lock(&m_write_mutex);
+  OvmsMutexLock config_lock(&m_config_mutex);
+  m_filter_cfg = cfg;
 
-  // Enter config mode
+  // If the bus isn't running, the filter will be applied by StartController():
+  if (m_mode == CAN_MODE_OFF || m_powermode != On)
+    return ESP_OK;
+
   uint8_t prev_mode = m_canctrl_mode;
-  if (prev_mode != CANCTRL_MODE_CONFIG && ChangeMode(CANCTRL_MODE_CONFIG) != ESP_OK)
+  if (ChangeMode(CANCTRL_MODE_CONFIG) != ESP_OK ||
+      WriteAcceptanceFilter() != ESP_OK ||
+      ChangeMode(prev_mode) != ESP_OK)
     {
-    // The request is still pending, so the controller may enter config mode later on
-    // and stay there. Mark the bus as not running to let BusTicker10() restart it:
+    // The controller may be in (or still enter) config mode, or run without the filter.
+    // Mark the bus as not running to let BusTicker10() restart it:
     pcp::SetPowerMode(Off);
     return ESP_FAIL;
     }
 
-  bool filters_cleared = (cfg.mask[0].u32 == 0 && cfg.mask[1].u32 == 0 &&
-                    cfg.filter[0].u32 == 0 && cfg.filter[1].u32 == 0 &&
-                    cfg.filter[2].u32 == 0 && cfg.filter[3].u32 == 0 &&
-                    cfg.filter[4].u32 == 0 && cfg.filter[5].u32 == 0);
-            
-  // There is nothing in the MCP2515 datasheet that says that this needs
-  // to be done in config mode but it seems to be a good idea to do so.                    
-  EnableRXFilter(!filters_cleared);
-  
+  return ESP_OK;
+  }
+
+
+/**
+ * WriteAcceptanceFilter: write m_filter_cfg to the controller & verify the registers (driver internal)
+ *  The controller needs to be in config mode: the filter & mask registers can only be
+ *  written and read in this mode.
+ */
+esp_err_t mcp2515::WriteAcceptanceFilter()
+  {
+  uint8_t buf[16];
+  const mcp2515_filter_config_t& cfg = m_filter_cfg;
+
+  if (IsFilterEmpty(cfg))
+    return EnableRXFilter(false);
+
   // Write filters 0-2:
   m_spibus->spi_cmd(m_spi, buf, 0, 14, CMD_WRITE, REG_RXF0SIDH,
     cfg.filter[0].u8[3], cfg.filter[0].u8[2], cfg.filter[0].u8[1],cfg.filter[0].u8[0],
@@ -582,15 +644,29 @@ esp_err_t mcp2515::SetAcceptanceFilter(const mcp2515_filter_config_t& cfg)
     cfg.mask[0].u8[3], cfg.mask[0].u8[2], cfg.mask[0].u8[1],cfg.mask[0].u8[0],
     cfg.mask[1].u8[3], cfg.mask[1].u8[2], cfg.mask[1].u8[1],cfg.mask[1].u8[0]);
 
-  // Exit config mode
-  if (prev_mode != CANCTRL_MODE_CONFIG && ChangeMode(prev_mode) != ESP_OK)
+  // Verify, ignoring the unimplemented bits (always read as 0):
+  const uint32_t filter_bits = 0xffebffff, mask_bits = 0xffe3ffff;
+  bool ok = true;
+  for (int i = 0; i < 6; i++)
     {
-    // The controller is stuck in config mode, let BusTicker10() restart the bus:
-    pcp::SetPowerMode(Off);
+    uint8_t reg = (i < 3) ? REG_RXF0SIDH + 4*i : REG_RXF3SIDH + 4*(i-3);
+    uint8_t* p = m_spibus->spi_cmd(m_spi, buf, 4, 2, CMD_READ, reg);
+    uint32_t val = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    ok = ok && ((val ^ cfg.filter[i].u32) & filter_bits) == 0;
+    }
+  for (int i = 0; i < 2; i++)
+    {
+    uint8_t* p = m_spibus->spi_cmd(m_spi, buf, 4, 2, CMD_READ, REG_RXM0SIDH + 4*i);
+    uint32_t val = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    ok = ok && ((val ^ cfg.mask[i].u32) & mask_bits) == 0;
+    }
+  if (!ok)
+    {
+    ESP_LOGE(TAG, "%s: Could not set acceptance filter", this->GetName());
     return ESP_FAIL;
     }
 
-  return ESP_OK;
+  return EnableRXFilter(true);
   }
 
 
@@ -852,6 +928,11 @@ bool mcp2515::AsynchronousInterruptHandler(CAN_frame_t* frame, uint32_t* framesR
 
     // read RX buffer and clear interrupt flag:
     uint8_t *p = m_spibus->spi_cmd(m_spi, buf, 13, 1, CMD_READ_RXBUF + ((intflag==1) ? 0 : 4));
+
+    // If the bus has been stopped since the interrupt flags were read, the controller may have been
+    // reset before the buffer was read. The content is undefined then, so discard it:
+    if (GetPowerMode() != On)
+      return false;
 
     if (p[1] & 0x08) //check for extended mode=1, or std mode=0
       {
