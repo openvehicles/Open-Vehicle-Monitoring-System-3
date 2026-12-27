@@ -703,6 +703,10 @@ void modem::State1Enter(modem_state1_t newstate)
       break;
 
     case PoweringOn:
+      StopPPP();
+      StopNMEA();
+      StopMux();
+      m_buffer.EmptyAll();
       if ( (strcmp(m_driver->GetModel(),"auto") != 0) &&
            (MyConfig.GetParamValue("modem", "driver","auto").compare("auto")==0) )
         {
@@ -1042,10 +1046,10 @@ modem::modem_state1_t modem::State1Ticker1()
     case MuxStart:
       if (m_mux != NULL)
         {
-        if ((m_state1_ticker>5)&&((m_state1_ticker % 30) == 0))
-          { m_driver->StatusPoller(); }
         if (m_mux->IsMuxUp())
           return NetWait;
+        if ((m_state1_ticker>5)&&((m_state1_ticker % 30) == 0) && m_mux->IsChannelOpen(m_mux_channel_POLL))
+          { m_driver->StatusPoller(); }
         }
       break;
 
@@ -1732,6 +1736,13 @@ void modem::StopNMEA()
 
 void modem::StartMux()
   {
+  if (m_mux != NULL)
+    {
+    ESP_LOGW(TAG, "StartMux: stale MUX detected, tearing down before restart");
+    StopPPP();
+    StopNMEA();
+    StopMux();
+    }
   OvmsMutexLock lock(&m_mux_mutex);
   if (m_mux == NULL)
     {
