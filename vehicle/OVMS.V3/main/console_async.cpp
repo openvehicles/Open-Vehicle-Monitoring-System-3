@@ -75,6 +75,7 @@ ConsoleAsync::ConsoleAsync()
   uart_driver_install(EX_UART_NUM, BUF_SIZE * 2, BUF_SIZE * 2,
     CONFIG_OVMS_HW_ASYNC_QUEUE_SIZE, &m_queue, 0);
 
+  esp_log_set_vprintf(ConsoleLogger);
   Instantiate();
   }
 
@@ -87,7 +88,6 @@ ConsoleAsync::~ConsoleAsync()
 void ConsoleAsync::Service()
   {
   Initialize("Async");
-  esp_log_set_vprintf(ConsoleLogger);
   OvmsConsole::Service();
   }
 
@@ -115,7 +115,7 @@ ssize_t ConsoleAsync::write(const void *buf, size_t nbyte)
 
 int ConsoleAsync::ConsoleLogger(const char* fmt, va_list args)
   {
-  if (!m_instance)
+  if (!m_instance || !m_instance->m_ready)
     return ::vprintf(fmt, args);
   return MyCommandApp.Log(fmt, args);
   }
