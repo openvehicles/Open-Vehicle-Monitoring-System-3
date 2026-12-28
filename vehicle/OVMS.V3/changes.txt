@@ -1,6 +1,12 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- smart EQ: added ED4scan Data web UI page (`/xsq/ed4scan`, Vehicle → ED4scan Data) displaying
+    live BMS, EVC and OBL diagnostic data analogous to `xsq ed4scan` (serial/ident numbers, SOH,
+    HV contactor cycles, SOC kernel & recalibration, battery state, 12V DCDC, OBL charger/leakage,
+    plus tabbed cell voltage/resistance and cell temperature DataTables with user-unit conversion
+    and BMS alert indicators using the OVMS web metrics framework). 
+    The webUI is analogous to the CLI: xsq ed4scan
 - Nissan Leaf: v.e.drivemode reports 0 D, 1 Eco, 2 B-Mode, 3 B-Mode with Eco.
     Eco needs the model year set to 2013 or later, or ZE1.
 - Hyundai Ioniq vFL: sleep mode, all polling stops while the car is switched off and not charging,
