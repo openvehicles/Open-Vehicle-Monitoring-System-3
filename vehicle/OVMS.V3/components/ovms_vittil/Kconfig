@@ -1,0 +1,24 @@
+config OVMS_VITTIL_MODEM_PING_S
+    int "Vittil crash reports: seconds between pings over the cellular modem"
+    depends on OVMS_COMP_VITTIL
+    range 60 86400
+    default 21600
+    help
+        How often the module says it is alive while the modem is the
+        link in use. A ping is about 4.5 KB with its handshake: half a
+        megabyte a month at six hours, six and a half at 30 minutes.
+        Over Wi-Fi the interval is the Vittil SDK's own
+        (VITTIL_PING_INTERVAL_S, 30 minutes).
+
+config VITTIL_HOST_OPTION
+    bool
+    default y
+    help
+        Tells the Vittil SDK that OVMS_COMP_VITTIL is its switch.
+
+config VITTIL_HOST_TRANSPORT
+    bool
+    default y
+    help
+        Tells the Vittil SDK to send through the functions OVMS registers
+        (Mongoose) and not to link ESP-IDF's HTTP client.

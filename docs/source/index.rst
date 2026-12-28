@@ -37,6 +37,7 @@ Open Vehicles Monitoring System
    components/ovms_script/docs/index
    components/poller/docs/index
    components/canopen/docs/index
+   components/ovms_vittil/docs/index
    server/index
    protocol_v2/index
    protocol_httpapi/index
