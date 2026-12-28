@@ -100,7 +100,8 @@ Open Vehicle Monitor System v3 - Change log
     wakes up.
 - VW e-Golf: battery current, voltage and power (0x191), and the charge current and power taken from
     them, now always come from FCAN (can2), as some cars don't send this frame on KCAN. Without can2
-    connected they no longer update.
+    connected they no longer update, and v.c.voltage stays at the last known battery voltage (0 V if
+    there is none) during a charge when there are no mains values.
 - Nissan Leaf, model year set to 2013 or later (not ZE1):
     - Car on is detected from the ready lamp (0x50d). Since the CAN2 filter was added, v.e.on was only
       set when shifting to D or R and the trip counters were not reset.

@@ -24,7 +24,7 @@ OBD CAN                 can1     7 / 2            Battery and charger data (opti
 
 While the car is awake, the gateway also sends the powertrain data on KCAN. On some cars, it does not send the
 battery current and voltage (0x191) there. Thus OVMS always takes this frame from FCAN. During an AC charge, KCAN can
-go to sleep. OVMS then takes all charge data from FCAN, see `Charging While KCAN Sleeps`_. For the OBD CAN, see
+go to sleep. OVMS then takes the charge data listed in `Charging While KCAN Sleeps`_ from FCAN. For the OBD CAN, see
 `OBD Diagnostics (optional)`_.
 
 The adapter is an extension of the car harness. All pins are connected straight through. The CAN pairs are
@@ -376,8 +376,9 @@ Charging While KCAN Sleeps
 During an AC charge, the car can stop the traffic on KCAN. FCAN then continues to send the charge data. When KCAN
 has no traffic for 10 s, OVMS takes these values from FCAN:
 
-* SoC (0x131), pack current / voltage / power and charge current / power (0x191), charging state, type and time to
-  full (0x594), pack temperature (0x59E) and energy content (0x5CA)
+* SoC (0x131), charging state, type and time to full (0x594), pack temperature (0x59E) and energy content (0x5CA)
+* Pack current / voltage / power and charge current / power (0x191). These always come from FCAN, also while KCAN is
+  awake.
 * The plug, charge and climate status of the battery control unit (see `Climate and Charge Status`_)
 
 Notes:
@@ -391,6 +392,8 @@ Notes:
   always takes it from FCAN, because some cars do not send it on KCAN.
 * ``power can2 off`` stops the use of FCAN until ``can can2 start listen 500000`` or a module restart. Without FCAN,
   the battery current, voltage and power do not update, and the charge current and power do not show the battery side.
+  Without mains values, ``v.c.voltage`` is a copy of the battery voltage. During a charge it then stays at the last
+  known battery voltage, or at 0 V if there is none.
 
 -------------------
 Diagnostic Commands
