@@ -89,6 +89,7 @@ enum ProfileOperation : uint8_t {
   PO_CLIMATE       = 0x02,  // climatise (preconditioning)
   PO_ALLOW_BATTERY = 0x04,  // climatise without external supply (use HV battery)
 };
+inline bool operationNeedsMains(uint8_t op) { return (op & PO_CHARGING) || !(op & PO_ALLOW_BATTERY); }
 
 // ⚠⚠ HARD SAFETY LIMIT — the BCU must NEVER be written a maxCurrent above 0x20 (32 A). A higher
 // value BREAKS the car's charging and requires a dealer/factory reset to recover (confirmed on-car).

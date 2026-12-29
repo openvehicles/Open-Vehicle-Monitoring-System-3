@@ -130,7 +130,12 @@ template<typename T> T Atomic_Get(volatile const T& variable) { return __atomic_
 template<typename T> T Atomic_Swap(volatile T& variable, T newVal) {
     return __atomic_exchange_n(&variable, newVal, __ATOMIC_SEQ_CST);
 }
+// Optional test hook run once before the next Atomic_SwapIf, e.g. to let another task get there first.
+extern std::function<void()> g_swap_hook;
 template<typename T> bool Atomic_SwapIf(volatile T& variable, T checkval, T newVal) {
+    auto hook = g_swap_hook;
+    g_swap_hook = nullptr;
+    if (hook) hook();
     return __atomic_compare_exchange_n(&variable, &checkval, newVal, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
@@ -155,6 +160,8 @@ typedef std::function<void(std::string, void*)> EventCallback;
 struct OvmsEvents {
     struct Entry { std::string caller, event; EventCallback cb; };
     std::vector<Entry> entries;
+    bool in_events_task = false;  // set by a test that plays the events task
+    bool IsEventsTask() { return in_events_task; }
     void RegisterEvent(std::string caller, std::string event, EventCallback cb) {
         entries.push_back({caller, event, cb});
     }
@@ -225,6 +232,9 @@ inline std::map<std::string, void*>& mock_metric_registry() {
     return registry;
 }
 
+// Optional test hook run on every numeric SetValue, with the metric's name.
+extern std::function<void(const std::string&)> g_metric_hook;
+
 template<typename T>
 struct OvmsMetric {
     std::string name;
@@ -235,6 +245,7 @@ struct OvmsMetric {
     void SetValue(T v)              {
         g_metrics.numbers[name] = static_cast<double>(v);
         g_metrics.writes[name]++;
+        if (auto hook = g_metric_hook) hook(name);
     }
     void SetValue(T v, int /*unit*/) { SetValue(v); }  // unit arg used by real metrics, ignored here
     void Clear()                    { g_metrics.numbers.erase(name); }
@@ -628,6 +639,7 @@ struct OvmsVehicle {
     // Scheduled climate restart state of the real OvmsVehicle (protected there).
     bool m_climate_restart = false;
     int  m_climate_restart_ticker = 0;
+    bool m_climate_retry = false;
 
     // Allocate a real canbus per registered bus so the command/wake/heartbeat paths
     // (which call m_canN->WriteStandard/WriteExtended/GetErrorState) have a live object

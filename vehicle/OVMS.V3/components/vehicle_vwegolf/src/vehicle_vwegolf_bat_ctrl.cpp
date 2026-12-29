@@ -47,6 +47,12 @@ static uint32_t BapNowMs() {
     return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
 }
 
+// Why OVMS does not send a start (see StartCheckBegin), or why the car refused it. Goes into the alert.
+static const char* const kIgnitionOnText = "the ignition is on";
+static const char* const kUnpluggedText  = "the charge cable is not plugged in";
+static const char* const kUnlockedText   = "the charge cable is not locked";
+static const char* const kNoPowerText    = "no power from the charging station";
+
 // ---------------------------------------------------------------------------
 // Command entry
 // ---------------------------------------------------------------------------
@@ -57,6 +63,14 @@ const char* VWeGolfBatteryControl::AlertSubtype(BcOp op) {
     return (op == BC_CHARGE || op == BC_SET_CURRENT) ? "xvg.charge" : "xvg.climate";
 }
 
+bool VWeGolfBatteryControl::Refuse(BcOp op, const char* why) {
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s refused: %s", OpName(op), why);
+    ESP_LOGW(TAG, "%s", msg);
+    MyNotify.NotifyString("alert", AlertSubtype(op), msg);
+    return false;
+}
+
 bool VWeGolfBatteryControl::RefuseBusy(BcOp op) {
     // One command at a time: profile 0 is a single shared scratchpad, so a second command would
     // re-arm it under the first one's trigger. The OCU queues; we refuse and say so.
@@ -64,14 +78,14 @@ bool VWeGolfBatteryControl::RefuseBusy(BcOp op) {
     // releasing the bus wake, for up to ~2 s.
     const char* state = m_phase == CP_DONE ? "still finishing — try again in a few seconds"
                                            : "still running — try again shortly";
-    char msg[128];
-    snprintf(msg, sizeof(msg), "%s refused: a %s command is %s", OpName(op), OpName(), state);
-    ESP_LOGW(TAG, "%s", msg);
-    MyNotify.NotifyString("alert", AlertSubtype(op), msg);
-    return false;
+    char why[96];
+    snprintf(why, sizeof(why), "a %s command is %s", OpName(), state);
+    return Refuse(op, why);
 }
 
 bool VWeGolfBatteryControl::StartRemote(BcOp op, bool enable, uint16_t param) {
+    // As the OCU does: no remote start with the ignition on. Checked before the wake, so nothing is sent.
+    if (enable && isTriggerOp(op) && IgnitionOn()) return Refuse(op, kIgnitionOnText);
     if (!Busy()) return Begin(op, enable, param);
     // A repeat of the command in flight, while it can still succeed or after it has: not started again,
     // its own outcome follows. After a failure (CP_DONE, not confirmed) it is refused like any other
@@ -251,6 +265,9 @@ bool VWeGolfBatteryControl::Begin(BcOp op, bool enable, uint16_t param) {
     m_tx_fail       = false;
     m_have_profile0 = false;
     m_arm_skipped   = false;
+    m_seen_unlocked = false;
+    m_start_cause   = nullptr;
+    m_no_power      = false;
     m_bcu_seen      = false;
     m_list_state    = isCliOp() ? LIST_PENDING : LIST_NONE;  // CLI read/write ops publish PENDING to poll
     m_profile_count = 0;
@@ -355,18 +372,7 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
                         if (SendProfileSetWrite()) m_phase = CP_CONFIRM;
                         break;
                     }
-                    // Profile was read but the arm TX failed earlier — retry the arm. Advance the
-                    // same way the reply path does: SET_CURRENT / skipped-arm -> CP_CONFIRM (with a
-                    // trigger if skipped); a real write -> CP_ARM_WAIT (trigger on the write echo).
-                    if (SendArm()) {
-                        // Mirror the reply path (see the "49 59 bx" handler): SET_CURRENT waits for
-                        // the write echo in CP_ARM_WAIT when it must auto-apply (re-fire the start for
-                        // a running charge), else CP_CONFIRM; climate/charge trigger immediately on a
-                        // skipped arm, else wait for the echo in CP_ARM_WAIT.
-                        if (m_op == BC_SET_CURRENT)   m_phase = m_apply ? CP_ARM_WAIT : CP_CONFIRM;
-                        else if (m_arm_skipped)     { SendTrigger(m_enable); m_phase = CP_CONFIRM; }
-                        else                          m_phase = CP_ARM_WAIT;
-                    }
+                    ArmAndAdvance();  // profile was read but the arm TX failed earlier — retry the arm
                 } else {
                     // Re-request the profile array ONLY. Do NOT re-send the handshake here:
                     // registration is already complete, and re-registering every retry churns the
@@ -417,6 +423,8 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
     (void)m_phase_secs;
 #endif
 
+    if (m_phase == CP_START_CHECK) StartCheckTick();
+
     // BC_TIMER_LIST collection window: the BCU dribbles the timer records + mask over a few seconds
     // after the wake. Once the window elapses, publish whatever arrived (a never-programmed slot may
     // not broadcast, so we don't wait for all four). If nothing arrived, stay PENDING and let the
@@ -433,7 +441,8 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
         }
     }
 
-    if (m_wake_hold > 0) m_wake_hold--;
+    // Not counted down during the start check (it ends by itself): the car can take 10 s to answer the start.
+    if (m_wake_hold > 0 && m_phase != CP_START_CHECK) m_wake_hold--;
     if (m_wake_hold == 0) {
         // Terminal outcome (fires once): release the NM. Success needs no separate notification
         // (climate is reflected in ms_v_env_hvac, charge on 0x594); on failure it notifies with the
@@ -459,7 +468,10 @@ void VWeGolfBatteryControl::Ticker1(bool bus_alive) {
             // Every command (ON, OFF, SET_CURRENT) reads profile 0 first to arm the matching op, so a
             // missing read is always a valid failure cause.
             const char* cause =
-                m_refused   ? "not started by the car (it processed the start and reported it failed)"
+                m_start_cause ? m_start_cause
+                : m_refused && isStart() && m_no_power && bap::egolf::operationNeedsMains(m_armed_op)
+                            ? kNoPowerText
+                : m_refused ? "not started by the car (it processed the start and reported it failed)"
                 : RejectionText(rejected, sizeof(rejected)) ? rejected
                 : m_tx_fail ? "CAN transmit error (try 'can can3 reset')"
                 : m_trigger_answered
@@ -587,6 +599,8 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
         // one to another client's request, and setting CP_DONE here would never be reset (Ticker1 is
         // idle) and would block every later command.
         if (m_phase == CP_IDLE || m_phase == CP_DONE) return;
+        // PlugState is only read (StartCheckBegin): an error there is no answer, not a refused command.
+        if (el.func == bap::egolf::FUNC_PLUG_STATE) return;
         // A BAP ERROR is a DEFINITIVE rejection (e.g. charge not possible when unplugged), NOT a
         // dropped reply — so STOP immediately: end the command and do NOT keep re-firing the trigger
         // (the Ticker1 backstop retries only while the phase is live; CP_DONE stops it). Retrying
@@ -638,6 +652,12 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
             m_phase = CP_DONE;
             if (m_wake_hold > 2) m_wake_hold = 2;  // release soon, small grace
         }
+        return;
+    }
+
+    if (m_phase == CP_START_CHECK && el.func == bap::egolf::FUNC_PLUG_STATE &&
+        (el.opcode == bap::OP_STATUS || el.opcode == bap::OP_HEARTBEAT)) {
+        StartCheckPlug(el.body, el.bodyLen);
         return;
     }
 
@@ -774,7 +794,6 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
             for (size_t i = 0; !ares.malformed && i < n; i++) {
                 if (profs[i].position == 0) {  // the global / immediate profile
                     m_profile0 = profs[i];
-                    m_have_profile0 = true;
                     // Reflect the car's stored global-profile settings so the app shows real values
                     // (ms_v_charge_climit flows to the server-v2 status record automatically). Only
                     // the fields that are meaningful for profile 0: maxCurrent (the charge-current
@@ -793,6 +812,9 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
                     if (m_profile0.temperatureRaw != 0xFF)  // 0xFF = unset/padding
                         StandardMetrics.ms_v_env_cabinsetpoint->SetValue(
                             bap::egolf::rawToTemp(m_profile0.temperatureRaw), Celcius);
+                    // Set only now: with it, the Ticker1 backstop writes the arm without the start check,
+                    // and setting the metrics above can let that task run.
+                    m_have_profile0 = true;
                     // Window heating already as requested: done, with no arm and no trigger (see
                     // HeaterAlreadyAsRequested). A stop for an idle heater left the BCU in
                     // Processing with no Result for 25 s [WIRE]. Needs a ClimateState since the command
@@ -810,22 +832,7 @@ void VWeGolfBatteryControl::IncomingBapStatus(const CAN_frame_t* p_frame) {
                                      OpName(), (unsigned)m_hs_state);
                         break;
                     }
-                    if (!SendArm()) break;  // arm TX failed; the CP_PROFILE backstop re-arms
-                    if (m_op == BC_SET_CURRENT) {
-                        // Idle: confirm on the write echo (0xbX), no trigger. Auto-apply (charging):
-                        // wait for the echo, then re-fire the start (handled in CP_ARM_WAIT).
-                        m_phase = m_apply ? CP_ARM_WAIT : CP_CONFIRM;
-                    } else if (m_arm_skipped) {
-                        // Op already correct -> no write, so no echo is coming -> trigger immediately
-                        // (there's no stale-op race when nothing was written).
-                        SendTrigger(m_enable);
-                        m_phase = CP_CONFIRM;
-                    } else {
-                        // Wait for the arm-write echo (0xbX) BEFORE the trigger — firing it now would
-                        // race the multi-frame write (~1.5 s to be acked) and run the stale op.
-                        m_phase = CP_ARM_WAIT;
-                    }
-                    m_phase_secs = 0;
+                    StartCheckBegin();  // then arm + trigger
                     break;
                 }
             }
@@ -1241,6 +1248,7 @@ void VWeGolfBatteryControl::HandlePlugState(const uint8_t* body, uint16_t len, c
 
     const uint8_t prev = m_plug_lock_state;
     m_plug_lock_state = ps.lockState;
+    m_no_power = ps.plugState == 1 && ps.supplyState == 0;
 
     m_ms_plug_state->SetValue(plug);
     m_ms_plug_supply->SetValue(supply);
@@ -1293,6 +1301,77 @@ bool VWeGolfBatteryControl::HeaterAlreadyAsRequested() const {
     if (!m_enable) return !running;
     const uint8_t want = HeatBits();
     return running && want != 0 && (m_hs_heaters & want) == want;
+}
+
+bool VWeGolfBatteryControl::IgnitionOn() {
+    return StandardMetrics.ms_v_env_awake->AsBool();  // terminal 15 (0x3C0), off while KCAN sleeps
+}
+
+void VWeGolfBatteryControl::StartCheckBegin() {
+    // The cable matters only for the start of an operation that needs mains power. Not while a charge runs
+    // either: the lock can read "unlocked" then [WIRE].
+    if (!isStart() || !bap::egolf::operationNeedsMains(ArmedProfile().operation) ||
+        StandardMetrics.ms_v_charge_inprogress->AsBool()) {
+        ArmAndAdvance();
+        return;
+    }
+    // Ask now instead of using the last PlugState: the wake itself locks the cable, so the state from before
+    // it is wrong. It was right 0.6-0.9 s after the wake [WIRE].
+    // Timed in ms, not in ticks: ticks delayed by a busy events task arrive in a burst.
+    m_check_start_ms = BapNowMs();
+    m_seen_unlocked = false;
+    m_phase_secs = 0;
+    m_phase = CP_START_CHECK;
+    SendPlugGet();
+}
+
+void VWeGolfBatteryControl::StartCheckPlug(const uint8_t* body, uint16_t len) {
+    using namespace bap::egolf;
+    PlugState ps;
+    if (!decodePlugState(body, len, ps)) return;
+    if (StandardMetrics.ms_v_charge_inprogress->AsBool()) {  // started since StartCheckBegin()
+        if (EndStartCheck(CP_PROFILE)) ArmAndAdvance();
+        return;
+    }
+    m_seen_unlocked = ps.plugState == 1 && ps.lockSetup == 0;
+    if (ps.plugState > 1 || ps.lockSetup > 1) return;  // init / unknown: ask again
+    if (ps.plugState == 0) {
+        // Not in the first second, as a precaution: the BCU's GetAll after a wake can carry "unplugged" as a
+        // start-up value with the cable plugged in [WIRE]. Not seen in a PlugState of its own.
+        if (BapNowMs() - m_check_start_ms >= kUnpluggedMinMs && EndStartCheck(CP_DONE)) FailStart(kUnpluggedText);
+        return;
+    }
+    // The lock can still change shortly after the wake: ask again, StartCheckTick() gives up.
+    if (m_seen_unlocked) return;
+    // Not the supply: without it the BCU accepts the start and works on it for 10 s [WIRE]. If it then
+    // reports a failure, Ticker1 gives the missing supply as the reason.
+    if (EndStartCheck(CP_PROFILE)) ArmAndAdvance();
+}
+
+void VWeGolfBatteryControl::StartCheckTick() {
+    if (BapNowMs() - m_check_start_ms < kStartCheckMs) {
+        SendPlugGet();
+        return;
+    }
+    const bool unlocked = m_seen_unlocked;
+    if (unlocked && !StandardMetrics.ms_v_charge_inprogress->AsBool()) {
+        if (EndStartCheck(CP_DONE)) FailStart(kUnlockedText);
+        return;
+    }
+    if (!EndStartCheck(CP_PROFILE)) return;
+    if (!unlocked) ESP_LOGW(TAG, "%s START: the car did not report the plug state, sending it unchecked", OpName());
+    ArmAndAdvance();
+}
+
+bool VWeGolfBatteryControl::EndStartCheck(ClimatePhase next) {
+    // The CAN RX task can get the awaited PlugState just while Ticker1 gives up: only one of them may go on.
+    return Atomic_SwapIf(m_phase, CP_START_CHECK, next);
+}
+
+void VWeGolfBatteryControl::FailStart(const char* cause) {
+    m_start_cause = cause;
+    ESP_LOGW(TAG, "%s START not sent: %s", OpName(), cause);
+    FailCommand();
 }
 
 void VWeGolfBatteryControl::FailCommand() {
@@ -1547,7 +1626,40 @@ bool VWeGolfBatteryControl::SendProfileGet() {
     return true;
 }
 
-bool VWeGolfBatteryControl::SendArm() {
+void VWeGolfBatteryControl::SendPlugGet() {
+    auto sink = [this](const uint8_t* f, uint8_t d) -> bool { return TxFrame(f, d); };
+    bap::SendResult r = bap::sendElement(sink, bap::OP_GET, bap::egolf::kLsg, bap::egolf::FUNC_PLUG_STATE,
+                                         nullptr, 0);
+    if (!r.ok()) ESP_LOGW(TAG, "PlugState GET TX rejected");  // the next tick asks again
+}
+
+void VWeGolfBatteryControl::ArmAndAdvance() {
+    // Every start passes here before profile 0 is written: the ignition can have been switched on since the
+    // command was accepted.
+    if (isStart() && IgnitionOn()) {
+        FailStart(kIgnitionOnText);
+        return;
+    }
+    m_phase = CP_PROFILE;    // stays if the arm TX fails: the CP_PROFILE backstop re-arms
+    if (!SendArm()) return;
+    if (m_op == BC_SET_CURRENT) {
+        // Idle: confirm on the write echo (0xbX), no trigger. Auto-apply (charging):
+        // wait for the echo, then re-fire the start (handled in CP_ARM_WAIT).
+        m_phase = m_apply ? CP_ARM_WAIT : CP_CONFIRM;
+    } else if (m_arm_skipped) {
+        // Op already correct -> no write, so no echo is coming -> trigger immediately
+        // (there's no stale-op race when nothing was written).
+        SendTrigger(m_enable);
+        m_phase = CP_CONFIRM;
+    } else {
+        // Wait for the arm-write echo (0xbX) BEFORE the trigger — firing it now would
+        // race the multi-frame write (~1.5 s to be acked) and run the stale op.
+        m_phase = CP_ARM_WAIT;
+    }
+    m_phase_secs = 0;
+}
+
+bap::egolf::Profile VWeGolfBatteryControl::ArmedProfile() const {
     // Read-modify-write the global "Optionen" profile (pos 0). Take the record the BCU just handed
     // back (m_profile0), change ONLY the field this command owns, and leave everything else exactly
     // as read (target temperature, min charge %, hold-times, provider id, name, and the user's
@@ -1611,10 +1723,15 @@ bool VWeGolfBatteryControl::SendArm() {
         case BC_TIMER_ENABLE:
             // SendArm() is never reached for these (the list handler returns before arming; BC_PROFILE_SET
             // has its own SendProfileSetWrite(); timer ops never call it). Leave the profile untouched so
-            // the skip-write path below emits nothing even if this were ever reached — these ops must
+            // the skip-write path in SendArm() emits nothing even if this were ever reached — these ops must
             // never arm/trigger profile 0.
             break;
     }
+    return p;
+}
+
+bool VWeGolfBatteryControl::SendArm() {
+    bap::egolf::Profile p = ArmedProfile();
     // ⚠ HARD SAFETY CLAMP (see kMaxCurrentHardLimit): NEVER write a maxCurrent above 0x20 — a higher
     // value bricks the car's charging until a factory reset. This is the single chokepoint EVERY
     // profile write passes through, so it also guards the climate/charge path where maxCurrent is
