@@ -63,9 +63,10 @@ Select the VW e-Golf vehicle module. OVMS shows data when the car is awake.
 To use the optional OBD diagnostics:
 
 1. Make sure that the OBD CAN is connected to can1 (see `Adapter`_).
-2. Enter ``config set xvg obd.enable yes``.
-3. Charge the car for a minimum of 10 minutes.
-4. Enter ``xvg obd status``. Make sure that "Battery health" shows a capacity in Ah.
+2. Read the warning about the anti-theft alarm in `OBD Diagnostics (optional)`_.
+3. Enter ``config set xvg obd.enable yes``.
+4. Charge the car for a minimum of 10 minutes.
+5. Enter ``xvg obd status``. Make sure that "Battery health" shows a capacity in Ah.
 
 If ``xvg.b.variant`` shows 0, set the battery variant (see `Battery Variant`_).
 
@@ -471,6 +472,25 @@ OBD Diagnostics (optional)
 
 OVMS can read battery and charge data from the control units of the car through the OBD CAN. OVMS only reads
 data. It does not write data, change the coding or adaptations, or erase fault codes.
+
+.. warning::
+  On some cars, OBD requests cause an anti-theft alarm while the car is locked. This can occur if the adaptation
+  "OBD Alarm" in control unit 09 is active. Examine this adaptation with VCDS or OBDeleven before you set the
+  diagnostics to on. The setting is not the same on all cars. Some cars have the factory setting ``not_active``.
+
+  If the adaptation is active, you have two options:
+
+  * Keep the diagnostics off.
+  * Set the adaptation ``IDE04928-ENG142249-Anti-theft protection-OBD Alarm`` to ``not_active``. The car then does
+    not give an alarm if a person uses the OBD port while the car is locked. The other alarm functions do not
+    change.
+
+  To do a test after you set the diagnostics to on:
+
+  1. Start a charge without a departure timer.
+  2. Lock the car.
+  3. Stay near the car for 2 minutes.
+  4. If the alarm starts, unlock the car. Then enter ``config set xvg obd.enable no``.
 
 * The diagnostics are off by default. To set them to on, enter ``config set xvg obd.enable yes``. The read
   commands also need this setting.
