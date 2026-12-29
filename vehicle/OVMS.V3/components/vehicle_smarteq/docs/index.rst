@@ -189,7 +189,7 @@ xsq ddt4list                List all available DDT4all commands (see below for d
 xsq canwrite <params>       Send custom CAN command (see below for details)
 xsq calcadc [voltage]       Recalculate ADC factor (optional: 12V voltage override)
 xsq wakeup                  Wake up the car
-xsq ed4scan                 Output ED4scan-like BMS diagnostic data
+xsq ed4scan                 Output ED4scan-like BMS diagnostic data (also available in Web UI: Vehicle → ED4scan Data / ``/xsq/ed4scan``)
 xsq preset                  Apply smart EQ config preset
 xsq default                 Set smart EQ config to default values
 xsq tpms stat               Show smartEQ TPMS status incl. battery & missing

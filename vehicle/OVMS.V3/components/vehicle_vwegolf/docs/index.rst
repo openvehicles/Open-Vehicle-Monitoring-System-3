@@ -18,13 +18,14 @@ The adapter connects to the harness connector of the J533 gateway. It gives OVMS
 Bus                     OVMS bus DB9 pins (H / L) Use
 ======================= ======== ================ =============================================================
 Comfort CAN (KCAN)      can3     8 / 6            Data while the car is awake, and all commands
-Powertrain CAN (FCAN)   can2     5 / 4            Charge data while KCAN is asleep, 0x191 (listen-only)
+Powertrain CAN (FCAN)   can2     5 / 4            Battery current / voltage, charge data (listen-only)
 OBD CAN                 can1     7 / 2            Battery and charger data (optional)
 ======================= ======== ================ =============================================================
 
 While the car is awake, the gateway also sends the powertrain data on KCAN. On some cars, it does not send the
-battery current and voltage (0x191) there. OVMS then takes this frame from FCAN. During an AC charge, KCAN can go to
-sleep. OVMS then uses FCAN, see `Charging While KCAN Sleeps`_. For the OBD CAN, see `OBD Diagnostics (optional)`_.
+battery current and voltage (0x191) there. Thus OVMS always takes this frame from FCAN. During an AC charge, KCAN can
+go to sleep. OVMS then takes the charge data listed in `Charging While KCAN Sleeps`_ from FCAN. For the OBD CAN, see
+`OBD Diagnostics (optional)`_.
 
 The adapter is an extension of the car harness. All pins are connected straight through. The CAN pairs are
 twisted pairs (for example from CAT6 cable). The part number of the connector is VW 8E0972420. Buy the male and the
@@ -208,6 +209,10 @@ Cabin Climate Control
   ``xvg charge profile set 0 temp <°C>`` (see `Charge Profiles and Departure Timers`_).
 * A climate start sets "climatise on battery power" in profile 0. Thus climate control also operates when the car
   is not plugged in.
+* The ignition must be off. If the ignition is on, OVMS refuses a climate start and sends nothing to the car. The
+  alert gives the reason "the ignition is on".
+* If the ignition is on when a scheduled climate start is due, OVMS tries again every 10 s while the schedule is
+  active. When the car is ready to drive (READY), the schedule stops.
 * Climate control heats or cools the cabin only. For window heating, see `Window Heating`_.
 
 --------------
@@ -226,6 +231,8 @@ Command                           Function
 ``xvg windowheat on|off rear``    Rear window only (experimental)
 ================================= ===========================================================
 
+* To start window heating, the ignition must be off. If the ignition is on, OVMS refuses the start and sends nothing
+  to the car.
 * The car's own remote control always switches both windows. Switching one window only is experimental.
 * A command is done when the car reports the heater state: running after ``on``, stopped after ``off``. If the
   car does not report this, the command fails with "not started by the car" or "not stopped by the car".
@@ -260,6 +267,20 @@ Command                           Function
 ``charge current <A>``            Set the current limit in profile 0, 2 A to 32 A (32 A = Max)
 ================================= ===========================================================================
 
+* Before a charge start, OVMS examines the ignition and the charge cable. OVMS does not start the charge in these
+  conditions:
+
+  * The ignition is on. OVMS does not wake the car.
+  * The charge cable is not plugged in.
+  * The charge cable is not locked.
+
+  In these conditions, OVMS does not change profile 0. It sends an alert with the reason, for example "the charge
+  cable is not locked".
+* When OVMS wakes the car, the car can lock the charge cable. Thus OVMS waits approximately 5 s for the lock. If the
+  car does not report the cable status in this time, OVMS sends the charge start without this check.
+* While a charge is in progress, OVMS does not examine the charge cable.
+* OVMS also sends the charge start if the charging station gives no power. If the start fails and there is still no
+  power, the alert gives the reason "no power from the charging station".
 * ``charge start`` uses the charge limit of profile 0. If profile 0 has no limit (``xvg charge profile list``
   shows ``-`` under TgtSoC), the car charges to 100 %.
 * OVMS has no command to go back to charging by departure timer after ``charge start``.
@@ -375,8 +396,9 @@ Charging While KCAN Sleeps
 During an AC charge, the car can stop the traffic on KCAN. FCAN then continues to send the charge data. When KCAN
 has no traffic for 10 s, OVMS takes these values from FCAN:
 
-* SoC (0x131), pack current / voltage / power and charge current / power (0x191), charging state, type and time to
-  full (0x594), pack temperature (0x59E) and energy content (0x5CA)
+* SoC (0x131), charging state, type and time to full (0x594), pack temperature (0x59E) and energy content (0x5CA)
+* Pack current / voltage / power and charge current / power (0x191). These always come from FCAN, also while KCAN is
+  awake.
 * The plug, charge and climate status of the battery control unit (see `Climate and Charge Status`_)
 
 Notes:
@@ -386,9 +408,12 @@ Notes:
   through (approximately 70 per second). Thus the CPU load stays low. OVMS sets the filter again each time ``can2``
   starts, for example after ``can can2 start``. For a capture without the filter, clear it with
   ``can can2 setaccfilter`` (no arguments).
-* While KCAN is awake, OVMS ignores the FCAN frames, because KCAN sends the same values. The exception is 0x191:
-  some cars send it only on FCAN. If KCAN is awake but sends no 0x191 for 10 s, OVMS takes 0x191 from FCAN.
-* ``power can2 off`` stops the use of FCAN until ``can can2 start listen 500000`` or a module restart.
+* While KCAN is awake, OVMS ignores the FCAN frames, because KCAN sends the same values. The exception is 0x191: OVMS
+  always takes it from FCAN, because some cars do not send it on KCAN.
+* ``power can2 off`` stops the use of FCAN until ``can can2 start listen 500000`` or a module restart. Without FCAN,
+  the battery current, voltage and power do not update, and the charge current and power do not show the battery side.
+  Without mains values, ``v.c.voltage`` is a copy of the battery voltage. During a charge it then stays at the last
+  known battery voltage, or at 0 V if there is none.
 
 -------------------
 Diagnostic Commands

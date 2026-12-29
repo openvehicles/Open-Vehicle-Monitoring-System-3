@@ -207,6 +207,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     static void WebCfgADC(PageEntry_t& p, PageContext_t& c);
     static void WebCfgTrickle(PageEntry_t& p, PageContext_t& c);
     static void WebCfgBattery(PageEntry_t& p, PageContext_t& c);
+    static void WebDispED4scan(PageEntry_t& p, PageContext_t& c);
 #endif
 
     // --- Config / Features ---
