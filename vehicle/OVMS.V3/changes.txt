@@ -1,6 +1,13 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- VW e-Golf: OVMS checks the car before a remote start and says what is missing, instead of sending
+    the start and reporting a general error. Climate, window heating and charge starts are refused
+    while the ignition is on. A charge start also needs the charge cable plugged in and locked (OVMS
+    waits approximately 5 s for the lock after the wake). If something is missing, OVMS does not
+    change profile 0 and does not send the start. If the car reports a charge start as failed and the
+    charging station gives no power, the alert says so. Alerts on xvg.climate / xvg.charge, e.g.
+    "Charge command failed: the charge cable is not locked".
 - smart EQ: added ED4scan Data web UI page (`/xsq/ed4scan`, Vehicle → ED4scan Data) displaying
     live BMS, EVC and OBL diagnostic data analogous to `xsq ed4scan` (serial/ident numbers, SOH,
     HV contactor cycles, SOC kernel & recalibration, battery state, 12V DCDC, OBL charger/leakage,

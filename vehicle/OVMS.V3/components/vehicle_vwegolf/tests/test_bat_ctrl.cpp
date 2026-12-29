@@ -106,6 +106,17 @@ static void inject_arm_echo(OvmsVehicleVWeGolf* v) {
     inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, {0xb1, 0x00, 0x00, 0x01});
 }
 
+// The BCU's answer to the PlugState GET of a charge start. Default: plugged in, locked, supply on.
+static void inject_plug(OvmsVehicleVWeGolf* v, uint8_t lock = 0x1f, uint8_t supply_plug = 0x11) {
+    inject_bap_status(v, bap::egolf::FUNC_PLUG_STATE, {lock, supply_plug});
+}
+
+// Terminal 15 (0x3C0), not READY.
+static void set_ignition(OvmsVehicleVWeGolf* v, bool on) {
+    auto f = make_kcan_frame(v, 0x3C0, {0x00, 0x00, (uint8_t)(on ? 0x03 : 0x00), 0x00});
+    v->IncomingFrameCan3(&f);
+}
+
 // Build a profile-array STATUS body (arrayId 0x29 full list) carrying ONE global profile at
 // pos 0, with the given operation byte and a recognizable field set so a test can verify the
 // arm sets the op deterministically while preserving every other stored byte.
@@ -649,6 +660,8 @@ void test_charge_start_sequence() {
     // while preserving every other byte, then triggers. (On-car: leaving on-battery set made a charge
     // start run climate-on-battery when unplugged.)
     inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    CHECK(arm_write_body(kcan(v)).empty(), "nothing is written before the plug state is known");
+    inject_plug(v);
     auto arm = arm_write_body(kcan(v));
     CHECK(arm.size() >= 4 + 20, "charge arm carries a full RA0 record");
     if (arm.size() >= 4 + 20) {
@@ -795,7 +808,8 @@ void test_error_aborts_no_retry_no_confirm() {
     // hammering the BCU and could then falsely confirm on a stray later echo.)
     v->CommandStartCharge();
     advance_to_profile_phase(v);
-    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));  // arm
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    inject_plug(v);                                                                    // arm
     inject_arm_echo(v);                                                                // echo -> trigger
     CHECK(sent_trigger(kcan(v)), "charge trigger fired");
     kcan(v)->tx_log.clear();
@@ -832,7 +846,8 @@ void test_error_code_named() {
     auto* v = new OvmsVehicleVWeGolf();
     v->CommandStartCharge();
     advance_to_profile_phase(v);
-    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));  // arm
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    inject_plug(v);                                                                    // arm
     inject_arm_echo(v);                                                                // -> trigger
     auto err = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x58, 0x42});
     v->IncomingFrameCan3(&err);
@@ -1363,6 +1378,14 @@ static void tick_secs(OvmsVehicleVWeGolf* v, int n) {
     for (int i = 0; i < n; i++) call_ticker1(v, t++);
 }
 
+// The same with the clock running, for code that measures time.
+static void clock_secs(OvmsVehicleVWeGolf* v, int n) {
+    for (int i = 0; i < n; i++) {
+        g_tick_count += 1000;  // mock: 1 tick = 1 ms
+        tick_secs(v, 1);
+    }
+}
+
 static const std::vector<uint8_t> kCsBattLow = {0x00, 0x00, 0x00, 0x0a, 0x00, 0xab, 0x00};
 
 // Notifications fire on an observed transition into an abort value, once. The normal end of a remote
@@ -1753,6 +1776,7 @@ static std::vector<uint8_t> arm_record(OvmsVehicleVWeGolf* v, uint8_t op, uint8_
     advance_to_profile_phase(v);
     kcan(v)->tx_log.clear();
     inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array_op2(op, op2));
+    inject_plug(v);  // a charge start waits for it
     auto arm = arm_write_body(kcan(v));
     if (arm.size() < 4 + 20) return {};
     return std::vector<uint8_t>(arm.begin() + 4, arm.end());
@@ -2282,7 +2306,8 @@ void test_busy_guard() {
     v = new OvmsVehicleVWeGolf();
     v->CommandStartCharge();
     advance_to_profile_phase(v);
-    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));  // arm
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    inject_plug(v);                                                                    // arm
     inject_arm_echo(v);                                                                // -> trigger
     auto err = make_kcan_frame(v, BAP_STS_ID, {0x79, 0x58});  // OP_ERROR, func 0x18 -> CP_DONE
     v->IncomingFrameCan3(&err);
@@ -3499,6 +3524,423 @@ void test_timer_mask_write_3_timers() {
     delete v;
 }
 
+// Number of PlugState GETs "19 50" sent.
+static int plug_gets(canbus* bus) {
+    int n = 0;
+    for (auto& f : ext_frames(bus, BAP_CMD_ID))
+        if (f.len == 2 && f.data[0] == 0x19 && f.data[1] == 0x50) n++;
+    return n;
+}
+
+// Fresh vehicle with a charge start waiting for the plug state (profile 0 read with op 0x06).
+static OvmsVehicleVWeGolf* charge_to_plug_check() {
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    CHECK(v->CommandStartCharge() == Success, "charge start accepted");
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    CHECK(plug_gets(kcan(v)) == 1, "the plug state is requested once profile 0 is read");
+    return v;
+}
+
+static bool nothing_sent(OvmsVehicleVWeGolf* v) {
+    return arm_write_body(kcan(v)).empty() && !sent_trigger(kcan(v));
+}
+
+// The BCU works on the start for n seconds (Processing 39 58).
+static void processing_secs(OvmsVehicleVWeGolf* v, int n) {
+    for (int i = 0; i < n; i++) {
+        inject_bap_status(v, bap::egolf::FUNC_OPERATION_MODE, {}, bap::OP_HEARTBEAT);
+        clock_secs(v, 1);
+    }
+}
+
+// A charge start needs the cable plugged in and locked: otherwise profile 0 is not written, no
+// start goes out, and one alert says what is missing.
+void test_charge_start_plug_check() {
+    printf("\ntest_charge_start_plug_check\n");
+    struct Case { uint8_t lock, supply_plug; int secs; const char* alert; };
+    const Case cases[] = {
+        {0x0f, 0x00, 2, "Charge command failed: the charge cable is not plugged in"},
+        {0x0f, 0x11, 6, "Charge command failed: the charge cable is not locked"},
+        {0x0f, 0x01, 6, "Charge command failed: the charge cable is not locked"},
+    };
+    for (const Case& c : cases) {
+        auto* v = charge_to_plug_check();
+        inject_plug(v, c.lock, c.supply_plug);
+        for (int i = 0; i < c.secs; i++) {
+            clock_secs(v, 1);
+            inject_plug(v, c.lock, c.supply_plug);  // the answer to the GET of this tick
+        }
+        clock_secs(v, 1);
+        CHECK(nothing_sent(v), "nothing written, no start sent");
+        CHECK(MyNotify.count == 1 && MyNotify.last_subtype == "xvg.charge" && MyNotify.last_value == c.alert, c.alert);
+        CHECK(v->CommandClimateControl(true) == Success, "the next command is accepted");
+        delete v;
+    }
+
+    // Seen at a wake with the cable plugged in: supply off and not locked first, both on within 1 s.
+    auto* v = charge_to_plug_check();
+    inject_plug(v, 0x0f, 0x01);
+    inject_plug(v, 0x0f, 0x11);
+    CHECK(nothing_sent(v), "plugged in but not locked yet: still waiting");
+    inject_plug(v);
+    CHECK(!arm_write_body(kcan(v)).empty(), "locked and supplied: the start goes on without waiting for a tick");
+    inject_arm_echo(v);
+    CHECK(count_triggers(kcan(v), 1) == 1, "one start trigger");
+    inject_plug(v, 0x0f, 0x00);
+    inject_bap_status(v, bap::egolf::FUNC_OPERATION_MODE, {0x01});
+    clock_secs(v, VWEGOLF_BATCTRL_WAKE_SECS + 1);
+    CHECK(MyNotify.count == 0, "a plug state after the check does not fail the command");
+    delete v;
+}
+
+// How long OVMS waits for the lock.
+void test_plug_check_timing() {
+    printf("\ntest_plug_check_timing\n");
+    // Late lock after 3 s, and one single "unplugged" answer: both still start.
+    auto* v = charge_to_plug_check();
+    inject_plug(v, 0x0f, 0x00);
+    clock_secs(v, 1);
+    CHECK(plug_gets(kcan(v)) == 2, "asked again after 1 s");
+    inject_plug(v, 0x0f, 0x11);
+    clock_secs(v, 2);
+    inject_plug(v);
+    CHECK(!arm_write_body(kcan(v)).empty(), "locked after 3 s: the start goes on");
+    delete v;
+
+    // A tick right after the first request: two "unplugged" answers within the first second are not enough.
+    v = charge_to_plug_check();
+    call_ticker1(v, 1);
+    call_ticker1(v, 2);
+    g_tick_count += 900;
+    inject_plug(v, 0x0f, 0x00);
+    inject_plug(v, 0x0f, 0x00);
+    clock_secs(v, 1);
+    CHECK(MyNotify.count == 0, "'unplugged' in the first second does not refuse the start");
+    inject_plug(v);
+    CHECK(!arm_write_body(kcan(v)).empty(), "plugged in and locked after that: the start goes on");
+    delete v;
+
+    // Delayed ticks arrive in a burst: they don't use up the time for the lock.
+    v = charge_to_plug_check();
+    inject_plug(v, 0x0f, 0x11);
+    for (int i = 0; i < 8; i++) call_ticker1(v, i);
+    CHECK(MyNotify.count == 0, "eight ticks at once do not refuse the start");
+    inject_plug(v);
+    CHECK(!arm_write_body(kcan(v)).empty(), "locked after the burst: the start goes on");
+    delete v;
+
+    // "Locked" arrives just while the last tick gives up: the start goes on, once and without an alert.
+    v = charge_to_plug_check();
+    inject_plug(v, 0x0f, 0x11);
+    clock_secs(v, 4);
+    g_swap_hook = [v]() { inject_plug(v); };
+    clock_secs(v, 1);
+    CHECK(!g_swap_hook, "the last tick ends the check with an atomic swap");
+    g_swap_hook = nullptr;
+    CHECK(!arm_write_body(kcan(v)).empty(), "locked at the last tick: the start goes on");
+    inject_arm_echo(v);
+    clock_secs(v, 1);
+    CHECK(count_triggers(kcan(v), 1) == 1 && MyNotify.count == 0, "one start trigger, no alert");
+    delete v;
+
+    // Slow profile read (5 s) and no plug state (5 s): the car still gets its 10 s to answer the start.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandStartCharge();
+    advance_to_profile_phase(v);
+    clock_secs(v, 5);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    clock_secs(v, 5);
+    inject_arm_echo(v);
+    CHECK(count_triggers(kcan(v), 1) == 1, "start trigger after 10 s");
+    processing_secs(v, 11);
+    CHECK(MyNotify.count == 0, "still waiting for the car's answer");
+    inject_bap_status(v, bap::egolf::FUNC_OPERATION_MODE, {0x00});
+    clock_secs(v, 3);
+    CHECK(MyNotify.count == 1 && MyNotify.last_value.find("not started by the car") != std::string::npos,
+          "the alert gives the car's answer");
+    delete v;
+}
+
+// The answers that do not count, and the arm write after the check.
+void test_plug_check_answers() {
+    printf("\ntest_plug_check_answers\n");
+    // The ignition is switched on while OVMS waits for the lock.
+    OvmsVehicleVWeGolf* v;
+    for (int by_tick = 0; by_tick < 2; by_tick++) {
+        v = charge_to_plug_check();
+        if (!by_tick) inject_plug(v, 0x0f, 0x11);
+        clock_secs(v, 2);
+        set_ignition(v, true);
+        if (by_tick) clock_secs(v, 3);  // no plug state: the unchecked start is due
+        else         inject_plug(v);
+        clock_secs(v, 1);
+        CHECK(nothing_sent(v), "ignition on during the wait: nothing written, no start sent");
+        CHECK(MyNotify.count == 1 && MyNotify.last_value == "Charge command failed: the ignition is on",
+              "the alert names the ignition");
+        delete v;
+    }
+
+    // No usable answer (none, an error, or start-up values): sent unchecked after 5 s, as before.
+    for (int kind = 0; kind < 3; kind++) {
+        v = charge_to_plug_check();
+        if (kind == 1) inject_bap_status(v, bap::egolf::FUNC_PLUG_STATE, {0x41}, bap::OP_ERROR);
+        if (kind == 2) inject_plug(v, 0xff, 0xff);
+        clock_secs(v, 4);
+        CHECK(nothing_sent(v), "no plug state yet: waiting");
+        clock_secs(v, 1);
+        CHECK(!arm_write_body(kcan(v)).empty(), "no plug state after 5 s: the start goes out unchecked");
+        CHECK(plug_gets(kcan(v)) == 5, "five plug state requests");
+        CHECK(MyNotify.count == 0, "no alert");
+        delete v;
+    }
+
+    // The supply does not hold the start back, whatever its state.
+    for (int supply : {0x01, 0x21, 0xf1}) {
+        v = charge_to_plug_check();
+        inject_plug(v, 0x1f, (uint8_t)supply);
+        CHECK(!arm_write_body(kcan(v)).empty(), "plugged in and locked: sent");
+        delete v;
+    }
+
+    // The BCU's own reports from before the check do not count.
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    inject_plug(v, 0x0f, 0x00);
+    v->CommandStartCharge();
+    advance_to_profile_phase(v);
+    inject_plug(v, 0x0f, 0x00);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    clock_secs(v, 1);
+    CHECK(MyNotify.count == 0, "an older 'unplugged' does not refuse the start");
+    inject_plug(v);
+    CHECK(!arm_write_body(kcan(v)).empty(), "the answer to the request counts");
+    delete v;
+
+    // The arm write can't be sent after the check: the backstop sends it later, without a second check.
+    v = charge_to_plug_check();
+    kcan(v)->fail_tx = true;
+    inject_plug(v);
+    kcan(v)->fail_tx = false;
+    kcan(v)->tx_log.clear();
+    clock_secs(v, 4);
+    CHECK(!arm_write_body(kcan(v)).empty() && plug_gets(kcan(v)) == 0, "arm write repeated, plug state not");
+    delete v;
+}
+
+// A charge start the car reports as failed: "no power" only if the supply is still off then.
+void test_charge_start_no_power() {
+    printf("\ntest_charge_start_no_power\n");
+    for (int power_later = 0; power_later < 2; power_later++) {
+        auto* v = charge_to_plug_check();
+        inject_plug(v, 0x1f, 0x01);
+        inject_arm_echo(v);
+        CHECK(count_triggers(kcan(v), 1) == 1, "locked, no power: the start is sent");
+        processing_secs(v, 10);
+        if (power_later) inject_plug(v);
+        inject_bap_status(v, bap::egolf::FUNC_OPERATION_MODE, {0x00});
+        clock_secs(v, 3);
+        CHECK(MyNotify.count == 1 &&
+                  (MyNotify.last_value == "Charge command failed: no power from the charging station") == !power_later,
+              power_later ? "power is on: the general reason" : "the alert names the missing power");
+        delete v;
+    }
+    // The power arrives while the car works on the start: the start succeeds.
+    auto* v = charge_to_plug_check();
+    inject_plug(v, 0x1f, 0x01);
+    inject_arm_echo(v);
+    clock_secs(v, 1);
+    inject_plug(v);
+    inject_bap_status(v, bap::egolf::FUNC_OPERATION_MODE, {0x01});
+    clock_secs(v, 3);
+    CHECK(MyNotify.count == 0, "power arrives in time: no alert");
+    delete v;
+}
+
+// What else can happen while OVMS waits for the lock.
+void test_events_during_plug_check() {
+    printf("\ntest_events_during_plug_check\n");
+    // A charge starts by itself: the lock no longer matters ("unlocked" is possible during a charge).
+    for (int by_tick = 0; by_tick < 2; by_tick++) {
+        auto* v = charge_to_plug_check();
+        inject_plug(v, 0x0f, 0x11);
+        clock_secs(v, 2);
+        StandardMetrics.ms_v_charge_inprogress->SetValue(true);
+        if (by_tick) clock_secs(v, 3);
+        else         inject_plug(v, 0x0f, 0x11);
+        CHECK(!arm_write_body(kcan(v)).empty() && MyNotify.count == 0, "a charge has started: the start goes on");
+        delete v;
+    }
+
+    // The cable is pulled.
+    auto* v = charge_to_plug_check();
+    inject_plug(v, 0x0f, 0x11);
+    clock_secs(v, 2);
+    inject_plug(v, 0x0f, 0x00);
+    clock_secs(v, 1);
+    CHECK(nothing_sent(v) && MyNotify.count == 1 &&
+          MyNotify.last_value == "Charge command failed: the charge cable is not plugged in", "cable pulled: refused");
+    delete v;
+
+    // `xvg offline`.
+    v = charge_to_plug_check();
+    v->test_batctrl().Abort();
+    inject_plug(v);
+    clock_secs(v, 6);
+    CHECK(nothing_sent(v) && MyNotify.count == 0, "aborted: nothing sent, no alert");
+    delete v;
+
+    // The same command again, and a stop.
+    v = charge_to_plug_check();
+    CHECK(v->CommandStartCharge() == Success && MyNotify.count == 0, "repeated start: accepted");
+    CHECK(v->CommandStopCharge() == Fail && MyNotify.count == 1, "stop: refused, a command is in progress");
+    CHECK(nothing_sent(v), "neither ends the check");
+
+    // A second profile reply and somebody else's operation mode.
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    inject_bap_status(v, bap::egolf::FUNC_OPERATION_MODE, {0x01});
+    CHECK(nothing_sent(v) && plug_gets(kcan(v)) == 1, "second profile reply, 49 58 01: still waiting");
+    inject_plug(v);
+    inject_arm_echo(v);
+    CHECK(count_triggers(kcan(v), 1) == 1, "then one start");
+    delete v;
+
+    // The car rejects something else of the command.
+    v = charge_to_plug_check();
+    inject_plug(v, 0x0f, 0x11);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, {0x41}, bap::OP_ERROR);
+    inject_plug(v);
+    clock_secs(v, 3);
+    CHECK(nothing_sent(v) && MyNotify.count == 1, "profile error: ended with one alert");
+    CHECK(MyNotify.last_value.find("rejected") != std::string::npos, "it names the rejection, not the open lock");
+    delete v;
+
+    // The backstop tick runs while the profile reply is being handled (setting a metric can switch tasks).
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    v->CommandStartCharge();
+    advance_to_profile_phase(v);
+    clock_secs(v, VWEGOLF_BATCTRL_ARRAY_REPLY_SECS - 1);
+    kcan(v)->tx_log.clear();
+    g_metric_hook = [v](const std::string& name) {
+        if (name != StandardMetrics.ms_v_charge_climit->name) return;
+        g_metric_hook = nullptr;
+        call_ticker1(v, 1);
+    };
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x06));
+    CHECK(!g_metric_hook, "the tick ran");
+    g_metric_hook = nullptr;
+    CHECK(nothing_sent(v) && plug_gets(kcan(v)) == 1, "nothing written before the check");
+    delete v;
+}
+
+// No plug check: a stop, a charge that already runs (the lock can read "unlocked" then), a current change,
+// and climate / window heating, which OVMS starts with "climatise on battery power".
+void test_start_check_not_needed() {
+    printf("\ntest_start_check_not_needed\n");
+    struct Case { const char* what; bool charging; std::function<bool(OvmsVehicleVWeGolf*)> start; };
+    const Case cases[] = {
+        {"charge stop", false, [](OvmsVehicleVWeGolf* v) { return v->CommandStopCharge() == Success; }},
+        {"charge start while charging", true, [](OvmsVehicleVWeGolf* v) { return v->CommandStartCharge() == Success; }},
+        {"charge current", false, [](OvmsVehicleVWeGolf* v) { return v->CommandSetChargeCurrent(10) == Success; }},
+        {"charge current while charging", true, [](OvmsVehicleVWeGolf* v) { return v->CommandSetChargeCurrent(10) == Success; }},
+        {"climate start", false, [](OvmsVehicleVWeGolf* v) { return v->CommandClimateControl(true) == Success; }},
+        {"window heating start", false, [](OvmsVehicleVWeGolf* v) { return v->test_batctrl().WindowHeat(true, kBothWindows); }},
+    };
+    for (const Case& c : cases) {
+        g_metrics = MetricStore{};
+        MyNotify = OvmsNotify{};
+        auto* v = new OvmsVehicleVWeGolf();
+        StandardMetrics.ms_v_charge_inprogress->SetValue(c.charging);
+        inject_plug(v, 0x0f, 0x00);
+        CHECK(c.start(v), c.what);
+        advance_to_profile_phase(v);
+        kcan(v)->tx_log.clear();
+        inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x10));
+        CHECK(!arm_write_body(kcan(v)).empty(), "profile 0 written at once");
+        CHECK(plug_gets(kcan(v)) == 0, "no plug state request");
+        delete v;
+    }
+}
+
+// The three starts are refused with the ignition on, before the wake. Stops and a current change are not.
+void test_start_refused_ignition_on() {
+    printf("\ntest_start_refused_ignition_on\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    set_ignition(v, true);
+    kcan(v)->tx_log.clear();
+    CHECK(v->CommandClimateControl(true) == Fail && MyNotify.last_subtype == "xvg.climate" &&
+          MyNotify.last_value == "Climate refused: the ignition is on", "climate start refused");
+    CHECK(!v->test_batctrl().WindowHeat(true, kBothWindows) && MyNotify.last_subtype == "xvg.climate" &&
+          MyNotify.last_value == "WindowHeat refused: the ignition is on", "window heating start refused");
+    CHECK(v->CommandStartCharge() == Fail && MyNotify.last_subtype == "xvg.charge" &&
+          MyNotify.last_value == "Charge refused: the ignition is on", "charge start refused");
+    CHECK(kcan(v)->tx_log.empty(), "nothing sent, not even the wake");
+    CHECK(MyNotify.count == 3, "one alert each");
+    CHECK(v->CommandClimateControl(false) == Success, "climate stop accepted");
+    v->test_batctrl().Abort();
+    CHECK(v->CommandSetChargeCurrent(10) == Success, "charge current accepted");
+    v->test_batctrl().Abort();
+    set_ignition(v, false);
+    CHECK(v->CommandClimateControl(true) == Success, "accepted once the ignition is off");
+
+    // Switched on while the command waits for the profile.
+    advance_to_profile_phase(v);
+    kcan(v)->tx_log.clear();
+    set_ignition(v, true);
+    inject_bap_status(v, bap::egolf::FUNC_PROFILES_ARRAY, make_profile0_array(0x01));
+    tick_secs(v, 1);
+    CHECK(nothing_sent(v), "ignition on before the write: nothing written, no start sent");
+    CHECK(MyNotify.count == 4 && MyNotify.last_value == "Climate command failed: the ignition is on",
+          "the alert names the ignition");
+    delete v;
+}
+
+// A climate schedule keeps trying while the ignition is on (m_climate_retry), with one alert only.
+void test_scheduled_climate_ignition_on() {
+    printf("\ntest_scheduled_climate_ignition_on\n");
+    g_metrics = MetricStore{};
+    MyNotify = OvmsNotify{};
+    auto* v = new OvmsVehicleVWeGolf();
+    set_ignition(v, true);
+    kcan(v)->tx_log.clear();
+    MyEvents.in_events_task = true;  // where the schedule runs
+    CHECK(v->CommandClimateControl(true) == Fail && v->m_climate_retry, "refused, but the schedule may retry");
+    CHECK(MyNotify.count == 1, "one alert for the first start");
+    v->m_climate_restart = true;  // what the framework's schedule does then
+    v->m_climate_restart_ticker = 20;
+    for (int i = 0; i < 3; i++) CHECK(v->CommandClimateControl(true) == Fail, "repeat refused");
+    CHECK(MyNotify.count == 1, "the repeats raise no alert");
+    MyEvents.in_events_task = false;
+    CHECK(v->CommandClimateControl(true) == Fail && MyNotify.count == 2 &&
+              MyNotify.last_value == "Climate refused: the ignition is on",
+          "a user's command during the schedule raises the alert");
+    CHECK(kcan(v)->tx_log.empty(), "nothing sent");
+    CHECK(v->m_climate_restart && v->m_climate_restart_ticker == 20, "the schedule stays active");
+    set_ignition(v, false);
+    CHECK(v->CommandClimateControl(true) == Success, "ignition off: the next repeat starts climate");
+    delete v;
+
+    // In READY the framework cancels the schedule, so no retry is announced.
+    MyNotify = OvmsNotify{};
+    v = new OvmsVehicleVWeGolf();
+    set_ignition(v, true);
+    StandardMetrics.ms_v_env_on->SetValue(true);
+    v->m_climate_retry = false;
+    CHECK(v->CommandClimateControl(true) == Fail && !v->m_climate_retry, "READY: refused, no retry");
+    CHECK(MyNotify.count == 1, "one alert");
+    delete v;
+}
+
 void test_bat_ctrl_all() {
     test_climate_command_kicks_nm_wake();
     test_climate_ticks_wait_for_bcu();
@@ -3517,6 +3959,14 @@ void test_bat_ctrl_all() {
     test_climate_abort_releases_wake();
     // charge control (shared BCU path)
     test_charge_start_sequence();
+    test_charge_start_plug_check();
+    test_plug_check_timing();
+    test_plug_check_answers();
+    test_charge_start_no_power();
+    test_events_during_plug_check();
+    test_start_check_not_needed();
+    test_start_refused_ignition_on();
+    test_scheduled_climate_ignition_on();
     test_charge_stop_sequence();
     test_charge_stop_blocked_when_climate_on();
     test_empty_profile_array_no_crash();

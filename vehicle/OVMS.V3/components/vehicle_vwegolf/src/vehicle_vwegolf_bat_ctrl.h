@@ -85,6 +85,8 @@
 // cap (SendArm clamps a LOCAL Profile copy, so every emitted byte is <= 0x20 regardless of
 // interleaving) and is not otherwise harmful. Matches the no-lock ticker-vs-RX convention of the
 // other OVMS vehicle modules; add a critical section here if a future op makes a torn read unsafe.
+// Exception: the start check (CP_START_CHECK) can be ended by a reply or by the tick with opposite
+// results, so EndStartCheck() lets only the first one through.
 class VWeGolfBatteryControl {
  public:
     // bus = the KCAN / comfort bus (can3) the BCU lives on. Must outlive this object.
@@ -218,6 +220,9 @@ class VWeGolfBatteryControl {
     // Abort an in-flight climate wake (e.g. `xvg offline`): release the NM bridge.
     void Abort() { m_phase = CP_IDLE; m_wake_hold = 0; }
 
+    // Terminal 15 on. Remote starts (climate, window heating, charge) are refused then.
+    static bool IgnitionOn();
+
     // True while a command holds its NM wake (the vehicle's `wakeup` session then sends no NM of its own).
     bool WakeActive() const { return m_wake_hold > 0; }
 
@@ -249,8 +254,9 @@ class VWeGolfBatteryControl {
     // published by the next Ticker1, and a new command would overwrite it. A command always holds the wake
     // bridge until Ticker1 ends it, so a phase left without one can't block later commands.
     bool Busy() const { return m_phase != CP_IDLE && m_wake_hold > 0; }
+    bool Refuse(BcOp op, const char* why);  // "<op> refused: <why>" as log + alert (xvg.climate / xvg.charge); false
     // Refuse a remote command (climate / window heating / charge / charge current) while another is in
-    // flight: log + notify on xvg.climate (climate, window heating) or xvg.charge.
+    // flight.
     bool RefuseBusy(BcOp op);
     static const char* AlertSubtype(BcOp op);
     // Entry for the remote commands: start it, or while busy, accept a repeat of the very command in flight
@@ -259,9 +265,11 @@ class VWeGolfBatteryControl {
     bool StartRemote(BcOp op, bool enable, uint16_t param);
     // Ops that arm profile 0 and fire the OperationMode trigger. Climate and charge are confirmed by the
     // 49 58 echo; window heating by the ClimateState heater state (see HeatConfirmMaybe).
-    bool isTriggerOp() const {
-        return m_op == BC_CLIMATE || m_op == BC_CHARGE || m_op == BC_WINDOW_HEAT;
+    static bool isTriggerOp(BcOp op) {
+        return op == BC_CLIMATE || op == BC_CHARGE || op == BC_WINDOW_HEAT;
     }
+    bool isTriggerOp() const { return isTriggerOp(m_op); }
+    bool isStart() const { return isTriggerOp() && m_enable; }
     // The in-flight command fires the trigger: climate / charge, or a charge current change while charging.
     bool SendsTrigger() const { return isTriggerOp() || (m_op == BC_SET_CURRENT && m_apply); }
     bool isHeatOp() const { return m_op == BC_WINDOW_HEAT; }
@@ -284,6 +292,8 @@ class VWeGolfBatteryControl {
         CP_HANDSHAKE,  // sent the channel-open handshake, waiting for its ack (49 41/49 42) before
                        // issuing any function GET — the BCU DROPS a GET sent before registration acks
         CP_PROFILE,    // ON: requested the profile array, waiting to read + arm profile 0
+        CP_START_CHECK,  // start that needs mains power: PlugState requested, waiting for plugged +
+                       // locked before anything is written (StartCheckBegin)
         CP_ARM_WAIT,   // arm write sent, waiting for its "49 59 bx" echo BEFORE the trigger — else the
                        // trigger races the (multi-frame) write and runs the STALE profile-0 op
         CP_TIMER_RECORD,  // timer record sent, waiting for the car to report the slot with its values
@@ -300,7 +310,21 @@ class VWeGolfBatteryControl {
     bool SendHandshake();   // channel-open GETs "19 42" + "19 41"
     bool SendSegmentedGet(uint8_t func);  // GET "80 04 19 <0x40|func> <asgTxn> 00 00 04"
     bool SendProfileGet();  // GET ProfilesArray "19 59" (reply drives the arm)
+    void SendPlugGet();     // GET PlugState "19 50"
+    // m_profile0 with the changes of the in-flight op: what SendArm() writes.
+    bap::egolf::Profile ArmedProfile() const;
     bool SendArm();         // RA0 read-modify-write: arm the global profile 0 for the in-flight op
+    void ArmAndAdvance();   // SendArm(), then on to the write echo or the trigger. Refuses a start with
+                            // the ignition on
+    // Check before the start of an operation that needs mains power, as the OCU does, once profile 0 is
+    // read and before it is written: cable plugged in and locked. Requests the PlugState for kStartCheckMs;
+    // if the car reports none, the start goes out unchecked and the BCU decides (error 0x42). Everything
+    // else goes straight to ArmAndAdvance().
+    void StartCheckBegin();
+    void StartCheckPlug(const uint8_t* body, uint16_t len);  // RX: a PlugState in CP_START_CHECK
+    void StartCheckTick();                                   // Ticker1 in CP_START_CHECK
+    bool EndStartCheck(ClimatePhase next);  // CP_START_CHECK -> next; false if it has already ended
+    void FailStart(const char* cause);  // FailCommand() with the reason for the alert (static text)
     // Log-only check of a pos-0 record (RA0 / RA6) the BCU reports to OVMS while a trigger op is in flight,
     // against what SendArm() wrote. Never gates the trigger: the arm echo itself carries no record.
     void LogArmedProfile(const bap::Element& el);
@@ -490,6 +514,12 @@ class VWeGolfBatteryControl {
     bool    m_arm_skipped   = false;  // SendArm() skipped the write (op already correct) -> no echo coming
     bool    m_apply         = false;  // BC_SET_CURRENT while charging: re-fire the start after the write
                                       // so the RUNNING charge picks up the new current (else it ignores it)
+    static constexpr uint32_t kStartCheckMs   = 5000;  // wait for the lock
+    static constexpr uint32_t kUnpluggedMinMs = 1000;  // "unplugged" doesn't count before
+    uint32_t m_check_start_ms = 0;    // start of CP_START_CHECK (BapNowMs)
+    bool    m_seen_unlocked = false;  // last PlugState in CP_START_CHECK: plugged in, not locked
+    const char* m_start_cause = nullptr;  // why OVMS did not send the start (FailStart)
+    bool    m_no_power      = false;  // last PlugState since the command began: plugged in, no supply
     bool    m_confirmed     = false;  // command done (49 58 echo, write echo, or the heater state for heating)
     bool    m_processing    = false;  // BCU sent Processing "39 58" for our trigger (CP_CONFIRM)
     bool    m_refused       = false;  // a START was processed and then reported failed (49 58 00)

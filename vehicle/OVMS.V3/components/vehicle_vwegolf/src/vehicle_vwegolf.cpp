@@ -1412,6 +1412,15 @@ OvmsVehicle::vehicle_command_t OvmsVehicleVWeGolf::CommandClimateControl(bool en
         // itself is refused as busy, so the restart doesn't keep switching it on.
         m_climate_restart = false;
         m_climate_restart_ticker = 0;
+    } else if (VWeGolfBatteryControl::IgnitionOn()) {
+        // Refused, but only until the ignition is off: the schedule keeps trying, every 10 s. Its repeats
+        // (from the events task, unlike a user's command) don't alert again. Not in READY: the framework
+        // cancels the schedule then.
+        m_climate_retry = !StandardMetrics.ms_v_env_on->AsBool();
+        if (m_climate_restart && MyEvents.IsEventsTask()) {
+            ESP_LOGI(TAG, "Climate not started: the ignition is on (scheduled, trying again)");
+            return Fail;
+        }
     }
     return m_batctrl.Climate(enable) ? Success : Fail;
 }
@@ -1726,7 +1735,9 @@ void OvmsVehicleVWeGolf::CommandWindowHeat(OvmsWriter* writer, bool enable, int 
     uint8_t windows = vwe_parse_windows(argc, argv);
     if (windows == 0) { writer->puts("Windows: both | front | rear"); return; }
     if (!m_batctrl.WindowHeat(enable, windows)) {
-        writer->puts("Window heating refused — another command is in progress. Try again.");
+        writer->puts(enable && VWeGolfBatteryControl::IgnitionOn()
+                         ? "Window heating refused — the ignition is on."
+                         : "Window heating refused — another command is in progress. Try again.");
         return;
     }
     writer->printf("Window heating %s (%s) requested (waking vehicle).\n", enable ? "start" : "stop",

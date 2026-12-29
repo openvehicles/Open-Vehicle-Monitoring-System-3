@@ -208,6 +208,10 @@ Cabin Climate Control
   ``xvg charge profile set 0 temp <°C>`` (see `Charge Profiles and Departure Timers`_).
 * A climate start sets "climatise on battery power" in profile 0. Thus climate control also operates when the car
   is not plugged in.
+* The ignition must be off. If the ignition is on, OVMS refuses a climate start and sends nothing to the car. The
+  alert gives the reason "the ignition is on".
+* If the ignition is on when a scheduled climate start is due, OVMS tries again every 10 s while the schedule is
+  active. When the car is ready to drive (READY), the schedule stops.
 * Climate control heats or cools the cabin only. For window heating, see `Window Heating`_.
 
 --------------
@@ -226,6 +230,8 @@ Command                           Function
 ``xvg windowheat on|off rear``    Rear window only (experimental)
 ================================= ===========================================================
 
+* To start window heating, the ignition must be off. If the ignition is on, OVMS refuses the start and sends nothing
+  to the car.
 * The car's own remote control always switches both windows. Switching one window only is experimental.
 * A command is done when the car reports the heater state: running after ``on``, stopped after ``off``. If the
   car does not report this, the command fails with "not started by the car" or "not stopped by the car".
@@ -260,6 +266,20 @@ Command                           Function
 ``charge current <A>``            Set the current limit in profile 0, 2 A to 32 A (32 A = Max)
 ================================= ===========================================================================
 
+* Before a charge start, OVMS examines the ignition and the charge cable. OVMS does not start the charge in these
+  conditions:
+
+  * The ignition is on. OVMS does not wake the car.
+  * The charge cable is not plugged in.
+  * The charge cable is not locked.
+
+  In these conditions, OVMS does not change profile 0. It sends an alert with the reason, for example "the charge
+  cable is not locked".
+* When OVMS wakes the car, the car can lock the charge cable. Thus OVMS waits approximately 5 s for the lock. If the
+  car does not report the cable status in this time, OVMS sends the charge start without this check.
+* While a charge is in progress, OVMS does not examine the charge cable.
+* OVMS also sends the charge start if the charging station gives no power. If the start fails and there is still no
+  power, the alert gives the reason "no power from the charging station".
 * ``charge start`` uses the charge limit of profile 0. If profile 0 has no limit (``xvg charge profile list``
   shows ``-`` under TgtSoC), the car charges to 100 %.
 * OVMS has no command to go back to charging by departure timer after ``charge start``.
