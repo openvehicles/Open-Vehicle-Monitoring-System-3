@@ -1,6 +1,12 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Vittil crash reports: optional component (CONFIG_OVMS_COMP_VITTIL, off by default). A module that
+    crashes sends a summary of the crash on its next boot to a Vittil project, where it is shown
+    decoded. Runs beside the module's own crash record (boot status), which is unchanged.
+    See components/ovms_vittil/README.md and the user guide (Vittil Crash Reports).
+  New config:
+    [vittil] key                      -- Project key for this module (default: the build's key)
 - VW e-Golf: OVMS checks the car before a remote start and says what is missing, instead of sending
     the start and reporting a general error. Climate, window heating and charge starts are refused
     while the ignition is on. A charge start also needs the charge cable plugged in and locked (OVMS

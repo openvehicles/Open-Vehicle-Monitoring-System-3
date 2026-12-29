@@ -882,6 +882,17 @@ config OVMS_COMP_PUSHOVER
     help
         Enable to include support for Pushover.
 
+config OVMS_COMP_VITTIL
+    bool "Include support for Vittil crash reports"
+    default n
+    depends on MG_ENABLE_SSL
+    select VITTIL_ENABLE
+    help
+        Enable to include the Vittil SDK (components/vittil): a crash is
+        sent to a Vittil project and shown there decoded. It is sent by
+        Mongoose, verified against a root the component carries. Off,
+        nothing of the SDK is built.
+
 config OVMS_COMP_TPMS
     bool "Include support for TPMS tyre sets"
     default y
