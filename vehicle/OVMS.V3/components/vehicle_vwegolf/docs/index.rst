@@ -535,6 +535,7 @@ If you set it to ``no``:
 * OVMS refuses ``xvg obd read`` and ``xvg obd ident`` while the alarm is armed. It does not wake the car.
 * After a restart of the OVMS module, OVMS does not know the alarm state. It reads no data until the car sends the
   alarm state or until you switch on the ignition.
+* If you lock the car from inside, OVMS stops the OBD requests when the car's CAN bus goes to sleep.
 * If you lock the car during a read, OVMS stops the read. OVMS cannot cancel a request that it sent before you
   locked the car.
 

@@ -512,8 +512,9 @@ void OvmsVehicleVWeGolf::IncomingFrameCan1(CAN_frame_t* p_frame) {
     }
 }
 
-// Armed always counts. Not known (no 0x583 since the module started, or a new value): only the ignition proves that
-// the alarm is not armed. m_kl15_on is cleared when KCAN goes silent, so it can't be left over from before a sleep.
+// Armed always counts. Not known (no 0x583 since the module started, a new value, or locked from inside and KCAN
+// silent): only the ignition proves that the alarm is not armed. m_kl15_on is cleared when KCAN goes silent, so it
+// can't be left over from before a sleep.
 const char* OvmsVehicleVWeGolf::ObdAlarmReason() const {
     if (m_obd_alarm_armed_ok) return nullptr;
     const int8_t armed = m_alarm_armed;

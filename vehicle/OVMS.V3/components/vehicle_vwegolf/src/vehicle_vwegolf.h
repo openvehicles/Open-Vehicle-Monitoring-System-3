@@ -303,7 +303,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricInt*  m_window[4] = {};            // xvg.v.d.window.*: % open, 0 = closed, -1 = not seen
     OvmsMetricBool* m_door_lock[4] = {};         // xvg.v.d.lock.*: door locked
     int8_t m_lock_mode = -1;                     // 0x583 d[7]: 1 locked, 0 unlocked, -1 not seen yet
-    // Anti-theft alarm from 0x583 d[2]: 1 armed, 0 not armed, -1 not seen yet or a value not known.
+    // Anti-theft alarm from 0x583: 1 armed or locked from outside, 0 not armed, -1 not seen yet or not known.
     volatile int8_t m_alarm_armed = -1;
     // v.e.locked = locking mode locked and every door locked (see UpdateLocked in the .cpp).
     void UpdateLocked();
