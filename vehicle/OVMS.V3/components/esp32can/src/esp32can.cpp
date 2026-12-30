@@ -598,13 +598,22 @@ esp_err_t esp32can::Stop()
 
 /**
  * Reset: reset & reconfigure the controller, keeping the status counters & the acceptance filter
+ *  A full reset also removes the acceptance filter & detaches the DBC file.
  *  Overrides the standard implementation, as that uses Stop(). The transceiver mode isn't changed,
  *  and the bus remains powered on.
  */
-esp_err_t esp32can::Reset()
+esp_err_t esp32can::Reset(reset target /*=reset::normal*/)
   {
   // Block TX during the reset
   OvmsMutexLock lock(&m_write_mutex);
+
+  if (target == reset::full)
+    {
+    m_filter_cfg = esp32can_filter_none;
+    DetachDBC();
+    if (m_mode == CAN_MODE_OFF)
+      return ESP_OK;
+    }
 
   if (m_mode == CAN_MODE_OFF)
     return ESP_FAIL;
