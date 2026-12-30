@@ -1568,9 +1568,10 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
       "in <a href=\"/xsq/features\" target=\"#main\">Features</a> to query or clear ECUs.");
   }
 
-  c.alert("info",
-    "<strong>Note:</strong> Every stored fault code is displayed here — this is completely normal, no need to panic! "
-    "If your car does not show any warning and you notice no malfunction, these faults only occurred very briefly and have no significance.");
+  c.alert("warning",
+    "<h1><b><strong>⚠ Note:</strong></b><br></h3>"
+    "<h2><b>Every stored fault code is displayed here — this is completely normal, no need to panic!<br></b>"
+    "If your car does not show any warning and you notice no malfunction, these faults only occurred very briefly and have no significance.</h2>");
 
   c.print(
     "<div class=\"dtc-toolbar\">\n"
@@ -1746,11 +1747,15 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "  $clearBtn.on('click', function() {\n"
     "    var target = $ecu.val() || 'all';\n"
     "    var label = (target === 'all') ? 'ALL supported ECUs' : ('ECU ' + target);\n"
-    "    confirmdialog('Clear DTCs', 'Clear stored Diagnostic Trouble Codes on ' + label + '?', ['Cancel', 'Clear'], function(ok) {\n"
+    "    confirmdialog('Clear DTCs\nNote: This will clear stored diagnostic trouble codes.\nThis can make troubleshooting in the workshop more difficult.', 'Clear stored Diagnostic Trouble Codes on ' + label + '?', ['Cancel', 'Clear'], function(ok) {\n"
     "      if (!ok) return;\n"
     "      setBusy(true);\n"
     "      loadcmd('xsq dtc clear ' + target, null, 60).done(function(output) {\n"
     "        setBusy(false);\n"
+    "        if (output && output.indexOf('Error:') !== -1) {\n"
+    "          showMsg('danger', output);\n"
+    "          return;\n"
+    "        }\n"
     "        showMsg('info', output);\n"
     "        runScan();\n"
     "      }).fail(function() {\n"

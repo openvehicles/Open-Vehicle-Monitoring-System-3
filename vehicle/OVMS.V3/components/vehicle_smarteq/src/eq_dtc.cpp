@@ -1069,6 +1069,23 @@ void OvmsVehicleSmartEQ::EndDtcCanAccess(bool was_active) {
   }
 }
 
+bool OvmsVehicleSmartEQ::ShouldDisplayDtcStatus(uint8_t status) const {
+  if (status == 0)
+    return (mt_dts_none && mt_dts_none->AsBool(false));
+
+  uint8_t mask = 0;
+  if (!mt_dts_active || mt_dts_active->AsBool(true))                    mask |= 0x01;
+  if (mt_dts_thisCycle && mt_dts_thisCycle->AsBool(false))              mask |= 0x02;
+  if (mt_dts_pending && mt_dts_pending->AsBool(false))                  mask |= 0x04;
+  if (mt_dts_confirmed && mt_dts_confirmed->AsBool(false))              mask |= 0x08;
+  if (mt_dts_notCompClear && mt_dts_notCompClear->AsBool(false))        mask |= 0x10;
+  if (mt_dts_failedSinceClear && mt_dts_failedSinceClear->AsBool(false)) mask |= 0x20;
+  if (mt_dts_notCompCycle && mt_dts_notCompCycle->AsBool(false))        mask |= 0x40;
+  if (mt_dts_warningLamp && mt_dts_warningLamp->AsBool(false))          mask |= 0x80;
+
+  return (status & mask) != 0;
+}
+
 int OvmsVehicleSmartEQ::SendDtcPollRequest(uint16_t txid, uint16_t rxid, const std::string& req, std::string& resp, int timeout_ms) {
   if (!m_can1 || m_can1->m_mode != CAN_MODE_ACTIVE || m_can1->GetErrorState() >= CAN_errorstate_passive)
     return POLLSINGLE_TXFAILURE;
@@ -1203,6 +1220,10 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandDtcRead(int verbosity,
       ok = QueryEcuDtc(this, ecu, avail_mask, dtcs, err, err_desc);
       if (ok) {
         ecus_ok++;
+        dtcs.erase(
+          std::remove_if(dtcs.begin(), dtcs.end(),
+            [this](const ParsedDtc& d) { return !ShouldDisplayDtcStatus(d.status); }),
+          dtcs.end());
         total_dtcs += dtcs.size();
         for (const auto& d : dtcs) {
           if (d.status & 0x01) active_dtcs++;
@@ -1360,12 +1381,20 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandDtcClear(int verbosity
   const DtcEcuDef* single_ecu = clear_all ? nullptr : FindDtcEcu(target);
 
   if (!clear_all && !single_ecu) {
-    writer->printf("Error: unknown ECU '%s' (use 'xsq dtc list' or 'all')\n", target ? target : "");
+    if (writer)
+      writer->printf("Error: unknown ECU '%s' (use 'xsq dtc list' or 'all')\n", target ? target : "");
+    return Fail;
+  }
+
+  if (!mt_dts_clear || !mt_dts_clear->AsBool(false)) {
+    if (writer)
+      writer->puts("Error: DTC clear is disabled (set metric xsq.dts.clear = yes)");
     return Fail;
   }
 
   if (!IsCANwrite()) {
-    writer->puts("Error: CAN write access is disabled (enable [xsq] canwrite)");
+    if (writer)
+      writer->puts("Error: CAN write access is disabled (enable [xsq] canwrite)");
     return Fail;
   }
 
