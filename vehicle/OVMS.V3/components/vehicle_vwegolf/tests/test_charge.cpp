@@ -664,6 +664,46 @@ static void test_charge_gating() {
     }
 }
 
+// xvg obd.enable.alarm_armed = no: can1 is off while the car is locked, so the mains energy would miss that time.
+static void test_charge_alarm_setting() {
+    printf("\ntest_charge_alarm_setting\n");
+    const CAN_frame_t unlocked = frame(0x583, {0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x43, 0x40});
+    const CAN_frame_t armed    = frame(0x583, {0x00, 0x00, 0x0A, 0x00, 0x00, 0x08, 0x57, 0x80});
+    Rig r;
+    auto alarm_armed = [&r](const char* value) {
+        MyConfig.SetParamValue("xvg", "obd.enable.alarm_armed", value);
+        r.v->ConfigChanged(nullptr);
+    };
+    alarm_armed("no");
+    g_metrics.numbers["ms_v_charge_kwh_grid_total"] = 1000;
+    r.kcan(unlocked);
+    r.charge(VWEGOLF_STATE_ENTRY_SECS + 120);
+    CHECK(near(num("ms_v_charge_power"), 1.752, 0.003), "unlocked: mains power read");
+    CHECK(!defined("ms_v_charge_kwh_grid"), "mains energy not counted");
+    r.kcan(armed);
+    r.sec(3600);
+    r.sec(5, kChgOff);
+    CHECK(!defined("ms_v_charge_kwh_grid") && near(num("ms_v_charge_kwh_grid_total"), 1000),
+          "locked for the rest of the charge: still undefined, total unchanged");
+    CHECK(num("ms_v_charge_kwh") > 1.5, "energy into the battery counted for the whole charge");
+
+    r.kcan(unlocked);
+    alarm_armed("yes");
+    r.charge(VWEGOLF_STATE_ENTRY_SECS + 600);
+    CHECK(num("ms_v_charge_kwh_grid") > 0.25, "setting yes, next charge: counted");
+    alarm_armed("no");
+    r.kcan(armed);
+    r.sec(VWEGOLF_CHARGE_MAX_AGE_MS / 1000 + 10);  // the battery side takes over from the last counter reading
+    CHECK(r.can1.m_mode == CAN_MODE_OFF && !defined("ms_v_charge_kwh_grid"),
+          "changed to no while locked: cleared without a new mains reading");
+    alarm_armed("yes");
+    r.sec(300);
+    CHECK(near(num("ms_v_charge_power"), 1.752, 0.003) && !defined("ms_v_charge_kwh_grid"),
+          "back to yes: mains power read, the energy stays undefined in this charge");
+    r.charge(VWEGOLF_STATE_ENTRY_SECS + 600);
+    CHECK(num("ms_v_charge_kwh_grid") > 0.25, "next charge: counted again");
+}
+
 void test_charge_all() {
     test_charge_decode_charger();
     test_charge_decode_others();
@@ -678,4 +718,5 @@ void test_charge_all() {
     test_charge_energy_disabled_later();
     test_charge_silent_units();
     test_charge_gating();
+    test_charge_alarm_setting();
 }

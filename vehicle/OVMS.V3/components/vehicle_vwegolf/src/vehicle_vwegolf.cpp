@@ -467,7 +467,8 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // The mode stays locked when one door is unlocked by pulling its inside handle, so
             // v.e.locked also checks every door's own lock bit (UpdateLocked).
             // d[2] is a lock-state value, not a flag: 0x0A locked with the fob (alarm armed),
-            // 0x05 locked from inside (0x04 while a door is unlocked by its inside handle), 0x40
+            // 0x8A the same with the tailgate open, 0x05 locked from inside (0x04 while a door is
+            // unlocked by its inside handle) or ignition switched on after a fob lock, 0x40
             // partly unlocked (driver side, single fob press), 0x80 all unlocked; reading its bit 1
             // alone showed a car locked from inside as unlocked.
             // d[3] bits 4:0 (1 = open): tailgate, rear passenger side, rear driver side, passenger,
@@ -477,6 +478,16 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 m_lock_mode = 1;
             else if ((d[7] & 0xC0) == 0x40)
                 m_lock_mode = 0;
+            // The alarm state for the OBD diagnostics (ObdAlarmReason). 0x08 comes just before 0x0A.
+            const bool obd_allowed = ObdAlarmReason() == nullptr;
+            switch (d[2]) {
+                case 0x08: case 0x0A: case 0x8A: m_alarm_armed = 1; break;
+                case 0x04: case 0x05: case 0x40: case 0x80: m_alarm_armed = 0; break;
+                default: m_alarm_armed = -1; break;
+            }
+            // Close the send gate now, not at the next poll round (up to 1 s later): queued requests are cancelled.
+            // Frames are decoded in the poller task, as PollerStateTicker runs.
+            if (obd_allowed && ObdAlarmReason() != nullptr) PollerStateTicker(m_can1);
             {
                 OvmsMetricBool* const door[4] = {StdMetrics.ms_v_door_fl, StdMetrics.ms_v_door_fr,
                                                  StdMetrics.ms_v_door_rl, StdMetrics.ms_v_door_rr};
