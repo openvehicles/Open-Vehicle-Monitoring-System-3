@@ -89,14 +89,33 @@ console. It goes before the build's key.
 
     OVMS# config set vittil key <key>
 
-A core dump (every task's frames and the variables) can be sent in place of
-the summary. Build with ESP-IDF's core dump to flash, add a `coredump`
-partition to your partition table and flash by cable. Without the partition,
-a crash arrives as a summary.
+A core dump can be sent in place of the summary. It adds the arguments and
+local variables of each frame, the other tasks, and the global and static
+variables. Where the dump is kept depends on your partition table.
+
+With a `coredump` partition in the table, set one line. The dump is kept in
+that partition. Adding the partition to a module means flashing by cable.
 
     CONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=y
 
     coredump, data, coredump, <offset>, 256K
+
+With no `coredump` partition (the standard partition table), set two lines.
+The dump is kept in the NVS partition (16 KiB). This works on an installed
+module by OTA.
+
+    CONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=y
+    CONFIG_VITTIL_COREDUMP_NVS=y
+
+In the NVS partition the dump is cut to fit. The global and static variables
+are cut first, then the other tasks. The crashed task is never cut. On the
+next boot the dump is moved to RAM and the NVS partition is erased before
+NVS starts, so the firmware runs as before. A crash erases what NVS held. On
+OVMS that is the Wi-Fi calibration, which is made again.
+
+A table with a `coredump` partition always uses that partition. The second
+line then does nothing, and NVS is not touched. With no `coredump` partition
+and only the first line, a crash arrives as a summary.
 
 Every setting, with its range and what it costs, is at
 [vittil.io/docs](https://vittil.io/docs) and in the
