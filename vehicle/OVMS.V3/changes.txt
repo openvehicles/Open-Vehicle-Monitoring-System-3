@@ -6,26 +6,12 @@ Open Vehicle Monitor System v3 - Change log
     (BMS, EVC, INV/PEB, OBL/BCB, BCM, Cluster, ClimBox, EPS, SCU, BIC, HU, VSP, WSU, TCU, ACC,
     CSHV) with SAE code formatting, fault & failure type descriptions, status flags, extended
     data (`1906` mileage/aging/occurrence) and DTC clearing (`14FFFFFF`).
-    By default only DTCs with status `active` are displayed; other UDS status flags can be
-    enabled via `xsq.dts.<status_flag_text> = yes`, and `xsq dtc clear` requires
-    `xsq.dts.clear = yes`.
   New commands:
     xsq dtc [read [ecu|all]]          -- Read and decode UDS DTCs with fault descriptions
     xsq dtc list                      -- List supported smart EQ ECUs
     xsq dtc ext <ecu> <dtc_hex>       -- Read extended DTC data (mileage, aging, occurrence)
-    xsq dtc clear <ecu|all>           -- Clear stored DTCs on one or all ECUs (requires xsq.dts.clear = yes)
+    xsq dtc clear <ecu|all>           -- Clear stored DTCs on one or all ECUs
     xsq dtc json [ecu|all]            -- Read decoded DTCs in JSON format
-  New metrics:
-    xsq.dts.active                    -- Show DTCs with status `active` (bool, default: yes)
-    xsq.dts.thisCycle                 -- Show DTCs with status `thisCycle` (bool, default: no)
-    xsq.dts.pending                   -- Show DTCs with status `pending` (bool, default: no)
-    xsq.dts.confirmed                 -- Show DTCs with status `confirmed` (bool, default: no)
-    xsq.dts.notCompClear              -- Show DTCs with status `notCompClear` (bool, default: no)
-    xsq.dts.failedSinceClear          -- Show DTCs with status `failedSinceClear` (bool, default: no)
-    xsq.dts.notCompCycle              -- Show DTCs with status `notCompCycle` (bool, default: no)
-    xsq.dts.warningLamp               -- Show DTCs with status `warningLamp` (bool, default: no)
-    xsq.dts.none                      -- Show DTCs with status `none` (0x00) (bool, default: no)
-    xsq.dts.clear                     -- Allow clearing DTCs via `xsq dtc clear` (bool, default: no)
 - Vittil crash reports: optional component (CONFIG_OVMS_COMP_VITTIL, off by default). A module that
     crashes sends a summary of the crash on its next boot to a Vittil project, where it is shown
     decoded. Runs beside the module's own crash record (boot status), which is unchanged.
