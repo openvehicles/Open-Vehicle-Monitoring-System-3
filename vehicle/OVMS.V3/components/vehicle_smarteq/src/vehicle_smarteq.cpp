@@ -191,18 +191,6 @@ OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
   mt_bms_mfr_id                 = MyMetrics.InitInt("xsq.bms.id.mfr", SM_STALE_NONE, 0,   Other);
   mt_bms_basic_parts            = MyMetrics.InitString("xsq.bms.id.basic.parts", SM_STALE_NONE, "",  Other);
 
-  // DTC status filter & clear guard metrics
-  mt_dtc_active                 = MyMetrics.InitBool("xsq.dtc.active", SM_STALE_NONE, true);
-  mt_dtc_thisCycle              = MyMetrics.InitBool("xsq.dtc.thisCycle", SM_STALE_NONE, false);
-  mt_dtc_pending                = MyMetrics.InitBool("xsq.dtc.pending", SM_STALE_NONE, false);
-  mt_dtc_confirmed              = MyMetrics.InitBool("xsq.dtc.confirmed", SM_STALE_NONE, false);
-  mt_dtc_notCompClear           = MyMetrics.InitBool("xsq.dtc.notCompClear", SM_STALE_NONE, false);
-  mt_dtc_failedSinceClear       = MyMetrics.InitBool("xsq.dtc.failedSinceClear", SM_STALE_NONE, false);
-  mt_dtc_notCompCycle           = MyMetrics.InitBool("xsq.dtc.notCompCycle", SM_STALE_NONE, false);
-  mt_dtc_warningLamp            = MyMetrics.InitBool("xsq.dtc.warningLamp", SM_STALE_NONE, false);
-  mt_dtc_none                   = MyMetrics.InitBool("xsq.dtc.none", SM_STALE_NONE, false);
-  mt_dtc_clear                  = MyMetrics.InitBool("xsq.dtc.clear", SM_STALE_NONE, false);
-
   // Start CAN bus in CAN_MODE_LISTEN mode
   RegisterCanBus(1, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
   PollSetState(POLLSTATE_OFF);
@@ -329,6 +317,16 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     m_dcdc_log_enable      = map->GetValueBool("dcdc.log", false);
     m_indicator            = map->GetValueBool("indicator", false);
     m_extendedStats        = map->GetValueBool("extended.stats", false);
+    m_dtc_active           = map->GetValueBool("dtc.active", true);
+    m_dtc_thisCycle        = map->GetValueBool("dtc.thisCycle", false);
+    m_dtc_pending          = map->GetValueBool("dtc.pending", false);
+    m_dtc_confirmed        = map->GetValueBool("dtc.confirmed", true);
+    m_dtc_notCompClear     = map->GetValueBool("dtc.notCompClear", false);
+    m_dtc_failedSinceClear = map->GetValueBool("dtc.failedSinceClear", false);
+    m_dtc_notCompCycle     = map->GetValueBool("dtc.notCompCycle", false);
+    m_dtc_warningLamp      = map->GetValueBool("dtc.warningLamp", true);
+    m_dtc_none             = map->GetValueBool("dtc.none", false);
+    m_dtc_clear            = map->GetValueBool("dtc.clear", false);
     obdii_79b              = map->GetValueBool("obdii.79b", true);
     obdii_79b_cell         = map->GetValueBool("obdii.79b.cell", true);
     obdii_743              = map->GetValueBool("obdii.743", true);

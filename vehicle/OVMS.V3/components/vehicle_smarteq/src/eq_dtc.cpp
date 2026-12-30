@@ -1071,17 +1071,17 @@ void OvmsVehicleSmartEQ::EndDtcCanAccess(bool was_active) {
 
 bool OvmsVehicleSmartEQ::ShouldDisplayDtcStatus(uint8_t status) const {
   if (status == 0)
-    return (mt_dtc_none && mt_dtc_none->AsBool(false));
+    return m_dtc_none;
 
   uint8_t mask = 0;
-  if (!mt_dtc_active || mt_dtc_active->AsBool(true))                    mask |= 0x01;
-  if (mt_dtc_thisCycle && mt_dtc_thisCycle->AsBool(false))              mask |= 0x02;
-  if (mt_dtc_pending && mt_dtc_pending->AsBool(false))                  mask |= 0x04;
-  if (mt_dtc_confirmed && mt_dtc_confirmed->AsBool(false))              mask |= 0x08;
-  if (mt_dtc_notCompClear && mt_dtc_notCompClear->AsBool(false))        mask |= 0x10;
-  if (mt_dtc_failedSinceClear && mt_dtc_failedSinceClear->AsBool(false)) mask |= 0x20;
-  if (mt_dtc_notCompCycle && mt_dtc_notCompCycle->AsBool(false))        mask |= 0x40;
-  if (mt_dtc_warningLamp && mt_dtc_warningLamp->AsBool(false))          mask |= 0x80;
+  if (m_dtc_active)           mask |= 0x01;
+  if (m_dtc_thisCycle)        mask |= 0x02;
+  if (m_dtc_pending)          mask |= 0x04;
+  if (m_dtc_confirmed)        mask |= 0x08;
+  if (m_dtc_notCompClear)     mask |= 0x10;
+  if (m_dtc_failedSinceClear) mask |= 0x20;
+  if (m_dtc_notCompCycle)     mask |= 0x40;
+  if (m_dtc_warningLamp)      mask |= 0x80;
 
   return (status & mask) != 0;
 }
@@ -1386,9 +1386,9 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandDtcClear(int verbosity
     return Fail;
   }
 
-  if (!mt_dtc_clear || !mt_dtc_clear->AsBool(false)) {
+  if (!m_dtc_clear) {
     if (writer)
-      writer->puts("Error: DTC clear is disabled");
+      writer->puts("Error: DTC clear is disabled (enable [xsq] dtc.clear)");
     return Fail;
   }
 

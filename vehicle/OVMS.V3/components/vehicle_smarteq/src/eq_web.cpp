@@ -1522,7 +1522,7 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
   PAGE_HOOK("body.pre");
 
   bool canwrite = sq->IsCANwrite();
-  bool dtc_clear = (sq->mt_dtc_clear && sq->mt_dtc_clear->AsBool(false));
+  bool dtc_clear = sq->m_dtc_clear;
 
   c.print(
     "<style>\n"
@@ -1633,19 +1633,12 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "  var $grid = $('#dtc-ecu-grid');\n"
     "  var $extWrap = $('#dtc-ext-wrap');\n"
     "  var $extOut = $('#dtc-ext-out');\n"
-    "  var clearAllowedInit = %s;\n"
+    "  var clearAllowed = %s;\n"
     "  var isBusy = false;\n"
     "\n"
-    "  function isClearAllowed() {\n"
-    "    var v = metrics['xsq.dtc.clear'];\n"
-    "    if (v === undefined || v === null) return clearAllowedInit;\n"
-    "    return (v === true || v === 'true' || v === 'yes' || v === 1 || v === '1');\n"
-    "  }\n"
-    "\n"
     "  function syncClearBtn() {\n"
-    "    var allowed = isClearAllowed();\n"
-    "    $clearBtn.toggle(allowed);\n"
-    "    $clearBtn.prop('disabled', isBusy || !allowed);\n"
+    "    $clearBtn.toggle(clearAllowed);\n"
+    "    $clearBtn.prop('disabled', isBusy || !clearAllowed);\n"
     "  }\n"
     "\n"
     "  function escHtml(s) {\n"
@@ -1669,11 +1662,6 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "    syncClearBtn();\n"
     "  }\n"
     "\n"
-    "  $panel.on('msg:metrics', function(e, update) {\n"
-    "    if (!update || Object.prototype.hasOwnProperty.call(update, 'xsq.dtc.clear')) {\n"
-    "      syncClearBtn();\n"
-    "    }\n"
-    "  });\n"
     "  syncClearBtn();\n"
     "\n",
     dtc_clear ? "true" : "false");

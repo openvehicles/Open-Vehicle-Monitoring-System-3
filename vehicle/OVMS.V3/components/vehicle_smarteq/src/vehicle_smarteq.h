@@ -463,18 +463,6 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     OvmsMetricVector<short> *mt_tpms_missing_tx;        // 4 wheel missing transmitter flags (0=ok, 1=missing)
     OvmsMetricFloat         *mt_dummy_pressure;         // Dummy pressure for TPMS
 
-    // --- Custom metrics: DTC status filter & clear guard ---
-    OvmsMetricBool          *mt_dtc_active;             // Show DTCs with status bit 0x01 (active)
-    OvmsMetricBool          *mt_dtc_thisCycle;          // Show DTCs with status bit 0x02 (thisCycle)
-    OvmsMetricBool          *mt_dtc_pending;            // Show DTCs with status bit 0x04 (pending)
-    OvmsMetricBool          *mt_dtc_confirmed;          // Show DTCs with status bit 0x08 (confirmed)
-    OvmsMetricBool          *mt_dtc_notCompClear;       // Show DTCs with status bit 0x10 (notCompClear)
-    OvmsMetricBool          *mt_dtc_failedSinceClear;   // Show DTCs with status bit 0x20 (failedSinceClear)
-    OvmsMetricBool          *mt_dtc_notCompCycle;       // Show DTCs with status bit 0x40 (notCompCycle)
-    OvmsMetricBool          *mt_dtc_warningLamp;        // Show DTCs with status bit 0x80 (warningLamp)
-    OvmsMetricBool          *mt_dtc_none;               // Show DTCs with status 0x00 (none)
-    OvmsMetricBool          *mt_dtc_clear;              // Allow clearing DTCs via 'xsq dtc clear'
-
     // --- Custom metrics: BCM ---
     OvmsMetricString        *mt_bcm_vehicle_state;      // vehicle state
     OvmsMetricBool          *mt_driver_door_locked;     // Driver door locked status
@@ -501,6 +489,16 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool m_enable_calcADCfactor = false;    // enable calculation of ADC factor
     bool m_gps_log_enable = false;          // enable GPS history log (V2 L message), opt-in only
     bool m_dcdc_log_enable = false;         // enable DCDC history log (XSQ-DCDC-charging), opt-in only
+    bool m_dtc_active = true;               // show DTCs with status bit 0x01 (active)
+    bool m_dtc_thisCycle = false;           // show DTCs with status bit 0x02 (thisCycle)
+    bool m_dtc_pending = false;             // show DTCs with status bit 0x04 (pending)
+    bool m_dtc_confirmed = true;            // show DTCs with status bit 0x08 (confirmed)
+    bool m_dtc_notCompClear = false;        // show DTCs with status bit 0x10 (notCompClear)
+    bool m_dtc_failedSinceClear = false;    // show DTCs with status bit 0x20 (failedSinceClear)
+    bool m_dtc_notCompCycle = false;        // show DTCs with status bit 0x40 (notCompCycle)
+    bool m_dtc_warningLamp = true;          // show DTCs with status bit 0x80 (warningLamp)
+    bool m_dtc_none = false;                // show DTCs with status 0x00 (none)
+    bool m_dtc_clear = false;               // allow clearing DTCs via 'xsq dtc clear'
     bool m_cmd_wakeup = false;              // wakeup command issued
     int m_reboot_ticker = 0;                // ticker for network restart
     int m_reboot_time = 30;                 // Restart Network time (minutes), when Server connection is lost
