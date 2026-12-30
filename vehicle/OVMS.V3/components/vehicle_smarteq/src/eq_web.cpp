@@ -1568,6 +1568,10 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
       "in <a href=\"/xsq/features\" target=\"#main\">Features</a> to query or clear ECUs.");
   }
 
+  c.alert("info",
+    "<strong>Note:</strong> Every stored fault code is displayed here — this is completely normal, no need to panic! "
+    "If your car does not show any warning and you notice no malfunction, these faults only occurred very briefly and have no significance.");
+
   c.print(
     "<div class=\"dtc-toolbar\">\n"
       "<select class=\"form-control\" id=\"dtc-ecu\">\n"

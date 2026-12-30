@@ -1277,6 +1277,8 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandDtcRead(int verbosity,
   } else {
     writer->printf("--- Summary: %u/%u ECUs responded, %u DTC(s) found (%u active) ---\n",
       (unsigned)ecus_ok, (unsigned)(end_idx - start_idx), (unsigned)total_dtcs, (unsigned)active_dtcs);
+    writer->puts("Note: Every stored fault code is displayed here - this is completely normal, no need to panic!");
+    writer->puts("If your car does not show any warning and you notice no malfunction, these faults only occurred very briefly and have no significance.");
   }
 
   return (ecus_ok > 0) ? Success : Fail;
