@@ -14,6 +14,8 @@ Open Vehicle Monitor System v3 - Change log
     change profile 0 and does not send the start. If the car reports a charge start as failed and the
     charging station gives no power, the alert says so. Alerts on xvg.climate / xvg.charge, e.g.
     "Charge command failed: the charge cable is not locked".
+- VW e-Golf: alert when the anti-theft alarm goes off, and when it stops (v.e.alarm, events
+    vehicle.alarm.on / vehicle.alarm.off).
 - smart EQ: added ED4scan Data web UI page (`/xsq/ed4scan`, Vehicle → ED4scan Data) displaying
     live BMS, EVC and OBL diagnostic data analogous to `xsq ed4scan` (serial/ident numbers, SOH,
     HV contactor cycles, SOC kernel & recalibration, battery state, 12V DCDC, OBL charger/leakage,
