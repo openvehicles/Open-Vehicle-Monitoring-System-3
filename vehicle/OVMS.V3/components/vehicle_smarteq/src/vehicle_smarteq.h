@@ -464,16 +464,16 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     OvmsMetricFloat         *mt_dummy_pressure;         // Dummy pressure for TPMS
 
     // --- Custom metrics: DTC status filter & clear guard ---
-    OvmsMetricBool          *mt_dts_active;             // Show DTCs with status bit 0x01 (active)
-    OvmsMetricBool          *mt_dts_thisCycle;          // Show DTCs with status bit 0x02 (thisCycle)
-    OvmsMetricBool          *mt_dts_pending;            // Show DTCs with status bit 0x04 (pending)
-    OvmsMetricBool          *mt_dts_confirmed;          // Show DTCs with status bit 0x08 (confirmed)
-    OvmsMetricBool          *mt_dts_notCompClear;       // Show DTCs with status bit 0x10 (notCompClear)
-    OvmsMetricBool          *mt_dts_failedSinceClear;   // Show DTCs with status bit 0x20 (failedSinceClear)
-    OvmsMetricBool          *mt_dts_notCompCycle;       // Show DTCs with status bit 0x40 (notCompCycle)
-    OvmsMetricBool          *mt_dts_warningLamp;        // Show DTCs with status bit 0x80 (warningLamp)
-    OvmsMetricBool          *mt_dts_none;               // Show DTCs with status 0x00 (none)
-    OvmsMetricBool          *mt_dts_clear;              // Allow clearing DTCs via 'xsq dtc clear'
+    OvmsMetricBool          *mt_dtc_active;             // Show DTCs with status bit 0x01 (active)
+    OvmsMetricBool          *mt_dtc_thisCycle;          // Show DTCs with status bit 0x02 (thisCycle)
+    OvmsMetricBool          *mt_dtc_pending;            // Show DTCs with status bit 0x04 (pending)
+    OvmsMetricBool          *mt_dtc_confirmed;          // Show DTCs with status bit 0x08 (confirmed)
+    OvmsMetricBool          *mt_dtc_notCompClear;       // Show DTCs with status bit 0x10 (notCompClear)
+    OvmsMetricBool          *mt_dtc_failedSinceClear;   // Show DTCs with status bit 0x20 (failedSinceClear)
+    OvmsMetricBool          *mt_dtc_notCompCycle;       // Show DTCs with status bit 0x40 (notCompCycle)
+    OvmsMetricBool          *mt_dtc_warningLamp;        // Show DTCs with status bit 0x80 (warningLamp)
+    OvmsMetricBool          *mt_dtc_none;               // Show DTCs with status 0x00 (none)
+    OvmsMetricBool          *mt_dtc_clear;              // Allow clearing DTCs via 'xsq dtc clear'
 
     // --- Custom metrics: BCM ---
     OvmsMetricString        *mt_bcm_vehicle_state;      // vehicle state

@@ -192,16 +192,16 @@ OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
   mt_bms_basic_parts            = MyMetrics.InitString("xsq.bms.id.basic.parts", SM_STALE_NONE, "",  Other);
 
   // DTC status filter & clear guard metrics
-  mt_dts_active                 = MyMetrics.InitBool("xsq.dts.active", SM_STALE_NONE, true);
-  mt_dts_thisCycle              = MyMetrics.InitBool("xsq.dts.thisCycle", SM_STALE_NONE, false);
-  mt_dts_pending                = MyMetrics.InitBool("xsq.dts.pending", SM_STALE_NONE, false);
-  mt_dts_confirmed              = MyMetrics.InitBool("xsq.dts.confirmed", SM_STALE_NONE, false);
-  mt_dts_notCompClear           = MyMetrics.InitBool("xsq.dts.notCompClear", SM_STALE_NONE, false);
-  mt_dts_failedSinceClear       = MyMetrics.InitBool("xsq.dts.failedSinceClear", SM_STALE_NONE, false);
-  mt_dts_notCompCycle           = MyMetrics.InitBool("xsq.dts.notCompCycle", SM_STALE_NONE, false);
-  mt_dts_warningLamp            = MyMetrics.InitBool("xsq.dts.warningLamp", SM_STALE_NONE, false);
-  mt_dts_none                   = MyMetrics.InitBool("xsq.dts.none", SM_STALE_NONE, false);
-  mt_dts_clear                  = MyMetrics.InitBool("xsq.dts.clear", SM_STALE_NONE, false);
+  mt_dtc_active                 = MyMetrics.InitBool("xsq.dtc.active", SM_STALE_NONE, true);
+  mt_dtc_thisCycle              = MyMetrics.InitBool("xsq.dtc.thisCycle", SM_STALE_NONE, false);
+  mt_dtc_pending                = MyMetrics.InitBool("xsq.dtc.pending", SM_STALE_NONE, false);
+  mt_dtc_confirmed              = MyMetrics.InitBool("xsq.dtc.confirmed", SM_STALE_NONE, false);
+  mt_dtc_notCompClear           = MyMetrics.InitBool("xsq.dtc.notCompClear", SM_STALE_NONE, false);
+  mt_dtc_failedSinceClear       = MyMetrics.InitBool("xsq.dtc.failedSinceClear", SM_STALE_NONE, false);
+  mt_dtc_notCompCycle           = MyMetrics.InitBool("xsq.dtc.notCompCycle", SM_STALE_NONE, false);
+  mt_dtc_warningLamp            = MyMetrics.InitBool("xsq.dtc.warningLamp", SM_STALE_NONE, false);
+  mt_dtc_none                   = MyMetrics.InitBool("xsq.dtc.none", SM_STALE_NONE, false);
+  mt_dtc_clear                  = MyMetrics.InitBool("xsq.dtc.clear", SM_STALE_NONE, false);
 
   // Start CAN bus in CAN_MODE_LISTEN mode
   RegisterCanBus(1, CAN_MODE_LISTEN, CAN_SPEED_500KBPS);
