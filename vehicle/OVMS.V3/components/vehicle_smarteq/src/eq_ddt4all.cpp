@@ -520,7 +520,9 @@ OvmsVehicle::vehicle_command_t OvmsVehicleSmartEQ::CommandDDT4all(int number, Ov
     case 100:
     {
       // ClearDiagnosticInformation.All
-      res = CommandCanVector(0x745, 0x765, {"14FFFFFF"}, true, false);
+      res = CommandDtcClear(COMMAND_RESULT_NORMAL, writer, "all");
+      if (res == Success)
+        m_ddt4all_exec = 5;
       break;
     }
     case 719:

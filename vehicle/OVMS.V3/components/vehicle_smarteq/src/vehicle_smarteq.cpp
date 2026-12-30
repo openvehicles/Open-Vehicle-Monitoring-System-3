@@ -224,6 +224,13 @@ OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
   cmd_show->RegisterCommand("counter", "Show vehicle trip counter", xsq_trip_counters);
   cmd_show->RegisterCommand("total", "Show vehicle trip total", xsq_trip_total);
 
+  cmd_dtc = cmd_xsq->RegisterCommand("dtc", "Read/clear diagnostic trouble codes (DTC)", xsq_dtc_read, "", 0, 0);
+  cmd_dtc->RegisterCommand("read", "Read DTCs from one or all ECUs", xsq_dtc_read, "[ecu|all]", 0, 1);
+  cmd_dtc->RegisterCommand("list", "List supported smart EQ ECUs", xsq_dtc_list);
+  cmd_dtc->RegisterCommand("ext", "Read DTC extended data (mileage, counters)", xsq_dtc_ext, "<ecu> <dtc_hex>", 2, 2);
+  cmd_dtc->RegisterCommand("clear", "Clear stored DTCs on ECU or all ECUs", xsq_dtc_clear, "<ecu|all>", 1, 1);
+  cmd_dtc->RegisterCommand("json", "Read DTCs as JSON", xsq_dtc_json, "[ecu|all]", 0, 1);
+
   StdMetrics.ms_v_gen_current->SetValue(2);                    // activate gen metrics to app transfer
   StdMetrics.ms_v_bat_12v_voltage_alert->SetValue(false);      // set 12V alert to false
   StdMetrics.ms_v_env_charging12v->SetValue(false);            // set 12V charging state to false

@@ -1,6 +1,17 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- smart EQ: added UDS Diagnostic Trouble Code (DTC) reader, decoder and clearer (`xsq dtc`)
+    plus dedicated Web UI page (`/xsq/dtc`, Vehicle → DTC Scanner) covering 16 smart 453 EQ ECUs
+    (BMS, EVC, INV/PEB, OBL/BCB, BCM, Cluster, ClimBox, EPS, SCU, BIC, HU, VSP, WSU, TCU, ACC,
+    CSHV) with SAE code formatting, fault & failure type descriptions, status flags, extended
+    data (`1906` mileage/aging/occurrence) and DTC clearing (`14FFFFFF`).
+  New commands:
+    xsq dtc [read [ecu|all]]          -- Read and decode UDS DTCs with fault descriptions
+    xsq dtc list                      -- List supported smart EQ ECUs
+    xsq dtc ext <ecu> <dtc_hex>       -- Read extended DTC data (mileage, aging, occurrence)
+    xsq dtc clear <ecu|all>           -- Clear stored DTCs on one or all ECUs
+    xsq dtc json [ecu|all]            -- Read decoded DTCs in JSON format
 - Vittil crash reports: optional component (CONFIG_OVMS_COMP_VITTIL, off by default). A module that
     crashes sends a summary of the crash on its next boot to a Vittil project, where it is shown
     decoded. Runs beside the module's own crash record (boot status), which is unchanged.

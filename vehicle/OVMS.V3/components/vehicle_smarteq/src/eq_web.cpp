@@ -54,6 +54,7 @@ void OvmsVehicleSmartEQ::WebInit()
   MyWebServer.RegisterPage("/xsq/battery", "Battery config", WebCfgBattery, PageMenu_Vehicle, PageAuth_Cookie);
   MyWebServer.RegisterPage("/xsq/cellmon", "BMS cell monitor", OvmsWebServer::HandleBmsCellMonitor, PageMenu_Vehicle, PageAuth_Cookie);
   MyWebServer.RegisterPage("/xsq/ed4scan", "ED4scan Data", WebDispED4scan, PageMenu_Vehicle, PageAuth_Cookie);
+  MyWebServer.RegisterPage("/xsq/dtc", "DTC Scanner", WebDispDTC, PageMenu_Vehicle, PageAuth_Cookie);
 }
 
 /**
@@ -69,6 +70,7 @@ void OvmsVehicleSmartEQ::WebDeInit()
   MyWebServer.DeregisterPage("/xsq/battery");
   MyWebServer.DeregisterPage("/xsq/cellmon");
   MyWebServer.DeregisterPage("/xsq/ed4scan");
+  MyWebServer.DeregisterPage("/xsq/dtc");
 }
 
 /**
@@ -1138,6 +1140,7 @@ void OvmsVehicleSmartEQ::WebDispED4scan(PageEntry_t& p, PageContext_t& c)
         "<span>smart EQ ED4scan BMS / EVC / OBL Data</span>\n"
         "<span class=\"ed4-head-tools\">\n"
           "<span class=\"label label-default\" id=\"ed4-poll-state\">Poller: <span class=\"metric\" data-metric=\"xsq.poll.state\">-</span></span>\n"
+          "<a class=\"btn btn-xs btn-default\" href=\"/xsq/dtc\" target=\"#main\">DTC Scanner</a>\n"
           "<a class=\"btn btn-xs btn-default\" href=\"/xsq/cellmon\" target=\"#main\">BMS Cell Monitor</a>\n"
         "</span>\n"
       "</div>\n"
@@ -1495,6 +1498,277 @@ void OvmsVehicleSmartEQ::WebDispED4scan(PageEntry_t& p, PageContext_t& c)
     "        .addClass(metrics['xsq.obl.fastchg'] ? 'label-info' : 'label-default');\n"
     "    }\n"
     "  });\n"
+    "})();\n"
+    "</script>\n");
+
+  PAGE_HOOK("body.post");
+  c.done();
+}
+
+/**
+ * WebDispDTC: UDS Diagnostic Trouble Code scanner & viewer (URL /xsq/dtc)
+ */
+void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
+{
+  OvmsVehicleSmartEQ* sq = GetInstance();
+  if (!sq) {
+    c.head(400);
+    c.alert("danger", "Error: smartEQ vehicle not available");
+    c.done();
+    return;
+  }
+
+  c.head(200);
+  PAGE_HOOK("body.pre");
+
+  bool canwrite = sq->IsCANwrite();
+
+  c.print(
+    "<style>\n"
+    ".dtc-head-tools { float: right; margin-top: -2px; }\n"
+    ".dtc-head-tools .label { margin-right: 6px; font-size: 85%; }\n"
+    ".dtc-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }\n"
+    ".dtc-toolbar select { max-width: 320px; display: inline-block; }\n"
+    ".dtc-summary { padding: 8px 12px; margin-bottom: 12px; background: #f5f5f5; border: 1px solid #ddd; border-radius: 3px; }\n"
+    ".night .dtc-summary { background: #262626; border-color: #444; }\n"
+    ".dtc-summary .dtc-stat { display: inline-block; margin-right: 16px; }\n"
+    ".dtc-ecu-grid { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }\n"
+    ".dtc-ecu-chip { padding: 4px 8px; border-radius: 3px; font-size: 12px; border: 1px solid #ccc; background: #fafafa; }\n"
+    ".night .dtc-ecu-chip { background: #2b2b2b; border-color: #555; }\n"
+    ".dtc-ecu-chip.ok { border-color: #5cb85c; background: #dff0d8; color: #3c763d; }\n"
+    ".dtc-ecu-chip.warn { border-color: #f0ad4e; background: #fcf8e3; color: #8a6d3b; }\n"
+    ".dtc-ecu-chip.err { border-color: #d9534f; background: #f2dede; color: #a94442; }\n"
+    ".night .dtc-ecu-chip.ok { background: #1e3520; color: #8fd18f; }\n"
+    ".night .dtc-ecu-chip.warn { background: #3b3018; color: #f0c36d; }\n"
+    ".night .dtc-ecu-chip.err { background: #3b1c1c; color: #f08080; }\n"
+    ".dtc-mono { font-family: ui-monospace, Menlo, Monaco, Consolas, monospace; }\n"
+    "#dtc-ext-wrap { display: none; margin-top: 12px; }\n"
+    "@media (max-width: 767px) {\n"
+    "  .dtc-head-tools { float: none; display: block; margin-top: 6px; }\n"
+    "}\n"
+    "</style>\n");
+
+  c.printf(
+    "<div class=\"panel panel-primary panel-single receiver\" id=\"receiver-dtc\">\n"
+      "<div class=\"panel-heading clearfix\">\n"
+        "<span>smart EQ Diagnostic Trouble Codes (UDS 0x19)</span>\n"
+        "<span class=\"dtc-head-tools\">\n"
+          "<span class=\"label %s\">CAN Write: %s</span>\n"
+          "<a class=\"btn btn-xs btn-default\" href=\"/xsq/ed4scan\" target=\"#main\">ED4scan Data</a>\n"
+          "<a class=\"btn btn-xs btn-default\" href=\"/xsq/features\" target=\"#main\">Features</a>\n"
+        "</span>\n"
+      "</div>\n"
+      "<div class=\"panel-body\">\n"
+    , canwrite ? "label-success" : "label-warning"
+    , canwrite ? "Enabled" : "Disabled");
+
+  if (!canwrite) {
+    c.alert("warning",
+      "CAN write access is currently disabled. Enable <code>canwrite</code> (or <code>canwrite.caron</code> / <code>canwrite.caroff</code>) "
+      "in <a href=\"/xsq/features\" target=\"#main\">Features</a> to query or clear ECUs.");
+  }
+
+  c.print(
+    "<div class=\"dtc-toolbar\">\n"
+      "<select class=\"form-control\" id=\"dtc-ecu\">\n"
+        "<option value=\"all\">All ECUs (16)</option>\n");
+
+  size_t ecu_cnt = GetDtcEcuCount();
+  for (size_t i = 0; i < ecu_cnt; i++) {
+    const char* key = nullptr;
+    const char* name = nullptr;
+    uint16_t txid = 0, rxid = 0;
+    size_t dtc_count = 0;
+    if (GetDtcEcuInfo(i, &key, &name, &txid, &rxid, &dtc_count)) {
+      c.printf(
+        "<option value=\"%s\">%s (%03X/%03X) - %s [%u]</option>\n",
+        key, key, (unsigned)txid, (unsigned)rxid, _attr(name), (unsigned)dtc_count);
+    }
+  }
+
+  c.print(
+      "</select>\n"
+      "<button type=\"button\" class=\"btn btn-primary\" id=\"dtc-scan-btn\">Scan DTCs</button>\n"
+      "<button type=\"button\" class=\"btn btn-danger\" id=\"dtc-clear-btn\">Clear DTCs</button>\n"
+    "</div>\n"
+    "<div id=\"dtc-msg\"></div>\n"
+    "<div class=\"dtc-summary\" id=\"dtc-summary\" style=\"display:none;\">\n"
+      "<span class=\"dtc-stat\">ECUs scanned: <strong id=\"dtc-sum-scanned\">0</strong></span>\n"
+      "<span class=\"dtc-stat\">Responded: <strong id=\"dtc-sum-resp\">0</strong></span>\n"
+      "<span class=\"dtc-stat\">Total DTCs: <strong id=\"dtc-sum-total\">0</strong></span>\n"
+      "<span class=\"dtc-stat\">Active: <strong id=\"dtc-sum-active\">0</strong></span>\n"
+    "</div>\n"
+    "<div class=\"dtc-ecu-grid\" id=\"dtc-ecu-grid\"></div>\n"
+    "<table class=\"table table-striped table-bordered table-hover\" id=\"dtc-table\" style=\"width:100%\"></table>\n"
+    "<div id=\"dtc-ext-wrap\">\n"
+      "<div class=\"panel panel-info\">\n"
+        "<div class=\"panel-heading clearfix\">\n"
+          "<span>DTC Extended Data (UDS 0x19 0x06)</span>\n"
+          "<button type=\"button\" class=\"btn btn-xs btn-default pull-right\" id=\"dtc-ext-close\">Close</button>\n"
+        "</div>\n"
+        "<div class=\"panel-body\"><pre id=\"dtc-ext-out\" style=\"margin-bottom:0;\"></pre></div>\n"
+      "</div>\n"
+    "</div>\n"
+    "</div>\n"
+    "</div>\n");
+
+  c.print(
+    "<script>\n"
+    "(function(){\n"
+    "  var $panel = $('#receiver-dtc');\n"
+    "  var $ecu = $('#dtc-ecu');\n"
+    "  var $scanBtn = $('#dtc-scan-btn');\n"
+    "  var $clearBtn = $('#dtc-clear-btn');\n"
+    "  var $msg = $('#dtc-msg');\n"
+    "  var $sum = $('#dtc-summary');\n"
+    "  var $grid = $('#dtc-ecu-grid');\n"
+    "  var $extWrap = $('#dtc-ext-wrap');\n"
+    "  var $extOut = $('#dtc-ext-out');\n"
+    "\n"
+    "  function escHtml(s) {\n"
+    "    return String(s == null ? '' : s)\n"
+    "      .replace(/&/g, '&amp;')\n"
+    "      .replace(/</g, '&lt;')\n"
+    "      .replace(/>/g, '&gt;')\n"
+    "      .replace(/\"/g, '&quot;');\n"
+    "  }\n"
+    "\n"
+    "  function showMsg(type, text) {\n"
+    "    if (!text) { $msg.empty(); return; }\n"
+    "    $msg.html('<div class=\"alert alert-' + type + '\">' + escHtml(text) + '</div>');\n"
+    "  }\n"
+    "\n"
+    "  function setBusy(busy) {\n"
+    "    $panel.toggleClass('loading', busy);\n"
+    "    $scanBtn.prop('disabled', busy);\n"
+    "    $clearBtn.prop('disabled', busy);\n"
+    "    $ecu.prop('disabled', busy);\n"
+    "  }\n"
+    "\n"
+    "  var dtTable = $('#dtc-table').table({\n"
+    "    responsive: true,\n"
+    "    paging: true,\n"
+    "    lengthMenu: [[10, 25, 50, -1], [10, 25, 50, 'All']],\n"
+    "    pageLength: 25,\n"
+    "    searching: true,\n"
+    "    info: true,\n"
+    "    autoWidth: false,\n"
+    "    columns: [\n"
+    "      { title: 'ECU', className: 'dt-body-center dt-body-mono', width: '8%', responsivePriority: 1 },\n"
+    "      { title: 'SAE Code', className: 'dt-body-left dt-body-mono', width: '12%', responsivePriority: 1 },\n"
+    "      { title: 'Raw', className: 'dt-body-center dt-body-mono', width: '9%', responsivePriority: 3 },\n"
+    "      { title: 'Fault Description', width: '30%', responsivePriority: 1 },\n"
+    "      { title: 'Failure Type', width: '18%', responsivePriority: 2 },\n"
+    "      { title: 'Status', width: '16%', responsivePriority: 2 },\n"
+    "      { title: 'Ext', className: 'dt-body-center', orderable: false, width: '7%', responsivePriority: 1 }\n"
+    "    ]\n"
+    "  });\n"
+    "\n"
+    "  function renderStatus(d) {\n"
+    "    var out = '<span class=\"dtc-mono\">' + escHtml(d.status) + '</span> ';\n"
+    "    if (d.active) out += '<span class=\"label label-danger\">Active</span> ';\n"
+    "    else if (d.confirmed) out += '<span class=\"label label-warning\">Confirmed</span> ';\n"
+    "    if (d.pending) out += '<span class=\"label label-info\">Pending</span> ';\n"
+    "    if (d.warning) out += '<span class=\"label label-default\">Warning</span> ';\n"
+    "    if (d.flags) out += '<br><small class=\"text-muted\">' + escHtml(d.flags) + '</small>';\n"
+    "    return out;\n"
+    "  }\n"
+    "\n"
+    "  function runScan() {\n"
+    "    var target = $ecu.val() || 'all';\n"
+    "    setBusy(true);\n"
+    "    showMsg(null, '');\n"
+    "    $extWrap.hide();\n"
+    "    loadcmd('xsq dtc json ' + target, null, 60).done(function(output) {\n"
+    "      setBusy(false);\n"
+    "      var data;\n"
+    "      try {\n"
+    "        var idx = output.indexOf('{');\n"
+    "        data = JSON.parse(idx >= 0 ? output.slice(idx) : output);\n"
+    "      } catch (e) {\n"
+    "        showMsg('danger', 'Failed to parse DTC response: ' + output);\n"
+    "        return;\n"
+    "      }\n"
+    "      if (data.error) {\n"
+    "        showMsg('danger', data.error);\n"
+    "      }\n"
+    "      if (data.summary) {\n"
+    "        $sum.show();\n"
+    "        $('#dtc-sum-scanned').text(data.summary.scanned);\n"
+    "        $('#dtc-sum-resp').text(data.summary.responded);\n"
+    "        $('#dtc-sum-total').text(data.summary.total);\n"
+    "        $('#dtc-sum-active').text(data.summary.active);\n"
+    "      }\n"
+    "      $grid.empty();\n"
+    "      var rows = [];\n"
+    "      (data.ecus || []).forEach(function(ecu) {\n"
+    "        var cls = 'dtc-ecu-chip';\n"
+    "        var badge = '';\n"
+    "        var title = ecu.name + ' (' + ecu.tx + '/' + ecu.rx + ')';\n"
+    "        if (!ecu.ok) {\n"
+    "          badge = escHtml(ecu.err || 'no response');\n"
+    "          title += ': ' + badge;\n"
+    "        } else if (ecu.dtcs && ecu.dtcs.length > 0) {\n"
+    "          var hasActive = ecu.dtcs.some(function(x){ return x.active; });\n"
+    "          cls += hasActive ? ' err' : ' warn';\n"
+    "          badge = ecu.dtcs.length + ' DTC';\n"
+    "        } else {\n"
+    "          cls += ' ok';\n"
+    "          badge = 'OK (0)';\n"
+    "        }\n"
+    "        $grid.append('<span class=\"' + cls + '\" title=\"' + escHtml(title) + '\"><strong>' + escHtml(ecu.key) + '</strong>: ' + badge + '</span>');\n"
+    "        (ecu.dtcs || []).forEach(function(d) {\n"
+    "          var btn = '<button type=\"button\" class=\"btn btn-xs btn-default dtc-ext-btn\" data-ecu=\"' + escHtml(ecu.key) + '\" data-raw=\"' + escHtml(d.raw) + '\">Ext</button>';\n"
+    "          rows.push([\n"
+    "            escHtml(ecu.key),\n"
+    "            '<strong>' + escHtml(d.sae) + '</strong>',\n"
+    "            escHtml(d.raw),\n"
+    "            escHtml(d.dev),\n"
+    "            escHtml(d.ftb),\n"
+    "            renderStatus(d),\n"
+    "            btn\n"
+    "          ]);\n"
+    "        });\n"
+    "      });\n"
+    "      dtTable.clear().rows.add(rows).draw(false);\n"
+    "    }).fail(function() {\n"
+    "      setBusy(false);\n"
+    "      showMsg('danger', 'Command failed or timed out.');\n"
+    "    });\n"
+    "  }\n"
+    "\n"
+    "  $scanBtn.on('click', runScan);\n"
+    "\n"
+    "  $clearBtn.on('click', function() {\n"
+    "    var target = $ecu.val() || 'all';\n"
+    "    var label = (target === 'all') ? 'ALL supported ECUs' : ('ECU ' + target);\n"
+    "    confirmdialog('Clear DTCs', 'Clear stored Diagnostic Trouble Codes on ' + label + '?', ['Cancel', 'Clear'], function(ok) {\n"
+    "      if (!ok) return;\n"
+    "      setBusy(true);\n"
+    "      loadcmd('xsq dtc clear ' + target, null, 60).done(function(output) {\n"
+    "        setBusy(false);\n"
+    "        showMsg('info', output);\n"
+    "        runScan();\n"
+    "      }).fail(function() {\n"
+    "        setBusy(false);\n"
+    "        showMsg('danger', 'Clear DTC command failed.');\n"
+    "      });\n"
+    "    });\n"
+    "  });\n"
+    "\n"
+    "  $panel.on('click', '.dtc-ext-btn', function() {\n"
+    "    var ecu = $(this).data('ecu');\n"
+    "    var raw = $(this).data('raw');\n"
+    "    $extOut.text('Loading extended data for ' + ecu + ' ' + raw + '...');\n"
+    "    $extWrap.show();\n"
+    "    loadcmd('xsq dtc ext ' + ecu + ' ' + raw, null, 15).done(function(output) {\n"
+    "      $extOut.text(output);\n"
+    "    }).fail(function() {\n"
+    "      $extOut.text('Failed to read extended data.');\n"
+    "    });\n"
+    "  });\n"
+    "\n"
+    "  $('#dtc-ext-close').on('click', function() { $extWrap.hide(); });\n"
     "})();\n"
     "</script>\n");
 
