@@ -179,6 +179,7 @@ OvmsVehicleVWeGolf::~OvmsVehicleVWeGolf() {
     MyWebServer.DeregisterPage("/xvg/battmon");
 #endif
     ObdShutdown();
+    GpsLost();
     MyEvents.DeregisterEvent(TAG);
     MyCommandApp.UnregisterCommand("xvg");
     ESP_LOGI(TAG, "Stop vehicle module: VW e-Golf");
@@ -411,29 +412,26 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
 
         //   break;
         //   }
-        // Working, but sign bit missing
-        case 0x486:  // GPS position. Lat: bits 0-26 (factor 1e-6°), Lon: bits 27-54.
+        // GPS (egolf/gps.h): stored here, published by GpsTicker.
+        case 0x484:  // precision and heading
         {
-            // Sign bits: bit 55 (d[6] MSB) = Southern hemisphere, bit 56 (d[7] bit 0) = Western.
-            // Confirmed consistent with known N/E location. S/W hemisphere still needs a capture.
-            // Sentinel frames (all 0xFF) decode to lat=134°/lon=268° — filter by range.
-            tmp_u32 = ((uint32_t)(d[0])) | ((uint32_t)(d[1]) << 8) | ((uint32_t)(d[2]) << 16) |
-                      ((uint32_t)(d[3] & 0x7) << 24);
-            float lat = ((float)tmp_u32) * 0.000001F;
-            if ((d[6] >> 7) & 1) lat = -lat;  // Southern hemisphere
-
-            tmp_u32 = ((uint32_t)(d[3] & 0xf8) >> 3) | ((uint32_t)(d[4]) << 5) |
-                      ((uint32_t)(d[5]) << 13) | ((uint32_t)(d[6] & 0x7f) << 21);
-            float lon = ((float)tmp_u32) * 0.000001F;
-            if ((d[7] >> 0) & 1) lon = -lon;  // Western hemisphere
-
-            bool valid = (lat > -91.0F && lat < 91.0F && lon > -181.0F && lon < 181.0F);
-            StandardMetrics.ms_v_pos_gpslock->SetValue(valid);
-            if (valid) {
-                StandardMetrics.ms_v_pos_latitude->SetValue(lat);
-                StandardMetrics.ms_v_pos_longitude->SetValue(lon);
-            }
-            // ESP_LOGV(TAG, "0x0486 lat=%.6f lon=%.6f valid=%d", lat, lon, valid);
+            OvmsMutexLock lock(&m_gps_mutex);
+            m_gps_rx.precision = VWeGolfGpsDecodePrecision(p_frame->data.u64);
+            break;
+        }
+        case 0x485:  // altitude and UTC time
+        {
+            OvmsMutexLock lock(&m_gps_mutex);
+            m_gps_rx.altitude = VWeGolfGpsDecodeAltitude(p_frame->data.u64);
+            m_gps_rx.utc = VWeGolfGpsDecodeUtc(p_frame->data.u64);
+            break;
+        }
+        case 0x486:  // position, satellites and fix type
+        {
+            OvmsMutexLock lock(&m_gps_mutex);
+            m_gps_rx.position = VWeGolfGpsDecodePosition(p_frame->data.u64);
+            m_gps_rx.received = true;
+            m_gps_rx.received_ms = VWeGolfNowMs();
             break;
         }
         case 0x386:  // Drive mode (Charisma / Fahrprofilauswahl active profile).
@@ -1091,6 +1089,80 @@ void OvmsVehicleVWeGolf::VariantCapacityEvidence(float capacity_ah) {
     VariantUpdate();
 }
 
+// The modem GPS (`modem enable.gps`) writes the same metrics without looking at other sources; v.p.gpsmode tells who
+// wrote last: "" = the modem GPS has been stopped, "NN" = it has no fix (most of the time it writes nothing then).
+// True until the last fix of the modem is too old, also if it reports "no fix" since.
+bool OvmsVehicleVWeGolf::GpsModemTicker() {
+    const std::string mode = StandardMetrics.ms_v_pos_gpsmode->AsString();
+    if (mode.empty())
+        m_gps_modem_secs = VWEGOLF_GPS_MODEM_SECS + 1;
+    else if (mode != VWEGOLF_GPS_MODE && mode != "NN")
+        m_gps_modem_secs = StandardMetrics.ms_v_pos_gpsmode->Age();
+    else if (m_gps_modem_secs <= VWEGOLF_GPS_MODEM_SECS)
+        m_gps_modem_secs++;
+    return m_gps_modem_secs <= VWEGOLF_GPS_MODEM_SECS;
+}
+
+void OvmsVehicleVWeGolf::GpsLost(int satellites) {
+    if (StandardMetrics.ms_v_pos_gpsmode->AsString() != VWEGOLF_GPS_MODE) return;
+    StandardMetrics.ms_v_pos_satcount->SetValue(satellites);
+    StandardMetrics.ms_v_pos_gpssq->SetValue(0);
+    StandardMetrics.ms_v_pos_gpslock->SetValue(false);
+}
+
+void OvmsVehicleVWeGolf::GpsTicker() {
+    const bool modem_has_fix = GpsModemTicker();
+    VWeGolfGpsData gps;
+    uint32_t now;
+    bool stopped;
+    {
+        OvmsMutexLock lock(&m_gps_mutex);
+        now = VWeGolfNowMs();
+        gps = m_gps_rx;
+        stopped = now - gps.received_ms > VWEGOLF_GPS_MAX_AGE_MS;
+        if (stopped) m_gps_rx.received = false;
+    }
+    if (!gps.received) return;
+    // Frames stopped (the infotainment is off or the car is asleep): once, so that the metrics can go stale.
+    if (stopped) {
+        GpsLost();
+        m_gps_clock.Reset();
+        return;
+    }
+    const VWeGolfGpsClock::State clock = m_gps_clock.Update(gps.utc, now);
+
+    if (modem_has_fix) return;
+
+    // Repeats of an old position must not replace a newer one. If a car sends no valid time at all, the position is
+    // still published, but without a lock.
+    const VWeGolfGpsPosition& pos = gps.position;
+    if (pos.HasFix() && clock != VWeGolfGpsClock::State::Stalled) {
+        StandardMetrics.ms_v_pos_latitude->SetValue(pos.latitude);
+        StandardMetrics.ms_v_pos_longitude->SetValue(pos.longitude);
+    }
+    StandardMetrics.ms_v_pos_gpsmode->SetValue(VWEGOLF_GPS_MODE);
+    if (!pos.HasFix() || clock != VWeGolfGpsClock::State::Running) {
+        GpsLost(pos.satellites);
+        return;
+    }
+
+    // Order: ovms_location takes over the position when v.p.gpstime changes, and trusts it while v.p.gpssq is good. So
+    // the position (above) comes first, then the time, the quality and the lock. A falling quality comes before the
+    // time, otherwise the first bad position would still be trusted.
+    const VWeGolfGpsPrecision& prec = gps.precision;
+    StandardMetrics.ms_v_pos_satcount->SetValue(pos.satellites);
+    if (pos.fix == VWEGOLF_GPS_FIX_3D) StandardMetrics.ms_v_pos_altitude->SetValue(gps.altitude);
+    if (prec.valid && StandardMetrics.ms_v_pos_speed->AsFloat() >= VWEGOLF_GPS_HEADING_MIN_KPH)
+        StandardMetrics.ms_v_pos_direction->SetValue(prec.heading);
+    if (prec.hdop > 0) StandardMetrics.ms_v_pos_gpshdop->SetValue(prec.hdop);
+    const int quality = VWeGolfGpsQuality(pos.satellites, prec.hdop);
+    const bool falling = quality < StandardMetrics.ms_v_pos_gpssq->AsInt();
+    if (falling) StandardMetrics.ms_v_pos_gpssq->SetValue(quality);
+    StandardMetrics.ms_v_pos_gpstime->SetValue(gps.utc);
+    if (!falling) StandardMetrics.ms_v_pos_gpssq->SetValue(quality);
+    StandardMetrics.ms_v_pos_gpslock->SetValue(true);
+}
+
 void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     OvmsVehicle::Ticker1(ticker);
 
@@ -1136,6 +1208,7 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         m_hv_active || StandardMetrics.ms_v_charge_inprogress->AsBool() ||
         StandardMetrics.ms_v_env_hvac->AsBool());
 
+    GpsTicker();
     UpdateCarState();
     ObdTicker1();  // can1 on / off for the OBD diagnostics, from the new car state
 

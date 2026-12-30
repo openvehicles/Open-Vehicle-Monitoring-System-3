@@ -83,7 +83,7 @@ GPS Antenna                 1020200 Universal GPS Antenna (or compatible)
 SOC Display                 Yes
 Range Display               Yes
 Cabin Pre-heat/cool Control Yes (see `Cabin Climate Control`_)
-GPS Location                Yes (KCAN frame 0x486)
+GPS Location                Yes, from the car (see `GPS`_)
 Speed Display               Yes
 Temperature Display         Yes (see `Temperatures`_)
 BMS v+t Display             Yes, with the OBD diagnostics (see `Cells and Modules`_)
@@ -102,6 +102,55 @@ Web Pages                   Battery Monitor and e-Golf Dashboard (see `Web Pages
 =========================== ==============
 
 The commands ``lock`` and ``unlock`` are not supported.
+
+---
+GPS
+---
+
+OVMS gets the GPS data from the infotainment system of the car (KCAN frames 0x484, 0x485 and 0x486). You do not
+need a GPS antenna on the OVMS module. We do not know if cars without the navigation option send this data.
+
+A GPS fix is a position that the GPS receiver calculates from the satellites. A 3D fix also gives the altitude.
+
+=========================== ==============
+Metric                      Meaning
+=========================== ==============
+``v.p.gpslock``             ``yes`` = the source has a GPS fix
+``v.p.latitude``            Position. Without a fix, OVMS keeps the last position with a fix.
+``v.p.longitude``
+``v.p.gpstime``             Time of the position
+``v.p.satcount``            Number of satellites in use
+``v.p.gpshdop``             Horizontal precision, smaller is better
+``v.p.gpssq``               Signal quality in %. OVMS calculates it from the satellites and the precision.
+``v.p.altitude``            Altitude above sea level, only with a 3D fix
+``v.p.direction``           Direction of travel, only at 5 km/h or more
+``v.p.gpsmode``             Source of the data: ``CAR`` = the car, a different value = the GPS of the OVMS modem
+=========================== ==============
+
+You can also use the GPS of the OVMS modem. The modem GPS needs a GPS antenna on the OVMS module. To set the modem GPS
+to on, enter ``config set modem enable.gps yes``.
+
+OVMS selects the source automatically:
+
+* If the modem GPS has a fix, OVMS uses the modem GPS.
+* If the modem GPS has no fix for more than 20 s, OVMS uses the GPS data of the car.
+
+The saved locations, the parking position and the theft alert use the GPS data. The theft alert is on by default. OVMS
+sends the alert if the parked car moves more than 500 m.
+
+To change this distance:
+
+1. In the web interface, go to Config → Locations.
+2. Select the tab "System Locations".
+3. Set "Flatbed Alert Distance". To disable the alert, set the value to 0.
+4. Select "Save".
+
+If the signal quality is low when you park, for example in a garage, OVMS does not store the parking position. OVMS then
+uses the first position with a good signal quality as the parking position.
+
+.. warning::
+  The car sends GPS data only while it is awake. While the car sleeps, the theft alert operates only with the modem
+  GPS. To get the theft alert while the car sleeps, use the modem GPS.
 
 -------------------
 12V Charging Status

@@ -14,6 +14,12 @@ Open Vehicle Monitor System v3 - Change log
     change profile 0 and does not send the start. If the car reports a charge start as failed and the
     charging station gives no power, the alert says so. Alerts on xvg.climate / xvg.charge, e.g.
     "Charge command failed: the charge cable is not locked".
+- VW e-Golf: more GPS data from the car: satellites, precision, signal quality, altitude, direction and GPS time
+    (v.p.satcount, v.p.gpshdop, v.p.gpssq, v.p.altitude, v.p.direction, v.p.gpstime). Saved locations, the parking
+    position and the theft alert now also work without the GPS of the modem, while the car is awake. The theft
+    alert is on by default ([vehicle] flatbed.alarmdistance, 500 m, 0 = off).
+    v.p.gpslock now needs a real GPS fix, and without a fix the last position is kept.
+    If the GPS of the modem is enabled, it is used while it has a fix, otherwise the car's (v.p.gpsmode "CAR").
 - smart EQ: added ED4scan Data web UI page (`/xsq/ed4scan`, Vehicle → ED4scan Data) displaying
     live BMS, EVC and OBL diagnostic data analogous to `xsq ed4scan` (serial/ident numbers, SOH,
     HV contactor cycles, SOC kernel & recalibration, battery state, 12V DCDC, OBL charger/leakage,
