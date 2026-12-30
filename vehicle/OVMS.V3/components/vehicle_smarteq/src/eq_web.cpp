@@ -1522,6 +1522,7 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
   PAGE_HOOK("body.pre");
 
   bool canwrite = sq->IsCANwrite();
+  bool dtc_clear = (sq->mt_dtc_clear && sq->mt_dtc_clear->AsBool(false));
 
   c.print(
     "<style>\n"
@@ -1591,11 +1592,14 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     }
   }
 
-  c.print(
+  c.printf(
       "</select>\n"
       "<button type=\"button\" class=\"btn btn-primary\" id=\"dtc-scan-btn\">Scan DTCs</button>\n"
-      "<button type=\"button\" class=\"btn btn-danger\" id=\"dtc-clear-btn\">Clear DTCs</button>\n"
-    "</div>\n"
+      "<button type=\"button\" class=\"btn btn-danger\" id=\"dtc-clear-btn\"%s>Clear DTCs</button>\n"
+    "</div>\n",
+    dtc_clear ? "" : " style=\"display:none;\" disabled");
+
+  c.print(
     "<div id=\"dtc-msg\"></div>\n"
     "<div class=\"dtc-summary\" id=\"dtc-summary\" style=\"display:none;\">\n"
       "<span class=\"dtc-stat\">ECUs scanned: <strong id=\"dtc-sum-scanned\">0</strong></span>\n"
@@ -1617,7 +1621,7 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "</div>\n"
     "</div>\n");
 
-  c.print(
+  c.printf(
     "<script>\n"
     "(function(){\n"
     "  var $panel = $('#receiver-dtc');\n"
@@ -1629,6 +1633,20 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "  var $grid = $('#dtc-ecu-grid');\n"
     "  var $extWrap = $('#dtc-ext-wrap');\n"
     "  var $extOut = $('#dtc-ext-out');\n"
+    "  var clearAllowedInit = %s;\n"
+    "  var isBusy = false;\n"
+    "\n"
+    "  function isClearAllowed() {\n"
+    "    var v = metrics['xsq.dtc.clear'];\n"
+    "    if (v === undefined || v === null) return clearAllowedInit;\n"
+    "    return (v === true || v === 'true' || v === 'yes' || v === 1 || v === '1');\n"
+    "  }\n"
+    "\n"
+    "  function syncClearBtn() {\n"
+    "    var allowed = isClearAllowed();\n"
+    "    $clearBtn.toggle(allowed);\n"
+    "    $clearBtn.prop('disabled', isBusy || !allowed);\n"
+    "  }\n"
     "\n"
     "  function escHtml(s) {\n"
     "    return String(s == null ? '' : s)\n"
@@ -1644,12 +1662,23 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "  }\n"
     "\n"
     "  function setBusy(busy) {\n"
-    "    $panel.toggleClass('loading', busy);\n"
-    "    $scanBtn.prop('disabled', busy);\n"
-    "    $clearBtn.prop('disabled', busy);\n"
-    "    $ecu.prop('disabled', busy);\n"
+    "    isBusy = !!busy;\n"
+    "    $panel.toggleClass('loading', isBusy);\n"
+    "    $scanBtn.prop('disabled', isBusy);\n"
+    "    $ecu.prop('disabled', isBusy);\n"
+    "    syncClearBtn();\n"
     "  }\n"
     "\n"
+    "  $panel.on('msg:metrics', function(e, update) {\n"
+    "    if (!update || Object.prototype.hasOwnProperty.call(update, 'xsq.dtc.clear')) {\n"
+    "      syncClearBtn();\n"
+    "    }\n"
+    "  });\n"
+    "  syncClearBtn();\n"
+    "\n",
+    dtc_clear ? "true" : "false");
+
+  c.print(
     "  var dtTable = $('#dtc-table').table({\n"
     "    responsive: true,\n"
     "    paging: true,\n"
@@ -1747,7 +1776,7 @@ void OvmsVehicleSmartEQ::WebDispDTC(PageEntry_t& p, PageContext_t& c)
     "  $clearBtn.on('click', function() {\n"
     "    var target = $ecu.val() || 'all';\n"
     "    var label = (target === 'all') ? 'ALL supported ECUs' : ('ECU ' + target);\n"
-    "    confirmdialog('Clear DTCs\nNote: This will clear stored diagnostic trouble codes.\nThis can make troubleshooting in the workshop more difficult.', 'Clear stored Diagnostic Trouble Codes on ' + label + '?', ['Cancel', 'Clear'], function(ok) {\n"
+    "    confirmdialog('Clear DTCs', 'Clear stored Diagnostic Trouble Codes on ' + label + '?<br><br><strong>Note:</strong> This will clear stored diagnostic trouble codes. This can make troubleshooting in the workshop more difficult.', ['Cancel', 'Clear'], function(ok) {\n"
     "      if (!ok) return;\n"
     "      setBusy(true);\n"
     "      loadcmd('xsq dtc clear ' + target, null, 60).done(function(output) {\n"
