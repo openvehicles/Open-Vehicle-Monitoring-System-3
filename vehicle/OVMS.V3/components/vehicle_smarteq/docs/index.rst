@@ -380,6 +380,13 @@ across 16 smart 453 EQ ECUs using built-in ECU fault descriptions and failure ty
 **Requirements:**
 
 - CAN write access must be enabled (``[xsq] canwrite``, ``canwrite.caron``, or ``canwrite.caroff``).
+- Clearing DTCs additionally requires setting config ``[xsq] dtc.clear`` to ``yes``
+  (``config set xsq dtc.clear yes``).
+- By default, ``xsq dtc read`` / ``xsq dtc json`` / ``/xsq/dtc`` only display entries with
+  status ``active``, ``confirmed`` and ``warningLamp`` (e.g. ``[xsq] dtc.active = yes``). 
+  Other status flags (``thisCycle``, ``pending``, ``notCompClear``, ``failedSinceClear``, ``notCompCycle``, ``none``) 
+  are hidden by default and can be shown by setting
+  ``config set xsq dtc.<status_flag_text> yes``.
 - If the vehicle is asleep, OVMS wakes the bus automatically; ignition-only ECUs (e.g. EPS,
   PEB/INV, SCU, ACC) only respond when the vehicle is turned on, and optional ECUs not fitted
   to the vehicle report a timeout.
