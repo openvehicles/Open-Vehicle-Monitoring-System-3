@@ -286,6 +286,16 @@ xsq.bms.id.basic.parts                 BMS BasicPartList (PN/HW/Approval hex)
 xsq.bms.id.mfr                         BMS Manufacturer Identification Code
 xsq.12v.trickle.count                  12V trickle charge counted in 24h, reset to 0 after 24h. Alert if count == 3 in 24h [count] - persistent
 xsq.12v.undervolt.history              12V undervoltage history vector (<12V>)
+xsq.dtc.active                         Show DTCs with status ``active`` (default: ``yes``) [bool]
+xsq.dtc.thisCycle                      Show DTCs with status ``thisCycle`` (default: ``no``) [bool]
+xsq.dtc.pending                        Show DTCs with status ``pending`` (default: ``no``) [bool]
+xsq.dtc.confirmed                      Show DTCs with status ``confirmed`` (default: ``no``) [bool]
+xsq.dtc.notCompClear                   Show DTCs with status ``notCompClear`` (default: ``no``) [bool]
+xsq.dtc.failedSinceClear               Show DTCs with status ``failedSinceClear`` (default: ``no``) [bool]
+xsq.dtc.notCompCycle                   Show DTCs with status ``notCompCycle`` (default: ``no``) [bool]
+xsq.dtc.warningLamp                    Show DTCs with status ``warningLamp`` (default: ``no``) [bool]
+xsq.dtc.none                           Show DTCs with status ``none`` (0x00, default: ``no``) [bool]
+xsq.dtc.clear                          Allow clearing DTCs via ``xsq dtc clear`` (default: ``no``) [bool]
 =========================== ==============
 
 ------------------------------------------------
@@ -380,6 +390,13 @@ across 16 smart 453 EQ ECUs using built-in ECU fault descriptions and failure ty
 **Requirements:**
 
 - CAN write access must be enabled (``[xsq] canwrite``, ``canwrite.caron``, or ``canwrite.caroff``).
+- Clearing DTCs additionally requires setting metric ``xsq.dtc.clear`` to ``yes``
+  (``metrics set xsq.dtc.clear yes``).
+- By default, ``xsq dtc read`` / ``xsq dtc json`` / ``/xsq/dtc`` only display entries with
+  status ``active`` (``xsq.dtc.active = yes``). Other status flags (``thisCycle``,
+  ``pending``, ``confirmed``, ``notCompClear``, ``failedSinceClear``, ``notCompCycle``,
+  ``warningLamp``, ``none``) are hidden by default and can be shown by setting
+  ``metrics set xsq.dtc.<status_flag_text> yes``.
 - If the vehicle is asleep, OVMS wakes the bus automatically; ignition-only ECUs (e.g. EPS,
   PEB/INV, SCU, ACC) only respond when the vehicle is turned on, and optional ECUs not fitted
   to the vehicle report a timeout.
