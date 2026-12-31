@@ -101,6 +101,7 @@ class esp32can : public canbus
   public:
     esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed);
     esp_err_t Stop();
+    esp_err_t Reset(reset target = reset::normal) override;
     esp_err_t InitController();
     esp_err_t SetAcceptanceFilter(const esp32can_filter_config_t& cfg);
 
@@ -109,6 +110,8 @@ class esp32can : public canbus
     void TxCallback(CAN_frame_t* p_frame, bool success);
 
   protected:
+    void StopController();
+    void WriteAcceptanceFilter();
     esp_err_t WriteFrame(const CAN_frame_t* p_frame);
     void BusTicker10(std::string event, void* data);
     esp_err_t ChangeResetMode(unsigned int newmode, int timeout_us=50);
@@ -124,8 +127,11 @@ class esp32can : public canbus
   public:
     gpio_num_t m_txpin;               // TX pin
     gpio_num_t m_rxpin;               // RX pin
-    OvmsMutex m_write_mutex;
+    OvmsMutex m_write_mutex;          // serializes TX, start, stop, reset & filter changes; locked by the API methods
     bool m_tx_abort;
+
+  protected:
+    esp32can_filter_config_t m_filter_cfg;  // acceptance filter, applied on every (re)start
   };
 
 #endif //#ifndef __ESP32CAN_H__

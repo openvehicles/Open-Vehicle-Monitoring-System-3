@@ -147,7 +147,7 @@ void OvmsVehicleSmartEQ::Ticker10(uint32_t ticker)
   else if(!canCANbusActive() && (m_can_active || m_can_last_acc_state)) 
     {    
     // stop polling when conditions are not met and the car is in polling mode
-    if (!m_ddt4all)
+    if (!m_ddt4all && !m_dtc_session)
       {
       smartCoolDownPolling();
       smartOBDpolling(false);
@@ -305,6 +305,8 @@ void OvmsVehicleSmartEQ::PollerStateTicker(canbus *bus)
   // - base system is awake if we've got a fresh lv_pwrstate:
   // use CAN 0x350 state for 12V aux state, because it seems to be more reliable than the 12V voltage for detecting if the car is in accessory mode or not, which is needed for the powermgmt system
   StdMetrics.ms_v_env_aux12v->SetValue(Is12VchargeEQ());
+  if (m_dtc_session)
+    return;
   if(m_poll_cooldown && m_cooldown_ticker > 0 && --m_cooldown_ticker == 0) 
     {
     ESP_LOGD(TAG, "Poll state cooldown ended, resuming poll state: %d", m_poll_state);

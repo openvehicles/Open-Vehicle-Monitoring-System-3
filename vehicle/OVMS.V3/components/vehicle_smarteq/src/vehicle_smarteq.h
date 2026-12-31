@@ -197,6 +197,17 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     virtual vehicle_command_t CommandPreset(int verbosity, OvmsWriter* writer);
     virtual vehicle_command_t CommandSetDefault(int verbosity, OvmsWriter* writer);
     virtual vehicle_command_t CommandHVCycles(int verbosity, OvmsWriter* writer, bool alert = false);
+    virtual vehicle_command_t CommandDtcRead(int verbosity, OvmsWriter* writer, const char* target, bool json_mode = false);
+    virtual vehicle_command_t CommandDtcList(int verbosity, OvmsWriter* writer);
+    virtual vehicle_command_t CommandDtcExt(int verbosity, OvmsWriter* writer, const char* ecu_arg, const char* dtc_hex);
+    virtual vehicle_command_t CommandDtcClear(int verbosity, OvmsWriter* writer, const char* target);
+    static size_t GetDtcEcuCount();
+    static bool GetDtcEcuInfo(size_t index, const char** key, const char** name,
+                              uint16_t* txid, uint16_t* rxid, size_t* dtc_count);
+    bool BeginDtcCanAccess(bool& was_active);
+    void EndDtcCanAccess(bool was_active);
+    bool ShouldDisplayDtcStatus(uint8_t status) const;
+    int SendDtcPollRequest(uint16_t txid, uint16_t rxid, const std::string& req, std::string& resp, int timeout_ms);
 
     // --- Web interface ---
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
@@ -208,6 +219,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     static void WebCfgTrickle(PageEntry_t& p, PageContext_t& c);
     static void WebCfgBattery(PageEntry_t& p, PageContext_t& c);
     static void WebDispED4scan(PageEntry_t& p, PageContext_t& c);
+    static void WebDispDTC(PageEntry_t& p, PageContext_t& c);
 #endif
 
     // --- Config / Features ---
@@ -236,6 +248,11 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     static void xsq_preset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void xsq_tpms_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
     static void xsq_setdefault(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_dtc_read(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_dtc_json(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_dtc_list(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_dtc_ext(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
+    static void xsq_dtc_clear(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv);
 
     // --- Inline state helpers ---
     bool UsesTpmsSensorMapping() override { return true; } // using m_tpms_index[]
@@ -345,6 +362,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     OvmsCommand *cmd_xsq;                               // command for xsq
     OvmsCommand *cmd_tpms;                              // command for tpms
     OvmsCommand *cmd_show;                              // command for show
+    OvmsCommand *cmd_dtc;                               // command for dtc
 
     // --- Custom metrics: general ---
     OvmsMetricBool          *mt_bus_awake;              // Can Bus active
@@ -471,6 +489,16 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     bool m_enable_calcADCfactor = false;    // enable calculation of ADC factor
     bool m_gps_log_enable = false;          // enable GPS history log (V2 L message), opt-in only
     bool m_dcdc_log_enable = false;         // enable DCDC history log (XSQ-DCDC-charging), opt-in only
+    bool m_dtc_active = true;               // show DTCs with status bit 0x01 (active)
+    bool m_dtc_thisCycle = false;           // show DTCs with status bit 0x02 (thisCycle)
+    bool m_dtc_pending = false;             // show DTCs with status bit 0x04 (pending)
+    bool m_dtc_confirmed = true;            // show DTCs with status bit 0x08 (confirmed)
+    bool m_dtc_notCompClear = false;        // show DTCs with status bit 0x10 (notCompClear)
+    bool m_dtc_failedSinceClear = false;    // show DTCs with status bit 0x20 (failedSinceClear)
+    bool m_dtc_notCompCycle = false;        // show DTCs with status bit 0x40 (notCompCycle)
+    bool m_dtc_warningLamp = true;          // show DTCs with status bit 0x80 (warningLamp)
+    bool m_dtc_none = false;                // show DTCs with status 0x00 (none)
+    bool m_dtc_clear = false;               // allow clearing DTCs via 'xsq dtc clear'
     bool m_cmd_wakeup = false;              // wakeup command issued
     int m_reboot_ticker = 0;                // ticker for network restart
     int m_reboot_time = 30;                 // Restart Network time (minutes), when Server connection is lost
@@ -505,6 +533,7 @@ class OvmsVehicleSmartEQ : public OvmsVehicle
     // --- Internal state variables ---
     bool m_indicator = false;               // activate indicator e.g. 7 times or whatever
     bool m_ddt4all = false;                 // DDT4ALL mode
+    bool m_dtc_session = false;             // Active DTC diagnostic session guard
     bool m_warning_unlocked = false;        // unlocked warning
     bool m_warning_dooropen = false;        // open doors warning
     bool m_modem_restart = false;           // modem restart enabled

@@ -31,6 +31,7 @@
 #include "ovms_config.h"
 #include "ovms_log.h"
 #include "ovms_metrics.h"
+#include "ovms_mutex.h"
 #include "vehicle.h"
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
@@ -40,6 +41,7 @@
 #include "egolf/bms.h"                 // battery health values, lifetime counters
 #include "egolf/ident.h"               // control unit identification
 #include "egolf/charger.h"             // AC charging values (mains, pack, sockets)
+#include "egolf/gps.h"                 // GPS values from the infotainment
 #include <ctime>
 #include <string>
 
@@ -152,8 +154,18 @@
 // A request (or a read of all cells) without a result after this long is given up (the reply takes well under 1 s).
 #define VWEGOLF_HEALTH_REQUEST_TIMEOUT_MS 30000
 // Wall-clock times before this (2024-01-01) mean the clock is not set yet (after a power loss, before GPS or the
-// network set it): the automatic read waits.
+// network set it): the automatic read waits. Also the lower limit for a valid GPS time from the car.
 #define VWEGOLF_CLOCK_VALID_EPOCH 1704067200
+
+// GPS: v.p.gpsmode while the values come from the car (the modem GPS writes its own mode, e.g. "AA").
+#define VWEGOLF_GPS_MODE "CAR"
+// The modem GPS has priority while its last fix is not older than this (the SIM7670 is asked every 5 s).
+#define VWEGOLF_GPS_MODEM_SECS 20
+// No lock when no position has arrived for this long, or when the car's GPS time has not advanced for this long (the
+// frames are then repeats of an old position).
+#define VWEGOLF_GPS_MAX_AGE_MS 5000
+// Below this speed (km/h) the GPS course is no usable heading.
+#define VWEGOLF_GPS_HEADING_MIN_KPH 5
 
 // Wall-clock time (seconds since 1970) for the battery health schedule; tests can set it.
 #ifdef VWEGOLF_NATIVE_TEST
@@ -276,6 +288,18 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     bool m_horn_requested = false;
     bool m_indicators_requested = false;
     bool m_panic_requested = false;
+
+    // GPS from the car (egolf/gps.h). The CAN RX task only stores the values (m_gps_rx, under m_gps_mutex); GpsTicker
+    // publishes them once a second from Ticker1. The metrics run the listeners of ovms_location, which read the
+    // config and use the list of locations: that belongs to the events task and must not hold up the CAN RX task.
+    void GpsTicker();
+    void GpsLost(int satellites = 0);  // no lock, quality 0, position kept; nothing if the modem GPS wrote last
+    bool GpsModemTicker();             // once a second; true = the modem GPS has priority
+    OvmsMutex m_gps_mutex;
+    VWeGolfGpsData m_gps_rx;
+    // Events task only:
+    int m_gps_modem_secs = VWEGOLF_GPS_MODEM_SECS + 1;  // since the last fix of the modem GPS, counts up to this
+    VWeGolfGpsClock m_gps_clock{VWEGOLF_CLOCK_VALID_EPOCH, VWEGOLF_GPS_MAX_AGE_MS};
 
     // VIN assembly state. Frame 0x6B4 carries the 17-char VIN split across three frames
     // identified by data[0]. We collect all three before committing to the metric.
