@@ -190,6 +190,12 @@ xsq canwrite <params>       Send custom CAN command (see below for details)
 xsq calcadc [voltage]       Recalculate ADC factor (optional: 12V voltage override)
 xsq wakeup                  Wake up the car
 xsq ed4scan                 Output ED4scan-like BMS diagnostic data (also available in Web UI: Vehicle → ED4scan Data / ``/xsq/ed4scan``)
+xsq dtc                     Scan all supported ECUs for Diagnostic Trouble Codes (UDS 0x19) with decoded fault text (also available in Web UI: Vehicle → DTC Scanner / ``/xsq/dtc``)
+xsq dtc read [ecu|all]      Read and decode DTCs from one ECU (key, alias, or CAN ID) or all ECUs
+xsq dtc list                List all 16 supported smart EQ ECUs with TX/RX CAN IDs and DTC counts
+xsq dtc ext <ecu> <dtc>     Read extended DTC data (mileage, aging and occurrence counter via UDS ``1906``)
+xsq dtc clear <ecu|all>     Clear stored DTCs (UDS ``14FFFFFF``) on one ECU or all ECUs
+xsq dtc json [ecu|all]      Output decoded DTC scan results as JSON
 xsq preset                  Apply smart EQ config preset
 xsq default                 Set smart EQ config to default values
 xsq tpms stat               Show smartEQ TPMS status incl. battery & missing
@@ -361,6 +367,67 @@ The ``xsq canwrite`` command allows sending custom CAN commands directly to the 
       reset:   false
       wakeup:  true
     Command executed successfully
+
+
+-------------------------
+Diagnostic Trouble Codes (DTC)
+-------------------------
+
+The ``xsq dtc`` command and the **DTC Scanner** web UI page (Vehicle → DTC Scanner / ``/xsq/dtc``)
+read, decode, and clear UDS Diagnostic Trouble Codes (ISO 14229 service ``0x19`` / ``0x14``)
+across 16 smart 453 EQ ECUs using built-in ECU fault descriptions and failure type tables.
+
+**Requirements:**
+
+- CAN write access must be enabled (``[xsq] canwrite``, ``canwrite.caron``, or ``canwrite.caroff``).
+- Clearing DTCs additionally requires setting config ``[xsq] dtc.clear`` to ``yes``
+  (``config set xsq dtc.clear yes``).
+- By default, ``xsq dtc read`` / ``xsq dtc json`` / ``/xsq/dtc`` only display entries with
+  status ``active``, ``confirmed`` and ``warningLamp`` (e.g. ``[xsq] dtc.active = yes``). 
+  Other status flags (``thisCycle``, ``pending``, ``notCompClear``, ``failedSinceClear``, ``notCompCycle``, ``none``) 
+  are hidden by default and can be shown by setting
+  ``config set xsq dtc.<status_flag_text> yes``.
+- If the vehicle is asleep, OVMS wakes the bus automatically; ignition-only ECUs (e.g. EPS,
+  PEB/INV, SCU, ACC) only respond when the vehicle is turned on, and optional ECUs not fitted
+  to the vehicle report a timeout.
+
+**Supported ECUs (``xsq dtc list``):**
+
+``BMS`` (``79B``/``7BB``), ``EVC`` (``7E4``/``7EC``), ``INV``/``PEB`` (``75A``/``77E``),
+``OBL``/``BCB`` (``792``/``793``), ``BCM`` (``745``/``765``), ``CLU``/``CLUSTER`` (``743``/``763``),
+``CLIM``/``HVAC`` (``744``/``764``), ``EPS`` (``742``/``762``), ``SCU`` (``79D``/``7BD``),
+``BIC``/``MIU`` (``714``/``734``), ``HU`` (``747``/``767``), ``VSP`` (``73F``/``761``),
+``WSU`` (``7C6``/``7D1``), ``TCU``/``DCM`` (``7CA``/``7DA``), ``ACC`` (``75D``/``77D``),
+``CSHV``/``RSAT4`` (``78A``/``7D7``).
+
+**Shell Commands:**
+
+- ``xsq dtc`` or ``xsq dtc read [ecu|all]`` — Query all 16 ECUs (or a single ECU by key,
+  alias, or hex CAN ID) and display SAE codes (e.g. ``U0001-87``), raw 3-byte codes,
+  device fault descriptions, failure types, and decoded UDS status flags.
+- ``xsq dtc list`` — List supported ECUs and their TX/RX CAN IDs without sending CAN frames.
+- ``xsq dtc ext <ecu> <dtc_hex>`` — Query UDS extended data (``1906``) for a 6-digit hex
+  DTC (mileage ``0x80``, aging counter ``0x81``, occurrence counter ``0x82``).
+- ``xsq dtc clear <ecu|all>`` — Clear diagnostic trouble codes (``14FFFFFF``) on one or all ECUs.
+- ``xsq dtc json [ecu|all]`` — Output the scan result in JSON format (used by ``/xsq/dtc``).
+
+**Example:**
+
+::
+
+    OVMS# xsq dtc read CLU
+    === smart EQ DTC Scan (CLU) ===
+    [CLU] Cluster (Instrument) (743/763): 3 DTC(s) (mask FB)
+      #1 U0001-87 (C00187): Lost CAN communication or BUS OFF - missing message [status A8: confirmed, failedSinceClear, warningLamp]
+      #2 U0001-88 (C00188): Lost CAN communication or BUS OFF - bus off [status A8: confirmed, failedSinceClear, warningLamp]
+      #3 B1413-55 (941355): Error configuration - not configured [status A8: confirmed, failedSinceClear, warningLamp]
+    --- Summary: 1/1 ECUs responded, 3 DTC(s) found (0 active) ---
+
+    OVMS# xsq dtc ext CLU 941355
+    [CLU] Cluster (Instrument) - DTC B1413-55 (941355): Error configuration - not configured
+      Mileage           : 12345 km (status A8)
+      Aging Counter     : 0 (status A8)
+      Occurrence Counter: 1 (status A8)
 
 
 -------------------------
