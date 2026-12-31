@@ -26,6 +26,10 @@ Open Vehicle Monitor System v3 - Change log
     [xsq] dtc.warningLamp             -- Show DTCs with status `warningLamp` (bool, default: yes)
     [xsq] dtc.none                    -- Show DTCs with status `none` (0x00) (bool, default: no)
     [xsq] dtc.clear                   -- Allow clearing DTCs via `xsq dtc clear` and Web UI (bool, default: no)
+- CAN: new subcommand "full" for the bus reset command, to also remove the acceptance filter and detach
+    the DBC file. Without "full", a reset keeps both.
+  New command:
+    can <bus> reset full              -- Reset bus including its runtime configuration
 - Vittil crash reports: optional component (CONFIG_OVMS_COMP_VITTIL, off by default). A module that
     crashes sends a summary of the crash on its next boot to a Vittil project, where it is shown
     decoded. Runs beside the module's own crash record (boot status), which is unchanged.

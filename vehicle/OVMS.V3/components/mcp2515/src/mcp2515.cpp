@@ -257,6 +257,18 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
     return ESP_FAIL;
     }
 
+  OvmsMutexLock lock(&m_config_mutex);
+  return StartBus(mode, speed);
+  }
+
+
+/**
+ * StartBus: (re)start the bus, keeping the acceptance filter & DBC file (driver internal)
+ *
+ * Note: the caller needs to hold m_config_mutex.
+ */
+esp_err_t mcp2515::StartBus(CAN_mode_t mode, CAN_speed_t speed)
+  {
   // Restarting an already started bus (e.g. for mode change)?
   if (m_mode != CAN_MODE_OFF)
     {
@@ -281,11 +293,12 @@ esp_err_t mcp2515::Start(CAN_mode_t mode, CAN_speed_t speed)
 /**
  * StartController: configure & start the controller for the current mode & speed
  *  The power mode is only set to "On" on success.
+ *
+ * Note: the caller needs to hold m_config_mutex.
  */
 esp_err_t mcp2515::StartController()
   {
   uint8_t buf[16];
-  OvmsMutexLock lock(&m_config_mutex);
 
   // Reject writes until the controller is running (normally already done by StopController()):
   pcp::SetPowerMode(Off);
@@ -444,13 +457,14 @@ esp_err_t mcp2515::ChangeMode( uint8_t mode )
 
 /**
  * Stop: stop the bus on request of the application, this also removes the acceptance filter
- *  Driver internal restarts need to use StopController() to keep the filter.
+ *  and detaches the DBC file. Driver internal restarts need to use StopController() to keep these.
  */
 esp_err_t mcp2515::Stop()
   {
-  StopController();
-
   OvmsMutexLock lock(&m_config_mutex);
+
+  StopController();
+  canbus::Stop();
   m_filter_cfg = {};
   return ESP_OK;
   }
@@ -458,12 +472,26 @@ esp_err_t mcp2515::Stop()
 
 /**
  * Reset: restart the bus, keeping the status counters & the acceptance filter
+ *  A full reset also removes the acceptance filter & detaches the DBC file.
  *  Overrides the standard implementation, as that uses Stop().
  */
-esp_err_t mcp2515::Reset()
+esp_err_t mcp2515::Reset(reset target /*=reset::normal*/)
   {
+  OvmsMutexLock lock(&m_config_mutex);
+
+  if (target == reset::full)
+    {
+    m_filter_cfg = {};
+    DetachDBC();
+    if (m_mode == CAN_MODE_OFF)
+      return ESP_OK;
+    }
+
+  if (m_mode == CAN_MODE_OFF)
+    return ESP_FAIL;
+
   CAN_status_t status = m_status;
-  esp_err_t res = Start(m_mode, m_speed);
+  esp_err_t res = StartBus(m_mode, m_speed);
   m_status = status;
   return res;
   }
@@ -471,6 +499,8 @@ esp_err_t mcp2515::Reset()
 
 /**
  * StopController: stop the bus & send the controller to sleep (driver internal)
+ *
+ * Note: the caller needs to hold m_config_mutex.
  */
 void mcp2515::StopController()
   {
@@ -489,10 +519,6 @@ void mcp2515::StopController()
     pcp::SetPowerMode(Off);
     return;
     }
-
-  canbus::Stop();
-
-  OvmsMutexLock lock(&m_config_mutex);
 
   // Record that we are powered down. This needs to be done before the reset, so
   // AsynchronousInterruptHandler() can detect an RX buffer read interrupted by the reset.
@@ -1151,7 +1177,8 @@ void mcp2515::TxCallback(CAN_frame_t* p_frame, bool success)
  * BusTicker10: retry failed controller starts
  *  Stop() sets the mode to "off", so a bus with a mode but without power has failed to start
  *  (or to resume after a filter change, see SetAcceptanceFilter()).
- *  Start() may currently be running in another task, so only act on the second tick.
+ *  Start() may currently be running in another task, so only act on the second tick,
+ *  and check the state again when having the lock.
  */
 void mcp2515::BusTicker10(std::string event, void* data)
   {
@@ -1165,10 +1192,14 @@ void mcp2515::BusTicker10(std::string event, void* data)
     m_start_retry_ticker++;
     if (m_start_retry_ticker >= 2 && (m_start_retry_ticker <= 7 || m_start_retry_ticker % 6 == 0))
       {
-      esp_err_t res = StartController();
-      ESP_LOGW(TAG, "%s: Bus is not running, restart %s", this->GetName(), (res == ESP_OK) ? "successful" : "failed");
-      // Restart the RX stall detection, frames arriving right now are not a stall:
-      m_rxstall_since = monotonictime;
+      OvmsMutexLock lock(&m_config_mutex);
+      if (m_mode != CAN_MODE_OFF && m_powermode == Off)
+        {
+        esp_err_t res = StartController();
+        ESP_LOGW(TAG, "%s: Bus is not running, restart %s", this->GetName(), (res == ESP_OK) ? "successful" : "failed");
+        // Restart the RX stall detection, frames arriving right now are not a stall:
+        m_rxstall_since = monotonictime;
+        }
       }
     }
   canbus::BusTicker10(event, data);
@@ -1199,14 +1230,18 @@ void mcp2515::SetPowerMode(PowerMode powermode)
       // Make sure the event still gets called immediately
       pcp::SetPowerMode(powermode);
       ESP_LOGI(TAG, "%s: SetPowerMode off", this->GetName());
+      OvmsMutexLock lock(&m_config_mutex);
       if (m_mode != CAN_MODE_OFF)
         {
-        Stop();
+        StopController();
         }
       else
         {
         gpio_intr_disable((gpio_num_t)m_intpin);
         }
+      // Same as Stop(), but also if already stopped: remove the acceptance filter & detach the DBC file
+      canbus::Stop();
+      m_filter_cfg = {};
       }
       break;
     default:

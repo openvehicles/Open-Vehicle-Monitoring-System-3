@@ -55,6 +55,14 @@ static const char *TAG = "esp32can";
 
 static esp32can* MyESP32can = NULL;
 
+// Acceptance filter configuration to receive all frames:
+static const esp32can_filter_config_t esp32can_filter_none =
+  {
+  .code = { .u32 = 0 },
+  .mask = { .u32 = 0xffffffff },
+  .single_filter = true
+  };
+
 static portMUX_TYPE esp32can_spinlock = portMUX_INITIALIZER_UNLOCKED;
 #define ESP32CAN_ENTER_CRITICAL()       portENTER_CRITICAL(&esp32can_spinlock)
 #define ESP32CAN_EXIT_CRITICAL()        portEXIT_CRITICAL(&esp32can_spinlock)
@@ -380,6 +388,7 @@ esp32can::esp32can(const char* name, int txpin, int rxpin)
 
   m_powermode = Off;
   m_tx_abort = false;
+  m_filter_cfg = esp32can_filter_none;
 
 #if defined(CONFIG_OVMS_HW_REMAP_GPIO) && defined(ESP32CAN_PIN_RS)
   // Configure the RS PIN of the CAN transceiver
@@ -474,15 +483,8 @@ esp_err_t esp32can::InitController()
       ier &= ~__CAN_IER_BRP_DIV;
   MODULE_ESP32CAN->IER.U = ier;
 
-  // No acceptance filtering, as we want to fetch all messages
-  MODULE_ESP32CAN->MBX_CTRL.ACC.CODE[0].B.ACR = 0;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.CODE[1].B.ACR = 0;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.CODE[2].B.ACR = 0;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.CODE[3].B.ACR = 0;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.MASK[0].B.AMR = 0xff;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.MASK[1].B.AMR = 0xff;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.MASK[2].B.AMR = 0xff;
-  MODULE_ESP32CAN->MBX_CTRL.ACC.MASK[3].B.AMR = 0xff;
+  // Apply the acceptance filter requested by the application (default: receive all messages)
+  WriteAcceptanceFilter();
 
   // Set to normal mode
   MODULE_ESP32CAN->OCR.B.OCMODE=__CAN_OC_NOM;
@@ -523,10 +525,13 @@ esp_err_t esp32can::Start(CAN_mode_t mode, CAN_speed_t speed)
       break;
     }
 
+  // Block TX & concurrent bus or filter changes until the bus is running
+  OvmsMutexLock lock(&m_write_mutex);
+
   // Restarting an already started bus (e.g. for mode change)?
   if (m_mode != CAN_MODE_OFF)
     {
-    Stop();
+    StopController();
     }
 
   canbus::Start(mode, speed);
@@ -575,12 +580,79 @@ esp_err_t esp32can::Start(CAN_mode_t mode, CAN_speed_t speed)
   return ESP_OK;
   }
 
+
+/**
+ * Stop: stop the bus on request of the application, this also removes the acceptance filter
+ *  and detaches the DBC file. Driver internal restarts need to use StopController() to keep these.
+ */
 esp_err_t esp32can::Stop()
   {
   OvmsMutexLock lock(&m_write_mutex);
 
+  StopController();
   canbus::Stop();
+  m_filter_cfg = esp32can_filter_none;
+  return ESP_OK;
+  }
 
+
+/**
+ * Reset: reset & reconfigure the controller, keeping the status counters & the acceptance filter
+ *  A full reset also removes the acceptance filter & detaches the DBC file.
+ *  Overrides the standard implementation, as that uses Stop(). The transceiver mode isn't changed,
+ *  and the bus remains powered on.
+ */
+esp_err_t esp32can::Reset(reset target /*=reset::normal*/)
+  {
+  // Block TX during the reset
+  OvmsMutexLock lock(&m_write_mutex);
+
+  if (target == reset::full)
+    {
+    m_filter_cfg = esp32can_filter_none;
+    DetachDBC();
+    if (m_mode == CAN_MODE_OFF)
+      return ESP_OK;
+    }
+
+  if (m_mode == CAN_MODE_OFF)
+    return ESP_FAIL;
+
+  // Clear TX queue: the queue is only processed after a frame has been transmitted, but the
+  // reset discards the frame currently in transmission.
+  xQueueReset(m_txqueue);
+
+  ESP32CAN_ENTER_CRITICAL();
+
+  // Enter reset mode, this also aborts a transmission in progress
+  esp_err_t err = ChangeResetMode(1);
+  if (err == ESP_OK)
+    err = InitController();
+
+  // Restart the watchdogs, but keep the statistics
+  CAN_status_t status = m_status;
+  ClearStatus();
+  m_status = status;
+
+  // Exit reset mode
+  if (err == ESP_OK)
+    err = ChangeResetMode(0);
+
+  ESP32CAN_EXIT_CRITICAL();
+
+  if (err != ESP_OK)
+    ESP_LOGE(TAG, "%s: Reset failed", m_name);
+  return err;
+  }
+
+
+/**
+ * StopController: stop the bus & keep the controller in reset mode (driver internal)
+ *
+ * Note: the caller needs to hold m_write_mutex.
+ */
+void esp32can::StopController()
+  {
   // Clear TX queue
   xQueueReset(m_txqueue);
 
@@ -601,8 +673,6 @@ esp_err_t esp32can::Stop()
   // And record that we are powered down
   pcp::SetPowerMode(Off);
   m_mode = CAN_MODE_OFF;
-
-  return ESP_OK;
   }
 
 /**
@@ -668,6 +738,10 @@ esp_err_t esp32can::ChangeResetMode(unsigned int newmode, int timeout_us /*=50*/
  *   cfg.mask.bss.id = 0x7ff;
  *
  * Att: code bits become relevant by setting the corresponding mask bit to 0.
+ *
+ * The driver keeps a copy of the configuration and applies it on every (re)start of the bus,
+ * so the filter can also be set before the bus is started. It remains valid until changed,
+ * or until the application calls Stop().
  */
 esp_err_t esp32can::SetAcceptanceFilter(const esp32can_filter_config_t& cfg)
   {
@@ -675,6 +749,14 @@ esp_err_t esp32can::SetAcceptanceFilter(const esp32can_filter_config_t& cfg)
   OvmsMutexLock lock(&m_write_mutex);
 
   ESP32CAN_ENTER_CRITICAL();
+  m_filter_cfg = cfg;
+
+  // If the bus isn't running, the filter will be applied by Start():
+  if (m_mode == CAN_MODE_OFF)
+    {
+    ESP32CAN_EXIT_CRITICAL();
+    return ESP_OK;
+    }
 
   // Enter reset mode
   bool prev_resetmode = MODULE_ESP32CAN->MOD.B.RM;
@@ -684,17 +766,7 @@ esp_err_t esp32can::SetAcceptanceFilter(const esp32can_filter_config_t& cfg)
     return ESP_FAIL;
     }
 
-  // Set filter mode
-  MODULE_ESP32CAN->MOD.B.AFM = (cfg.single_filter) ? 1 : 0;
-
-  // Swap code and mask to match big endian registers
-  uint32_t code_swapped = __builtin_bswap32(cfg.code.u32);
-  uint32_t mask_swapped = __builtin_bswap32(cfg.mask.u32);
-  for (int i = 0; i < 4; i++)
-    {
-    MODULE_ESP32CAN->MBX_CTRL.ACC.CODE[i].B.ACR = ((code_swapped >> (i * 8)) & 0xFF);
-    MODULE_ESP32CAN->MBX_CTRL.ACC.MASK[i].B.AMR  = ((mask_swapped >> (i * 8)) & 0xFF);
-    }
+  WriteAcceptanceFilter();
 
   // Exit reset mode
   if (!prev_resetmode && ChangeResetMode(0) != ESP_OK)
@@ -705,6 +777,28 @@ esp_err_t esp32can::SetAcceptanceFilter(const esp32can_filter_config_t& cfg)
 
   ESP32CAN_EXIT_CRITICAL();
   return ESP_OK;
+  }
+
+
+/**
+ * WriteAcceptanceFilter: write m_filter_cfg to the controller (driver internal)
+ *
+ * Note: this must be called within an ESP32CAN_ENTER_CRITICAL section, with the
+ * controller in reset mode.
+ */
+void esp32can::WriteAcceptanceFilter()
+  {
+  // Set filter mode
+  MODULE_ESP32CAN->MOD.B.AFM = (m_filter_cfg.single_filter) ? 1 : 0;
+
+  // Swap code and mask to match big endian registers
+  uint32_t code_swapped = __builtin_bswap32(m_filter_cfg.code.u32);
+  uint32_t mask_swapped = __builtin_bswap32(m_filter_cfg.mask.u32);
+  for (int i = 0; i < 4; i++)
+    {
+    MODULE_ESP32CAN->MBX_CTRL.ACC.CODE[i].B.ACR = ((code_swapped >> (i * 8)) & 0xFF);
+    MODULE_ESP32CAN->MBX_CTRL.ACC.MASK[i].B.AMR  = ((mask_swapped >> (i * 8)) & 0xFF);
+    }
   }
 
 
