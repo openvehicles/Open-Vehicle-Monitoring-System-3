@@ -507,25 +507,21 @@ bool OvmsSms::HandleIncomingSms(const std::string& sender, const std::string& ti
   uint32_t rem = 0;
   if (IsLockedOut(sender, &rem))
     {
-    ESP_LOGW(TAG, "SMS command from %s rejected: locked out (%" PRIu32 "s remaining)", sender.c_str(), rem);
-    return true;
+    ESP_LOGW(TAG, "SMS command from %s ignored: locked out (%" PRIu32 "s remaining), forwarding as normal SMS", sender.c_str(), rem);
+    return false;
     }
 
   if (!MyConfig.IsDefined("password", "pin"))
     {
-    ESP_LOGW(TAG, "SMS command from %s rejected: password pin not configured", sender.c_str());
-    MyNotify.NotifyStringf("alert", "modem.sms.denied",
-      "SMS command from %s rejected: password pin not configured", sender.c_str());
-    return true;
+    ESP_LOGW(TAG, "SMS command from %s ignored: password pin not configured, forwarding as normal SMS", sender.c_str());
+    return false;
     }
 
   std::string expected_pin = MyConfig.GetParamValue("password", "pin");
   if (expected_pin.empty())
     {
-    ESP_LOGW(TAG, "SMS command from %s rejected: password pin is empty", sender.c_str());
-    MyNotify.NotifyStringf("alert", "modem.sms.denied",
-      "SMS command from %s rejected: password pin not configured", sender.c_str());
-    return true;
+    ESP_LOGW(TAG, "SMS command from %s ignored: password pin is empty, forwarding as normal SMS", sender.c_str());
+    return false;
     }
 
   std::string trimmed = TrimWhitespace(text);
@@ -557,22 +553,16 @@ bool OvmsSms::HandleIncomingSms(const std::string& sender, const std::string& ti
 
     if (locked_now)
       {
-      ESP_LOGE(TAG, "SMS commands from %s locked for %ds after %d failed PIN attempts",
+      ESP_LOGW(TAG, "SMS commands from %s locked for %ds after %d non-PIN SMS",
         sender.c_str(), SMS_CMD_LOCKOUT_SECONDS, SMS_CMD_MAX_PIN_FAILS);
       MyNotify.NotifyStringf("alert", "modem.sms.locked",
-        "SMS commands from %s locked for %ds due to invalid PIN", sender.c_str(), SMS_CMD_LOCKOUT_SECONDS);
-      if (MyConfig.GetParamValueBool("modem", "sms.cmd.reply", true))
-        QueueCommandJob(sender, "", "ERROR: Too many invalid PIN attempts. Locked for 5 min.");
+        "SMS commands from %s locked for %ds due to invalid/missing PIN", sender.c_str(), SMS_CMD_LOCKOUT_SECONDS);
       }
     else
       {
-      ESP_LOGW(TAG, "SMS command from %s rejected: invalid PIN", sender.c_str());
-      MyNotify.NotifyStringf("alert", "modem.sms.authfail",
-        "SMS command from %s rejected: invalid PIN", sender.c_str());
-      if (MyConfig.GetParamValueBool("modem", "sms.cmd.reply", true))
-        QueueCommandJob(sender, "", "ERROR: Invalid PIN (format: <PIN> <command>)");
+      ESP_LOGD(TAG, "SMS from %s has missing/invalid PIN, forwarding as normal SMS", sender.c_str());
       }
-    return true;
+    return false;
     }
 
     {
