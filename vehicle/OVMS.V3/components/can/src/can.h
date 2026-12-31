@@ -300,10 +300,17 @@ class canbus : public pcp, public InternalRamAllocated
     virtual ~canbus();
 
   public:
+    // Reset target:
+    //  normal: recover from a stuck controller state, keep the runtime configuration (acceptance filter, DBC file)
+    //  full: also reset the runtime configuration, i.e. provide a clean bus to the next application
+    //  A stopped bus isn't started: normal returns an error, full only resets the configuration.
+    enum class reset { normal, full };
+
+  public:
     virtual esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed);
     virtual esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed, dbcfile *dbcfile);
     virtual esp_err_t Stop();
-    virtual esp_err_t Reset();
+    virtual esp_err_t Reset(reset target = reset::normal);
     virtual void ClearStatus();
     virtual esp_err_t ViewRegisters();
     virtual esp_err_t WriteReg( uint8_t reg, uint8_t value );

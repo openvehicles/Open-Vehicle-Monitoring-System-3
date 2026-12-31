@@ -162,14 +162,17 @@ void can_stop(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, con
 
 void can_reset(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
-  const char* bus = cmd->GetParent()->GetName();
+  // Called for "can <bus> reset" and "can <bus> reset full"
+  bool full = (strcmp(cmd->GetName(), "full") == 0);
+  const char* bus = full ? cmd->GetParent()->GetParent()->GetName() : cmd->GetParent()->GetName();
   canbus* sbus = (canbus*)MyPcpApp.FindDeviceByName(bus);
   if (sbus == NULL)
     {
     writer->puts("Error: Cannot find named CAN bus");
     return;
     }
-  if (sbus->Reset() == ESP_OK)
+  canbus::reset target = full ? canbus::reset::full : canbus::reset::normal;
+  if (sbus->Reset(target) == ESP_OK)
     writer->printf("Can bus %s has been reset\n",bus);
   else
     writer->printf("ERROR: failed to reset can bus %s\n",bus);
@@ -1100,7 +1103,8 @@ can::can()
     cmd_canstart->RegisterCommand("listen","Start CAN bus in listen mode",can_start,"<baud> [<dbc>]", 1, 2, true, can_start_validate);
     cmd_canstart->RegisterCommand("active","Start CAN bus in active mode",can_start,"<baud> [<dbc>]", 1, 2, true, can_start_validate);
     cmd_canx->RegisterCommand("stop","Stop CAN bus",can_stop);
-    cmd_canx->RegisterCommand("reset","Reset CAN bus",can_reset);
+    OvmsCommand* cmd_canreset = cmd_canx->RegisterCommand("reset","Reset CAN bus, keep acceptance filter & DBC file",can_reset);
+    cmd_canreset->RegisterCommand("full","Reset CAN bus, remove acceptance filter & detach DBC file",can_reset);
     OvmsCommand* cmd_candbc = cmd_canx->RegisterCommand("dbc","CAN dbc framework");
     cmd_candbc->RegisterCommand("attach","Attach a DBC file to a CAN bus",can_dbc_attach,"<dbc>", 1, 1, true, can_dbc_validate);
     cmd_candbc->RegisterCommand("detach","Detach the DBC file from a CAN bus",can_dbc_detach);
@@ -1326,13 +1330,20 @@ esp_err_t canbus::Stop()
   return ESP_FAIL;
   }
 
-esp_err_t canbus::Reset()
+/**
+ * Reset: restart the bus in the current mode & speed, keeping the status counters
+ *  The standard implementation always does a full reset, as Stop() removes the runtime configuration.
+ *  Drivers with a runtime configuration need to override this to support reset::normal.
+ */
+esp_err_t canbus::Reset(reset target /*=reset::normal*/)
   {
   CAN_mode_t m = m_mode;
   CAN_speed_t s = m_speed;
   CAN_status_t t;
   memcpy(&t,&m_status,sizeof(CAN_status_t));
   Stop();
+  if (m == CAN_MODE_OFF)
+    return (target == reset::full) ? ESP_OK : ESP_FAIL;
   esp_err_t res = Start(m, s);
   memcpy(&m_status,&t,sizeof(CAN_status_t));
   return res;

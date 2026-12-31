@@ -101,7 +101,7 @@ class esp32can : public canbus
   public:
     esp_err_t Start(CAN_mode_t mode, CAN_speed_t speed);
     esp_err_t Stop();
-    esp_err_t Reset() override;
+    esp_err_t Reset(reset target = reset::normal) override;
     esp_err_t InitController();
     esp_err_t SetAcceptanceFilter(const esp32can_filter_config_t& cfg);
 
