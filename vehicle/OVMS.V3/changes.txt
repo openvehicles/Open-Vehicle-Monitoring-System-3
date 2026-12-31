@@ -36,6 +36,12 @@ Open Vehicle Monitor System v3 - Change log
     See components/ovms_vittil/README.md and the user guide (Vittil Crash Reports).
   New config:
     [vittil] key                      -- Project key for this module (default: the build's key)
+- Vittil crash reports: core dumps on a module with no coredump partition. Built with
+    CONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=y and CONFIG_VITTIL_COREDUMP_NVS=y, such a module
+    keeps the dump in the NVS partition (16 KiB, cut to fit) and sends it on the
+    next boot. app_main() is unchanged: the dump is moved to RAM and the partition erased before NVS
+    starts. A crash erases the Wi-Fi calibration NVS holds, which is made again. A module with a
+    coredump partition always uses that. Off by default.
 - VW e-Golf: OVMS checks the car before a remote start and says what is missing, instead of sending
     the start and reporting a general error. Climate, window heating and charge starts are refused
     while the ignition is on. A charge start also needs the charge cable plugged in and locked (OVMS
