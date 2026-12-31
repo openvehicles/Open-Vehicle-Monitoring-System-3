@@ -147,8 +147,14 @@ class modem : public pcp, public InternalRamAllocated
     int                    m_state1_userdata;
     int                    m_netmode_ppp_wait;
     int                    m_line_unfinished;
+    int                    m_line_unfinished_ticks;
 
     std::string            m_line_buffer;
+    bool                   m_sms_poll_pending;
+    bool                   m_sms_polled_reg;
+    int                    m_sms_poll_retry_ticks;
+    int                    m_sms_poll_retries;
+    volatile bool          m_sms_poll_task_running;
     network_registration_t m_netreg;
     network_registration_t m_netreg_d[CELLULAR_NETREG_COUNT];
     int                    m_netreg_retry_ticks;
@@ -231,6 +237,13 @@ class modem : public pcp, public InternalRamAllocated
     modem_state1_t State1Ticker1();
     bool StandardIncomingHandler(int channel, OvmsBuffer* buf);
     void StandardLineHandler(int channel, OvmsBuffer* buf, std::string line);
+    void FlushUnfinishedSms();
+    void ProcessReceivedSms(const std::string& sender, const std::string& timestamp, int coding, std::string data, const std::string& raw_sms);
+    void ScheduleSmsPollRetry();
+    void RequestPollStoredSms();
+    void PollStoredSmsTask();
+    static void SmsPollTaskEntry(void* pvParameters);
+    bool SendSmsAtCommand(const std::string& at_cmd, std::string& output, int timeout_ms = 5000);
     bool IdentifyModel();
 
   public:
