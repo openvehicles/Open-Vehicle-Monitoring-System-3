@@ -115,24 +115,47 @@ Full reports
 
 A crash summary has the backtrace of the task that crashed. A core dump has
 more: the arguments and local variables of each of its frames, the frames of
-every other task, and the firmware's global variables. The SDK stores one in
-flash at the crash and sends it on the next boot in place of the summary. It
-needs two things, and OVMS has neither by default.
+every other task, and the firmware's global and static variables. The SDK stores one in
+flash at the crash and sends it on the next boot in place of the summary.
 
 The firmware is built with ESP-IDF's core dump to flash: in ``make
 menuconfig``, ``Component config`` > ``Core dump`` > ``Data destination`` set
 to ``Flash`` (``CONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH``).
 
-The module's partition table has a ``coredump`` partition::
+The dump is stored in a ``coredump`` partition when the partition table has
+one. The standard partition table has none, and an OTA update does not
+change a module's partition table. With that setting alone, such a module
+sends a summary.
+
+To get a core dump on a module with no ``coredump`` partition, turn on a
+second setting: ``Component config`` > ``Vittil`` > ``Advanced`` >
+``Coredump in the NVS partition`` (``CONFIG_VITTIL_COREDUMP_NVS``). It works
+on an installed module by OTA. The SDK then keeps the dump in the NVS
+partition (16 KiB):
+
+- At the crash, the dump is written into the NVS partition, cut to fit.
+- On the next boot, before ``app_main()`` starts NVS, the SDK copies the dump
+  to RAM and erases the partition. NVS starts empty and the firmware runs as
+  before.
+- Once the network is up, the dump is sent and the copy is freed. If the
+  module restarts before that, the crash is sent as a summary.
+
+A crash erases what NVS held. On OVMS that is the Wi-Fi calibration, which
+is made again; the configuration is in the ``store`` partition and is not
+touched. In 16 KiB a dump holds the crashed task, with its arguments and
+local variables, the last log lines, and as many of the other tasks as fit
+(7 to 11 in the tests on a module). If the crashed task alone does not fit,
+the crash is sent as a summary.
+
+For a whole dump, with every task and the global and static variables, add a
+``coredump`` partition to the partition table and flash by cable. A table
+that has a ``coredump`` partition always uses it. The NVS setting then does
+nothing, and the NVS partition is not touched::
 
     coredump, data, coredump, <offset>, 256K
 
-A firmware built this way runs on a module without that partition as before:
-ESP-IDF logs ``No core dump partition found!`` at boot, and a crash is sent
-as a summary. An OTA update does not change a module's partition table.
-
-A dump larger than the partition is cut to fit, the global variables first,
-then the other tasks. The crashed task is never cut. The report says what
+A dump larger than its partition is cut to fit, the global and static
+variables first, then the other tasks. The crashed task is never cut. The report says what
 was left out.
 
 A core dump holds the stacks of all tasks and the firmware's static

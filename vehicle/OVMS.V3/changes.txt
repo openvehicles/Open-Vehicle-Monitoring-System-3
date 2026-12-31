@@ -1,12 +1,47 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- smart EQ: added UDS Diagnostic Trouble Code (DTC) reader, decoder and clearer (`xsq dtc`)
+    plus dedicated Web UI page (`/xsq/dtc`, Vehicle → DTC Scanner) covering 16 smart 453 EQ ECUs
+    (BMS, EVC, INV/PEB, OBL/BCB, BCM, Cluster, ClimBox, EPS, SCU, BIC, HU, VSP, WSU, TCU, ACC,
+    CSHV) with SAE code formatting, fault & failure type descriptions, status flags, extended
+    data (`1906` mileage/aging/occurrence) and DTC clearing (`14FFFFFF`).
+    By default only DTCs with status `active` are displayed; other UDS status flags can be
+    enabled via `[xsq] dtc.<status_flag_text> = yes`, and `xsq dtc clear` (plus the Web UI
+    clear button) requires `[xsq] dtc.clear = yes`.
+  New commands:
+    xsq dtc [read [ecu|all]]          -- Read and decode UDS DTCs with fault descriptions
+    xsq dtc list                      -- List supported smart EQ ECUs
+    xsq dtc ext <ecu> <dtc_hex>       -- Read extended DTC data (mileage, aging, occurrence)
+    xsq dtc clear <ecu|all>           -- Clear stored DTCs on one or all ECUs (requires [xsq] dtc.clear = yes)
+    xsq dtc json [ecu|all]            -- Read decoded DTCs in JSON format
+  New config:
+    [xsq] dtc.active                  -- Show DTCs with status `active` (bool, default: yes)
+    [xsq] dtc.thisCycle               -- Show DTCs with status `thisCycle` (bool, default: no)
+    [xsq] dtc.pending                 -- Show DTCs with status `pending` (bool, default: no)
+    [xsq] dtc.confirmed               -- Show DTCs with status `confirmed` (bool, default: yes)
+    [xsq] dtc.notCompClear            -- Show DTCs with status `notCompClear` (bool, default: no)
+    [xsq] dtc.failedSinceClear        -- Show DTCs with status `failedSinceClear` (bool, default: no)
+    [xsq] dtc.notCompCycle            -- Show DTCs with status `notCompCycle` (bool, default: no)
+    [xsq] dtc.warningLamp             -- Show DTCs with status `warningLamp` (bool, default: yes)
+    [xsq] dtc.none                    -- Show DTCs with status `none` (0x00) (bool, default: no)
+    [xsq] dtc.clear                   -- Allow clearing DTCs via `xsq dtc clear` and Web UI (bool, default: no)
+- CAN: new subcommand "full" for the bus reset command, to also remove the acceptance filter and detach
+    the DBC file. Without "full", a reset keeps both.
+  New command:
+    can <bus> reset full              -- Reset bus including its runtime configuration
 - Vittil crash reports: optional component (CONFIG_OVMS_COMP_VITTIL, off by default). A module that
     crashes sends a summary of the crash on its next boot to a Vittil project, where it is shown
     decoded. Runs beside the module's own crash record (boot status), which is unchanged.
     See components/ovms_vittil/README.md and the user guide (Vittil Crash Reports).
   New config:
     [vittil] key                      -- Project key for this module (default: the build's key)
+- Vittil crash reports: core dumps on a module with no coredump partition. Built with
+    CONFIG_ESP32_ENABLE_COREDUMP_TO_FLASH=y and CONFIG_VITTIL_COREDUMP_NVS=y, such a module
+    keeps the dump in the NVS partition (16 KiB, cut to fit) and sends it on the
+    next boot. app_main() is unchanged: the dump is moved to RAM and the partition erased before NVS
+    starts. A crash erases the Wi-Fi calibration NVS holds, which is made again. A module with a
+    coredump partition always uses that. Off by default.
 - VW e-Golf: OVMS checks the car before a remote start and says what is missing, instead of sending
     the start and reporting a general error. Climate, window heating and charge starts are refused
     while the ignition is on. A charge start also needs the charge cable plugged in and locked (OVMS
@@ -14,6 +49,12 @@ Open Vehicle Monitor System v3 - Change log
     change profile 0 and does not send the start. If the car reports a charge start as failed and the
     charging station gives no power, the alert says so. Alerts on xvg.climate / xvg.charge, e.g.
     "Charge command failed: the charge cable is not locked".
+- VW e-Golf: more GPS data from the car: satellites, precision, signal quality, altitude, direction and GPS time
+    (v.p.satcount, v.p.gpshdop, v.p.gpssq, v.p.altitude, v.p.direction, v.p.gpstime). Saved locations, the parking
+    position and the theft alert now also work without the GPS of the modem, while the car is awake. The theft
+    alert is on by default ([vehicle] flatbed.alarmdistance, 500 m, 0 = off).
+    v.p.gpslock now needs a real GPS fix, and without a fix the last position is kept.
+    If the GPS of the modem is enabled, it is used while it has a fix, otherwise the car's (v.p.gpsmode "CAR").
 - VW e-Golf: OBD diagnostics can stay off while the anti-theft alarm is armed. On cars with the
     adaptation "OBD Alarm" active in control unit 09, OBD requests set off the alarm while the car is
     locked. With the new setting at "no", can1 stays off while the alarm is armed, xvg obd read / ident

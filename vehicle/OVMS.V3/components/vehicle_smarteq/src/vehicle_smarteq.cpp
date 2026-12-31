@@ -224,6 +224,13 @@ OvmsVehicleSmartEQ::OvmsVehicleSmartEQ() {
   cmd_show->RegisterCommand("counter", "Show vehicle trip counter", xsq_trip_counters);
   cmd_show->RegisterCommand("total", "Show vehicle trip total", xsq_trip_total);
 
+  cmd_dtc = cmd_xsq->RegisterCommand("dtc", "Read/clear diagnostic trouble codes (DTC)", xsq_dtc_read, "", 0, 0);
+  cmd_dtc->RegisterCommand("read", "Read DTCs from one or all ECUs", xsq_dtc_read, "[ecu|all]", 0, 1);
+  cmd_dtc->RegisterCommand("list", "List supported smart EQ ECUs", xsq_dtc_list);
+  cmd_dtc->RegisterCommand("ext", "Read DTC extended data (mileage, counters)", xsq_dtc_ext, "<ecu> <dtc_hex>", 2, 2);
+  cmd_dtc->RegisterCommand("clear", "Clear stored DTCs on ECU or all ECUs", xsq_dtc_clear, "<ecu|all>", 1, 1);
+  cmd_dtc->RegisterCommand("json", "Read DTCs as JSON", xsq_dtc_json, "[ecu|all]", 0, 1);
+
   StdMetrics.ms_v_gen_current->SetValue(2);                    // activate gen metrics to app transfer
   StdMetrics.ms_v_bat_12v_voltage_alert->SetValue(false);      // set 12V alert to false
   StdMetrics.ms_v_env_charging12v->SetValue(false);            // set 12V charging state to false
@@ -310,6 +317,16 @@ void OvmsVehicleSmartEQ::ConfigChanged(OvmsConfigParam* param) {
     m_dcdc_log_enable      = map->GetValueBool("dcdc.log", false);
     m_indicator            = map->GetValueBool("indicator", false);
     m_extendedStats        = map->GetValueBool("extended.stats", false);
+    m_dtc_active           = map->GetValueBool("dtc.active", true);
+    m_dtc_thisCycle        = map->GetValueBool("dtc.thisCycle", false);
+    m_dtc_pending          = map->GetValueBool("dtc.pending", false);
+    m_dtc_confirmed        = map->GetValueBool("dtc.confirmed", true);
+    m_dtc_notCompClear     = map->GetValueBool("dtc.notCompClear", false);
+    m_dtc_failedSinceClear = map->GetValueBool("dtc.failedSinceClear", false);
+    m_dtc_notCompCycle     = map->GetValueBool("dtc.notCompCycle", false);
+    m_dtc_warningLamp      = map->GetValueBool("dtc.warningLamp", true);
+    m_dtc_none             = map->GetValueBool("dtc.none", false);
+    m_dtc_clear            = map->GetValueBool("dtc.clear", false);
     obdii_79b              = map->GetValueBool("obdii.79b", true);
     obdii_79b_cell         = map->GetValueBool("obdii.79b.cell", true);
     obdii_743              = map->GetValueBool("obdii.743", true);

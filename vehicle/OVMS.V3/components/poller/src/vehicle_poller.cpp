@@ -1134,12 +1134,16 @@ void OvmsPollers::ShuttingDownVehicle()
       m_pollers[i]->RemovePollRequestStarting("!v.");
     // Power down pollers started from the 'vehicle'
     bus_info_t &info = m_canbusses[i];
-    if (info.can && info.auto_poweroff == BusPoweroff::Vehicle )
-      {
-      if (autoOff)
-        info.can->SetPowerMode(Off);
+    if (!info.can)
+      continue;
+    if (autoOff && info.auto_poweroff == BusPoweroff::Vehicle)
+      info.can->SetPowerMode(Off);
+    // Bus not powered off: remove settings left by the vehicle, e.g. the acceptance filter. A stopped bus isn't
+    // started by this. Not necessary on a module shutdown, buses kept running must not be disturbed then (see #980).
+    else if (!MyBoot.IsShuttingDown())
+      info.can->Reset(canbus::reset::full);
+    if (info.auto_poweroff == BusPoweroff::Vehicle)
       info.auto_poweroff = BusPoweroff::None;
-      }
     }
   }
 

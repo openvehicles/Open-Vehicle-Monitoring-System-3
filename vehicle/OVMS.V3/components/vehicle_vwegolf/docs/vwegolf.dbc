@@ -39,11 +39,28 @@ BO_ 687 BMS_DischargeCounter: 8 BMS
  SG_ DischargeCounter : 21|10@1+ (1,0) [0|1023] "As" OVMS
  SG_ DischargeOverflow : 31|1@1+ (1,0) [0|1] "" OVMS
 
+BO_ 1156 GPS_Precision: 8 Gateway
+ SG_ VDOP : 0|10@1+ (0.025,0) [0|25.575] "" OVMS
+ SG_ TDOP : 10|10@1+ (0.025,0) [0|25.575] "" Vector__XXX
+ SG_ HDOP : 20|10@1+ (0.025,0) [0|25.575] "" OVMS
+ SG_ GDOP : 30|10@1+ (0.025,0) [0|25.575] "" Vector__XXX
+ SG_ PDOP : 40|10@1+ (0.025,0) [0|25.575] "" OVMS
+ SG_ Heading : 50|12@1+ (0.1,0) [0|359.9] "deg" OVMS
+ SG_ ValuesReal : 62|1@1+ (1,0) [0|1] "" OVMS
+
+BO_ 1157 GPS_AltitudeTime: 8 Gateway
+ SG_ SatInUse : 0|5@1+ (1,0) [0|31] "" Vector__XXX
+ SG_ SatInView : 8|5@1+ (1,0) [0|31] "" Vector__XXX
+ SG_ Altitude : 20|12@1+ (2,-500) [-500|7690] "m" OVMS
+ SG_ UTC : 32|32@1+ (1,0) [0|4294967295] "s" OVMS
+
 BO_ 1158 GPS_Position: 8 Gateway
  SG_ Latitude : 0|27@1+ (1e-006,0) [0|90] "deg" OVMS
  SG_ LatSign : 55|1@1+ (1,0) [0|1] "" OVMS
  SG_ Longitude : 27|28@1+ (1e-006,0) [0|180] "deg" OVMS
  SG_ LonSign : 56|1@1+ (1,0) [0|1] "" OVMS
+ SG_ Satellites : 57|5@1+ (1,0) [0|31] "" OVMS
+ SG_ FixType : 62|2@1+ (1,0) [0|3] "" OVMS
 
 BO_ 1411 ZV_02: 8 BCM
  SG_ LockState : 16|8@1+ (1,0) [0|255] "" OVMS
@@ -227,7 +244,11 @@ CM_ BO_ 253 "KCAN. Vehicle speed from ESP. Confirmed from captures.";
 CM_ BO_ 305 "KCAN. State of charge from BMS. Confirmed. 0xFE is a startup sentinel (127.0%) — discard.";
 CM_ BO_ 401 "FCAN, on some cars also KCAN. OVMS reads it on FCAN. HV bus current and voltage from BMS. Confirmed from captures.";
 CM_ BO_ 687 "KCAN and FCAN. Discharge counter from BMS (BMS_05 in the MLBevo DBC), not used by OVMS. Bytes 4-7 are the recovered / used energy fields there, but the e-Golf BMS leaves them at 0 (three cars, two of them also while driving).";
-CM_ BO_ 1158 "KCAN. GPS position. Encoding inferred from RE. Sign bits for S/W hemisphere not yet decoded — positive values only.";
+CM_ BO_ 1156 "KCAN. GPS precision and heading (NavData_01), sent by the infotainment. Layout from the infotainment firmware. The DOP values wrap at 25.6; then PDOP^2 = HDOP^2 + VDOP^2 no longer holds. Heading = GPS course. Placeholder after a wake: FE FB EF BF FF FE FB 3F.";
+CM_ SG_ 1156 ValuesReal "0 = placeholder, 1 = values from the infotainment. Says nothing about the fix.";
+CM_ BO_ 1157 "KCAN. GPS altitude above sea level and UTC time (NavData_02), sent by the infotainment. UTC = Unix time, confirmed from captures; the other fields are from the infotainment firmware. Placeholders after a wake: 1E 1E 00 00 FE FF FF 0F, then 1E 1E E0 FF 00 00 00 00.";
+CM_ BO_ 1158 "KCAN. GPS position (NavPos_01), sent by the infotainment. Position confirmed from captures. The sign bits for south / west, the satellites and the fix type are from the infotainment firmware. Placeholder after a wake: FE FF FF F7 FF FF FF 3D.";
+CM_ SG_ 1158 FixType "0 = placeholder, 1 = no fix (the coordinates can be old), 2 = 2D, 3 = 3D.";
 CM_ BO_ 1411 "KCAN. ZV_02 central locking and door open status. Confirmed from captures. Door and rear-lock bits are driver / passenger based (DoorFL = driver, DoorFR = passenger, DoorRL / DoorRR = rear driver / passenger side); OVMS swaps them to left / right on a right-hand-drive car (LH_EPS_01).";
 CM_ BO_ 976 "KCAN. TSG_FT_01, driver's door control unit: window position and door lock. Confirmed from captures (LHD car).";
 CM_ BO_ 977 "KCAN. TSG_BT_01, passenger's door control unit: window position and door lock. Confirmed from captures (LHD car).";
