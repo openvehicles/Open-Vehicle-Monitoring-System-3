@@ -1,6 +1,24 @@
 Open Vehicle Monitor System v3 - Change log
 
 ????-??-?? ???  ???????  OTA release
+- Cellular: added SMS shell command control with sender whitelist and vehicle PIN check
+    (`[password] pin`). SMS format: `<PIN> <command>` (or `<PIN>: <command>`). Rejects
+    commands if whitelist or PIN is missing; locks a sender for 300s after 3 invalid PIN
+    attempts. Configurable in Web UI (`/cfg/modem`).
+  New commands:
+    cellular sms status               -- Show SMS command control status & whitelist
+    cellular sms enable|disable       -- Enable/disable SMS shell command execution
+    cellular sms whitelist list|add|remove|clear
+                                      -- Manage authorized sender phone numbers
+  New config:
+    [modem] enable.sms.cmd            -- Allow shell commands via SMS (bool, default: no)
+    [modem] sms.cmd.reply             -- Reply with command output via SMS (bool, default: yes)
+    [modem] sms.whitelist             -- Comma-separated authorized sender phone numbers
+  New notifications:
+    [info]  modem.sms.cmd             -- Executed SMS command log
+    [alert] modem.sms.authfail        -- Rejected SMS command (invalid PIN)
+    [alert] modem.sms.locked          -- Sender temporarily locked after repeated PIN failures
+    [alert] modem.sms.denied          -- Rejected SMS command (no [password] pin configured)
 - smart EQ: added UDS Diagnostic Trouble Code (DTC) reader, decoder and clearer (`xsq dtc`)
     plus dedicated Web UI page (`/xsq/dtc`, Vehicle → DTC Scanner) covering 16 smart 453 EQ ECUs
     (BMS, EVC, INV/PEB, OBL/BCB, BCM, Cluster, ClimBox, EPS, SCU, BIC, HU, VSP, WSU, TCU, ACC,
