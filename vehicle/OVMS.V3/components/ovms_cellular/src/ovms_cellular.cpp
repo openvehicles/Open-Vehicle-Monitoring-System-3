@@ -37,6 +37,7 @@ static const char *TAG = "cellular";
 #include <codecvt>
 #include <locale>
 #include "ovms_cellular.h"
+#include "ovms_sms.h"
 #include "ovms_peripherals.h"
 #include "ovms_netmanager.h"
 #include "metrics_standard.h"
@@ -1468,10 +1469,13 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
             data = std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t>{}.to_bytes(u16);
             }
           
-          // Forward to system & user:
-          MyEvents.SignalEvent("system.modem.received.sms", (void*)m_line_buffer.c_str(),m_line_buffer.size()+1);
-          MyNotify.NotifyStringf("info", "modem.received.sms", "SMS From: %s\nDate: %s\n\n%s",
-            sender.c_str(), timestamp.c_str(), data.c_str());
+          if (!MySms.HandleIncomingSms(sender, timestamp, data))
+            {
+            // Forward non-command SMS to system & user:
+            MyEvents.SignalEvent("system.modem.received.sms", (void*)m_line_buffer.c_str(),m_line_buffer.size()+1);
+            MyNotify.NotifyStringf("info", "modem.received.sms", "SMS From: %s\nDate: %s\n\n%s",
+              sender.c_str(), timestamp.c_str(), data.c_str());
+            }
           }
         m_line_unfinished = -1;
         m_line_buffer.clear();
@@ -2344,67 +2348,21 @@ void cellular_cmd(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
 
 void cellular_sendsms(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
-  if (!MyConfig.GetParamValueBool("modem", "enable.sms"))
+  std::string text;
+  for (int k = 1; k < argc; k++)
     {
-    writer->puts("ERROR: SMS feature disabled!");
-    return;
+    if (k > 1)
+      text.push_back('\n');
+    text.append(argv[k]);
     }
-  
-  PowerMode pm = MyModem ? MyModem->GetPowerMode() : Off;
-  if (pm != On && pm != Devel)
-    {
-    writer->puts("ERROR: MODEM not powered on!");
-    return;
-    }
-  else
-    {
-    OvmsMutexLock lock(&MyModem->m_cmd_mutex, 3000);
-    if (!lock.IsLocked())
-      {
-      writer->puts("ERROR: MODEM command channel in use, please retry");
-      return;
-      }
 
-    MyModem->m_cmd_output.clear();
-    MyModem->m_cmd_running = true;
-
-    // Request SMS transmission:
-    std::string msg = "AT+CMGS=\"";
-    msg.append(argv[0]);
-    msg.append("\"\r");
-
-    if (!MyModem->txcmd(msg.c_str(), msg.length()))
-      {
-      writer->puts("ERROR: MODEM command channel not available!");
-      MyModem->m_cmd_running = false;
-      MyModem->m_cmd_output.clear();
-      return;
-      }
-
-    for (int k=1; k<argc; k++)
-      {
-      vTaskDelay(pdMS_TO_TICKS(20));
-      msg = argv[k];
-      msg.append(k == (argc-1) ? "\032" : "\n");
-      MyModem->txcmd(msg.c_str(), msg.length());
-      }
-
-    // Wait for command to finish:
-    bool done = MyModem->m_cmd_done.Take(pdMS_TO_TICKS(7000));
-
-    MyModem->m_cmd_running = false;
-
-    size_t outpos = MyModem->m_cmd_output.find_first_not_of("> \r\n");
-    if (outpos != std::string::npos)
-      msg = MyModem->m_cmd_output.substr(outpos);
-    else
-      msg = MyModem->m_cmd_output;
-    writer->write(msg.c_str(), msg.size());
-
-    if (!done) writer->puts("[TIMEOUT]");
-
-    MyModem->m_cmd_output.clear();
-    }
+  std::string resp;
+  bool done = MySms.SendSms(argv[0], text, &resp);
+  writer->write(resp.c_str(), resp.size());
+  if (!done && resp.compare(0, 6, "ERROR:") != 0)
+    writer->puts("[TIMEOUT]");
+  else if (done && !resp.empty() && resp.back() != '\n')
+    writer->puts("");
   }
 
 void cellular_sendussd(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
@@ -2637,6 +2595,8 @@ CellularModemInit::CellularModemInit()
   cmd_gps->RegisterCommand("start", "Start GPS/GNSS", modem_gps_start);
   cmd_gps->RegisterCommand("stop", "Stop GPS/GNSS", modem_gps_stop);
 
+  MySms.Init(cmd_cellular);
+
   MyConfig.RegisterParam("modem", "Modem Configuration", true, true);
   // Our instances:
   //   'driver': Driver to use (default: auto)
@@ -2645,6 +2605,9 @@ CellularModemInit::CellularModemInit()
   //   'apn.user': GSM username
   //   'apn.password': GMS password
   //   'enable.sms': Is SMS enabled? yes/no (default: yes)
+  //   'enable.sms.cmd': Allow shell commands via SMS? yes/no (default: no)
+  //   'sms.cmd.reply': Send SMS reply with command output? yes/no (default: yes)
+  //   'sms.whitelist': Comma-separated list of authorized sender phone numbers
   //   'enable.net': Is NET enabled? yes/no (default: yes)
   //   'enable.gps': Is GPS enabled? yes/no (default: no)
   //   'enable.gpstime': use GPS time as system time? yes/no (default: no)

@@ -44,8 +44,8 @@ static const char *TAG = "webserver";
 void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
 {
   auto lock = MyConfig.Lock();
-  std::string apn, apn_user, apn_pass, network_dns, pincode, error, gps_parkpause, gps_parkreactivate, gps_parkreactlock, gps_parkholiday, gps_parkholiday_multi, vehicle_stream, model, modem_net_type, modem_net_types_avail;
-  bool enable_gps, enable_gpstime, enable_gsmtime, enable_autotz, enable_net, enable_sms, wrongpincode, gps_parkreactawake, cfg_v2v3_check;
+  std::string apn, apn_user, apn_pass, network_dns, pincode, error, gps_parkpause, gps_parkreactivate, gps_parkreactlock, gps_parkholiday, gps_parkholiday_multi, vehicle_stream, model, modem_net_type, modem_net_types_avail, sms_whitelist;
+  bool enable_gps, enable_gpstime, enable_gsmtime, enable_autotz, enable_net, enable_sms, enable_sms_cmd, sms_cmd_reply, wrongpincode, gps_parkreactawake, cfg_v2v3_check;
   float cfg_sq_good, cfg_sq_bad;
   bool v2v3_default =
 #if defined(CONFIG_OVMS_COMP_SERVER) && defined(CONFIG_OVMS_COMP_SERVER_V2)
@@ -65,6 +65,9 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
     network_dns = c.getvar("network_dns");
     enable_net = (c.getvar("enable_net") == "yes");
     enable_sms = (c.getvar("enable_sms") == "yes");
+    enable_sms_cmd = (c.getvar("enable_sms_cmd") == "yes");
+    sms_cmd_reply = (c.getvar("sms_cmd_reply") == "yes");
+    sms_whitelist = c.getvar("sms_whitelist");
     enable_gps = (c.getvar("enable_gps") == "yes");
     enable_gpstime = (c.getvar("enable_gpstime") == "yes");
     enable_gsmtime = (c.getvar("enable_gsmtime") == "yes");
@@ -100,6 +103,12 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
       if (modem_net_type != "undef") MyConfig.SetParamValue("modem", "net.type", modem_net_type);
       MyConfig.SetParamValueBool("modem", "enable.net", enable_net);
       MyConfig.SetParamValueBool("modem", "enable.sms", enable_sms);
+      MyConfig.SetParamValueBool("modem", "enable.sms.cmd", enable_sms_cmd);
+      MyConfig.SetParamValueBool("modem", "sms.cmd.reply", sms_cmd_reply);
+      if (sms_whitelist.empty())
+        MyConfig.DeleteInstance("modem", "sms.whitelist");
+      else
+        MyConfig.SetParamValue("modem", "sms.whitelist", sms_whitelist);
       MyConfig.SetParamValueBool("modem", "enable.gps", enable_gps);
       MyConfig.SetParamValueBool("modem", "enable.gpstime", enable_gpstime);
       MyConfig.SetParamValueBool("modem", "enable.gsmtime", enable_gsmtime);
@@ -151,6 +160,9 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
   network_dns = MyConfig.GetParamValue("network", "dns");
   enable_net = MyConfig.GetParamValueBool("modem", "enable.net", true);
   enable_sms = MyConfig.GetParamValueBool("modem", "enable.sms", true);
+  enable_sms_cmd = MyConfig.GetParamValueBool("modem", "enable.sms.cmd", false);
+  sms_cmd_reply = MyConfig.GetParamValueBool("modem", "sms.cmd.reply", true);
+  sms_whitelist = MyConfig.GetParamValue("modem", "sms.whitelist");
   enable_gps = MyConfig.GetParamValueBool("modem", "enable.gps", false);
   enable_gpstime = MyConfig.GetParamValueBool("modem", "enable.gpstime", false);
   enable_gsmtime = MyConfig.GetParamValueBool("modem", "enable.gsmtime", false);
@@ -227,6 +239,12 @@ void OvmsWebServer::HandleCfgModem(PageEntry_t& p, PageContext_t& c)
 
   c.fieldset_start("Features");
   c.input_checkbox("Enable SMS", "enable_sms", enable_sms);
+  c.input_checkbox("Enable SMS command control", "enable_sms_cmd", enable_sms_cmd,
+    "<p>Allow executing OVMS shell commands via SMS using format <code>&lt;PIN&gt; &lt;command&gt;</code> (PIN configured under Vehicle &rarr; PIN / <code>password pin</code>).</p>");
+  c.input_checkbox("Send SMS command reply", "sms_cmd_reply", sms_cmd_reply,
+    "<p>Send command output back to the sender via SMS.</p>");
+  c.input_text("SMS sender whitelist", "sms_whitelist", sms_whitelist.c_str(), "e.g. +491701234567,+491719876543",
+    "<p>Comma-separated list of authorized phone numbers. Empty = all SMS commands rejected.</p>");
   c.input_checkbox("Enable GPS", "enable_gps", enable_gps);
   c.input_checkbox("Use GPS time", "enable_gpstime", enable_gpstime);
   c.input_checkbox("Use GSM/LTE time", "enable_gsmtime", enable_gsmtime);
