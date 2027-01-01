@@ -30,7 +30,7 @@ OVMS v3 includes a powerful command line console that can be accessed in various
 
 6. SMS.
 
-  Console commands can be issued via SMS in the future (not yet implemented).
+  Console commands can be issued via SMS from whitelisted phone numbers using the configured vehicle PIN (see `SMS Console`_ below).
 
 ^^^^^^^^^^^
 USB Console
@@ -91,6 +91,52 @@ You can also use SCP to copy files to and from the OVMS v3 VFS.
   to re-enable the ``scp`` **protocol** with option ``-O`` on the command line::
 
     scp -O ....
+
+^^^^^^^^^^^
+SMS Console
+^^^^^^^^^^^
+
+When a cellular modem with an SMS-capable SIM card is active and SMS support is enabled
+(``modem enable.sms``, enabled by default), OVMS can also execute shell commands received via SMS.
+
+For security reasons, SMS command execution is disabled by default and requires three things to be configured:
+
+1. A vehicle PIN in ``password pin`` (via *Config → Vehicle → PIN* in the web UI or ``config set password pin``).
+2. At least one authorized phone number in ``modem sms.whitelist`` (if the whitelist is empty, all SMS commands are rejected).
+3. SMS command control enabled via ``modem enable.sms.cmd`` (or ``cellular sms enable``).
+
+You can configure these settings in the web UI under *Config → Cellular Modem* (``/cfg/modem`` → *Features*)
+or from the OVMS shell::
+
+  OVMS# config set password pin 1234
+  OVMS# cellular sms whitelist add +491701234567
+  OVMS# cellular sms enable
+  OVMS# cellular sms status
+
+Additional whitelist management commands are ``cellular sms whitelist list``,
+``cellular sms whitelist remove <number>``, and ``cellular sms whitelist clear``,
+as well as ``cellular sms disable``. Phone numbers are normalized by stripping spaces
+and punctuation (``-``, ``(``, ``)``, ``/``, ``.``) and converting a leading ``00`` to ``+``.
+
+To run a command, send an SMS to the module's SIM phone number using the format
+``<PIN> <command>`` (a trailing colon after the PIN, ``<PIN>: <command>``, is also accepted)::
+
+  1234 stat
+  1234: charge start
+
+Accepted commands run in secure mode (``OVMS#``) in a background worker task (up to 8 queued commands)
+and raise an ``info`` notification (``modem.sms.cmd``). If *Send SMS command reply*
+(``modem sms.cmd.reply``, enabled by default) is active, the command output is sent back to the
+sender via SMS, stripped of escape sequences and truncated to 160 characters (or ``OK`` if empty).
+
+.. note::
+  After 3 consecutive messages from a whitelisted sender with a missing or invalid PIN,
+  SMS command execution for that sender is locked for 300 seconds and an ``alert`` notification
+  (``modem.sms.locked``) is raised.
+
+  Incoming SMS messages from non-whitelisted senders, during a lockout, when SMS command control
+  or ``password pin`` is not configured, or without a matching PIN are not executed as commands and
+  are forwarded as normal incoming SMS (``system.modem.received.sms`` event / ``modem.received.sms`` notification).
 
 --------------
 Console Basics
