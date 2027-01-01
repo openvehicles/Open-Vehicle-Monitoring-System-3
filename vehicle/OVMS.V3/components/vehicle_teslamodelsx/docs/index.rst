@@ -1,10 +1,13 @@
-=============
-Tesla Model S
-=============
+===================
+Tesla Model S and X
+===================
 
-Vehicle Type: **TS**
+Vehicle Type: **TS** (Model S), **TX** (Model X)
 
-At present, support for the Tesla Model S in OVMS is experimental and under development. This vehicle type should not be used by anyone other than those actively involved in development of support for this vehicle.
+This covers Model S and X cars built before the 2019 Raven update. Either vehicle type can be used,
+as the module changes to the correct one when it receives the VIN from the car.
+
+At present, support for the Tesla Model S and X in OVMS is experimental and under development. This vehicle type should not be used by anyone other than those actively involved in development of support for this vehicle.
 
 ----------------
 Support Overview

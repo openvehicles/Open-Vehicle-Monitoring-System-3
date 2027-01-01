@@ -1,8 +1,8 @@
 set(srcs)
 set(include_dirs)
 
-if (CONFIG_OVMS_VEHICLE_TESLAMODELS)
-  list(APPEND srcs "src/vehicle_teslamodels.cpp")
+if (CONFIG_OVMS_VEHICLE_TESLAMODELSX)
+  list(APPEND srcs "src/vehicle_teslamodelsx.cpp")
   list(APPEND include_dirs "src")
 endif ()
 

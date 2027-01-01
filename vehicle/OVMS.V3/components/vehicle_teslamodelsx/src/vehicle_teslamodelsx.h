@@ -28,8 +28,8 @@
 ; THE SOFTWARE.
 */
 
-#ifndef __VEHICLE_TESLAMODELS_H__
-#define __VEHICLE_TESLAMODELS_H__
+#ifndef __VEHICLE_TESLAMODELSX_H__
+#define __VEHICLE_TESLAMODELSX_H__
 
 #include "vehicle.h"
 #include "ovms_metrics.h"
@@ -37,12 +37,13 @@
 using namespace std;
 
 #define TS_CANDATA_TIMEOUT 10
+#define TS_BMS_SETTLE_CYCLES 5    // BMS cycles to observe before sizing the pack
 
-class OvmsVehicleTeslaModelS: public OvmsVehicle
+class OvmsVehicleTeslaModelSX: public OvmsVehicle
   {
   public:
-    OvmsVehicleTeslaModelS();
-    ~OvmsVehicleTeslaModelS();
+    OvmsVehicleTeslaModelSX();
+    ~OvmsVehicleTeslaModelSX();
 
   public:
     void IncomingFrameCan1(CAN_frame_t* p_frame) override;
@@ -54,6 +55,13 @@ class OvmsVehicleTeslaModelS: public OvmsVehicle
     void Notify12vCritical() override;
     void Notify12vRecovered() override;
     void NotifyBmsAlerts() override;
+
+  protected:
+    void CanActivity();
+    void UpdateType();
+    void IncomingEnergy(const uint8_t* d);
+    void IncomingBms(const uint8_t* d);
+    void IncomingTpms(const uint8_t* d);
 
 #ifdef CONFIG_OVMS_COMP_TPMS
   public:
@@ -79,9 +87,17 @@ class OvmsVehicleTeslaModelS: public OvmsVehicle
 
   protected:
     char m_vin[18];
+    uint8_t m_vin_parts;          // Bitmask of the VIN parts received
     char m_type[5];
+    char m_country[2];
     uint16_t m_charge_w;
+    bool m_soc_from_energy;       // True if SOC is derived from message 0x382
+    float m_soc_bms;              // SOC [%] from message 0x302
+    int m_bms_lastmux;
+    int m_bms_cycles;
+    int m_bms_cells;              // Cell voltages found so far
+    int m_bms_temps;              // Temperatures found so far
     unsigned int m_candata_timer;
   };
 
-#endif //#ifndef __VEHICLE_TESLAMODELS_H__
+#endif //#ifndef __VEHICLE_TESLAMODELSX_H__

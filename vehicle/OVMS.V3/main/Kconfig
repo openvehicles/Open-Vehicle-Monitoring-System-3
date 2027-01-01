@@ -410,12 +410,12 @@ config OVMS_VEHICLE_TESLAROADSTER
     help
         Enable to include support for Tesla Roadster vehicles.
 
-config OVMS_VEHICLE_TESLAMODELS
-    bool "Include support for Tesla Model S vehicles"
+config OVMS_VEHICLE_TESLAMODELSX
+    bool "Include support for Tesla Model S and X vehicles"
     default y
     depends on OVMS
     help
-        Enable to include support for Tesla Model S vehicles.
+        Enable to include support for Tesla Model S and X vehicles.
 
 config OVMS_VEHICLE_TESLAMODEL3
     bool "Include support for Tesla Model 3 vehicles"
