@@ -29,27 +29,48 @@
 */
 
 #include "ovms_log.h"
-static const char *TAG = "v-teslamodels";
+static const char *TAG = "v-teslamodelsx";
 
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "pcp.h"
-#include "vehicle_teslamodels.h"
+#include "vehicle_teslamodelsx.h"
 #include "ovms_metrics.h"
 #include "metrics_standard.h"
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
 #endif
 
-OvmsVehicleTeslaModelS::OvmsVehicleTeslaModelS()
+OvmsVehicleTeslaModelSX::OvmsVehicleTeslaModelSX()
   {
-  ESP_LOGI(TAG, "Tesla Model S vehicle module");
+  ESP_LOGI(TAG, "Tesla Model S and X vehicle module");
 
   memset(m_vin,0,sizeof(m_vin));
   memset(m_type,0,sizeof(m_type));
+  memset(m_country,0,sizeof(m_country));
+  m_vin_parts = 0;
   m_charge_w = 0;
-#ifdef CONFIG_OVMS_COMP_TPMS
+  m_soc_from_energy = false;
+  m_soc_bms = 0;
+  m_bms_lastmux = -1;
+  m_bms_cycles = 0;
+  m_bms_cells = 0;
+  m_bms_temps = 0;
   m_candata_timer = TS_CANDATA_TIMEOUT;
+
+  // Earlier firmware stored "no reading" (0xfe or 0xff) as 214C or 215C, with zero pressure
+  for (float temp : StandardMetrics.ms_v_tpms_temp->AsVector())
+    {
+    if (temp >= 0xfe - 40)
+      {
+      StandardMetrics.ms_v_tpms_temp->Clear();
+      StandardMetrics.ms_v_tpms_pressure->Clear();
+      break;
+      }
+    }
+
+#ifdef CONFIG_OVMS_COMP_TPMS
   m_tpms_cmd = Idle;
   m_tpms_pos = 0;
 #endif // #ifdef CONFIG_OVMS_COMP_TPMS
@@ -58,6 +79,7 @@ OvmsVehicleTeslaModelS::OvmsVehicleTeslaModelS()
   RegisterCanBus(2,CAN_MODE_ACTIVE,CAN_SPEED_500KBPS);  // Tesla Model S/X CAN6: Chassis
   RegisterCanBus(3,CAN_MODE_ACTIVE,CAN_SPEED_125KBPS);  // Tesla Model S/X CAN4: Body Fault-Tolerant (OVT1 cable)
 
+  // Start with the largest pack; IncomingBms() reduces this to suit the car
   BmsSetCellArrangementVoltage(96, 6);
   BmsSetCellArrangementTemperature(32, 2);
   BmsSetCellLimitsVoltage(1,4.9);
@@ -68,39 +90,202 @@ OvmsVehicleTeslaModelS::OvmsVehicleTeslaModelS()
 #endif
   }
 
-OvmsVehicleTeslaModelS::~OvmsVehicleTeslaModelS()
+OvmsVehicleTeslaModelSX::~OvmsVehicleTeslaModelSX()
   {
-  ESP_LOGI(TAG, "Shutdown Tesla Model S vehicle module");
+  ESP_LOGI(TAG, "Shutdown Tesla Model S and X vehicle module");
+  StandardMetrics.ms_v_tpms_temp->SetAutoStale(SM_STALE_HIGH);
+  StandardMetrics.ms_v_tpms_pressure->SetAutoStale(SM_STALE_HIGH);
   MyCommandApp.UnregisterCommand("xts");
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
   MyWebServer.DeregisterPage("/bms/cellmon");
 #endif
   }
 
-void OvmsVehicleTeslaModelS::Ticker1(uint32_t ticker)
+void OvmsVehicleTeslaModelSX::Ticker1(uint32_t ticker)
   {
   if ((m_candata_timer > 0)&&(--m_candata_timer == 0))
     {
     // Car has gone to sleep
     ESP_LOGI(TAG,"Car has gone to sleep (CAN bus timeout)");
     StandardMetrics.ms_v_env_awake->SetValue(false);
+    StandardMetrics.ms_v_env_hvac->SetValue(false);
+    StandardMetrics.ms_v_env_cabinfan->SetValue(0);
+    StandardMetrics.ms_v_env_charging12v->SetValue(false);
+    StandardMetrics.ms_v_charge_12v_current->SetValue(0);
+    StandardMetrics.ms_v_charge_12v_power->SetValue(0);
     }
   }
 
-void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
+void OvmsVehicleTeslaModelSX::CanActivity()
+  {
+  if (m_candata_timer < TS_CANDATA_TIMEOUT)
+    {
+    StandardMetrics.ms_v_env_awake->SetValue(true);
+    }
+  m_candata_timer = TS_CANDATA_TIMEOUT;
+  }
+
+// Vehicle type is TS or TX, followed by the two letter country code (if known).
+// The VIN tells us which model it is. Until then, use the configured type.
+void OvmsVehicleTeslaModelSX::UpdateType()
+  {
+  char model = 0;
+  if (m_vin_parts & 1)
+    model = m_vin[3];
+  if ((model != 'S')&&(model != 'X'))
+    model = (strcmp(VehicleType(),"TX") == 0) ? 'X' : 'S';
+
+  m_type[0] = 'T';
+  m_type[1] = model;
+  m_type[2] = m_country[0];
+  m_type[3] = m_country[1];
+  m_type[4] = 0;
+  StandardMetrics.ms_v_type->SetValue(m_type);
+  }
+
+// Message 0x382: BMS energy status, 11 bit fields in units of 0.1kWh.
+// The car displays SOC after deducting the energy buffer, so calculate it that way.
+// Some cars are reported to use 10 bit fields. Only accept the message if it agrees
+// with the SOC in message 0x302, otherwise that message is used for SOC.
+void OvmsVehicleTeslaModelSX::IncomingEnergy(const uint8_t* d)
+  {
+  float full      = (float)((((int)d[1]&0x07)<<8) + d[0]) / 10;
+  float remaining = (float)((((int)d[2]&0x3f)<<5) + (d[1]>>3)) / 10;
+  float buffer    = (float)((((int)d[7]&0x7f)<<1) + (d[6]>>7)) / 10;
+
+  m_soc_from_energy = false;
+  if ((m_soc_bms <= 0)||(full <= buffer)) return;
+  if (fabsf((remaining * 100 / full) - m_soc_bms) > 3) return;
+
+  float soc = (remaining - buffer) * 100 / (full - buffer);
+  if (soc < 0) soc = 0;
+  if (soc > 100) soc = 100;
+  m_soc_from_energy = true;
+  StandardMetrics.ms_v_bat_soc->SetValue(soc);
+  StandardMetrics.ms_v_bat_capacity->SetValue(full - buffer);
+  }
+
+// Message 0x6f2: BMS brick voltages and module temperatures, four readings per message.
+// d[0] is 0-23 for voltages, and 24-31 for temperatures. Packs with fewer bricks don't
+// send all of these, so find the size of the pack from the readings we receive.
+void OvmsVehicleTeslaModelSX::IncomingBms(const uint8_t* d)
+  {
+  int mux = d[0];
+  if (mux > 31) return;
+
+  int v[4];
+  v[0] = (((int)d[2]&0x3f)<<8) + d[1];
+  v[1] = (((int)d[4]&0x0f)<<10) + (((int)d[3])<<2) + (d[2]>>6);
+  v[2] = (((int)d[6]&0x03)<<12) + (((int)d[5])<<4) + (d[4]>>4);
+  v[3] = (((int)d[7])<<6) + (((int)d[6]>>2));
+
+  if ((mux <= m_bms_lastmux)&&(m_bms_cycles < TS_BMS_SETTLE_CYCLES))
+    m_bms_cycles++;
+  m_bms_lastmux = mux;
+
+  bool voltages = (mux < 24);
+  int base = (voltages ? mux : mux-24) * 4;
+  int &found = voltages ? m_bms_cells : m_bms_temps;
+  for (int k=0; k<4; k++)
+    {
+    if ((v[k] != 0)&&(v[k] != 0x3fff)&&(base+k >= found))
+      found = base+k+1;
+    }
+
+  if ((m_bms_cycles >= TS_BMS_SETTLE_CYCLES)&&(m_bms_cells > 0)&&(m_bms_temps > 0))
+    {
+    if (BmsCheckChangeCellArrangementVoltage(m_bms_cells))
+      ESP_LOGI(TAG,"Battery pack has %d cell voltages",m_bms_cells);
+    if (BmsCheckChangeCellArrangementTemperature(m_bms_temps))
+      ESP_LOGI(TAG,"Battery pack has %d temperatures",m_bms_temps);
+    }
+
+  for (int k=0; k<4; k++)
+    {
+    if ((v[k] == 0)||(v[k] == 0x3fff)) continue;
+    if (voltages)
+      BmsSetCellVoltage(base+k, 0.000305 * v[k]);
+    else
+      BmsSetCellTemperature(base+k, 0.0122 * ((v[k] & 0x1FFF) - (v[k] & 0x2000)));
+    }
+
+  if ((!voltages)&&(StandardMetrics.ms_v_bat_pack_tavg->IsDefined()))
+    StandardMetrics.ms_v_bat_temp->SetValue(StandardMetrics.ms_v_bat_pack_tavg->AsFloat());
+  }
+
+// Update a tyre metric from the wheels that have a reading, and keep the last known
+// value for the others. If no wheel has a reading, mark the metric as stale.
+static void UpdateTyres(OvmsMetricVector<float>* metric, const float* values, const bool* valid, metric_unit_t units)
+  {
+  // In the order the car sends them
+  static const uint8_t wheels[4] =
+    { MS_V_TPMS_IDX_FL, MS_V_TPMS_IDX_FR, MS_V_TPMS_IDX_RL, MS_V_TPMS_IDX_RR };
+
+  if (valid[0] || valid[1] || valid[2] || valid[3])
+    {
+    metric->SetAutoStale(SM_STALE_HIGH);
+    for (int k=0; k<4; k++)
+      {
+      if (valid[k]) metric->SetElemValue(wheels[k], values[k], units);
+      }
+    }
+  else if (metric->IsDefined() && !metric->IsStale())
+    {
+    metric->SetModified(true);  // So that the servers send the change
+    metric->SetAutoStale(0);    // Otherwise the timer overrides SetStale()
+    metric->SetStale(true);
+    }
+  }
+
+// Message 0x31f: TPMS tyre pressures + temperatures
+// Note: Baolong TPMS in Model S does not specify which wheel is which, so
+// the numbers may not correspond to the correct wheel
+// (further work needs to be done with this)
+void OvmsVehicleTeslaModelSX::IncomingTpms(const uint8_t* d)
+  {
+  float pressure[4], temp[4];
+  bool pressure_valid[4], temp_valid[4];
+
+  for (int k=0; k<4; k++)
+    {
+    uint8_t p = d[k*2];
+    uint8_t t = d[k*2+1];
+    // Temperature is 0, 0xfe or 0xff when there is no reading from the sensor
+    temp_valid[k] = (t != 0)&&(t < 0xfe);
+    // Zero pressure is a flat tyre if the sensor is working, otherwise no reading
+    pressure_valid[k] = (p < 0xfe)&&((p != 0)||temp_valid[k]);
+    temp[k] = (float)t - 40;
+    pressure[k] = (float)p / 2.755;
+    }
+
+  UpdateTyres(StandardMetrics.ms_v_tpms_temp, temp, temp_valid, Celcius);
+  UpdateTyres(StandardMetrics.ms_v_tpms_pressure, pressure, pressure_valid, PSI);
+  }
+
+void OvmsVehicleTeslaModelSX::IncomingFrameCan1(CAN_frame_t* p_frame)
   {
   // Tesla Model S/X CAN3: Powertrain
 
   uint8_t *d = p_frame->data.u8;
 
+  CanActivity();
+
   switch (p_frame->MsgID)
     {
     case 0x102: // BMS current and voltage
       {
+      float voltage = ((float)((int)d[1]<<8)+d[0])/100;
       // Don't update battery voltage too quickly (as it jumps around like crazy)
       if (StandardMetrics.ms_v_bat_voltage->Age() > 10)
-        StandardMetrics.ms_v_bat_voltage->SetValue(((float)((int)d[1]<<8)+d[0])/100);
-      StandardMetrics.ms_v_bat_temp->SetValue((float)((((int)d[7]&0x07)<<8)+d[6])/10);
+        StandardMetrics.ms_v_bat_voltage->SetValue(voltage);
+      // This arrives every 10ms, so update current and power once a second
+      if (StandardMetrics.ms_v_bat_current->Age() > 0)
+        {
+        // The car sends discharge as negative, but OVMS uses positive
+        float current = -(float)((int16_t)(((uint16_t)d[3]<<8) + d[2]))/10;
+        StandardMetrics.ms_v_bat_current->SetValue(current);
+        StandardMetrics.ms_v_bat_power->SetValue(voltage * current / 1000);
+        }
       break;
       }
     case 0x116: // Gear selector
@@ -136,6 +321,45 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
         }
       break;
       }
+    case 0x210: // DC-DC converter
+      {
+      float current = (float)d[4];
+      float voltage = (float)d[5]/10;
+      StandardMetrics.ms_v_charge_12v_current->SetValue(current);
+      StandardMetrics.ms_v_charge_12v_voltage->SetValue(voltage);
+      StandardMetrics.ms_v_charge_12v_power->SetValue(current * voltage);
+      StandardMetrics.ms_v_env_charging12v->SetValue(d[4] > 0);
+      break;
+      }
+    case 0x2aa: // Climate control status
+      {
+      int fan = d[2]>>4; // Speed setting, 0 to 10
+      if (fan > 10) fan = 10;
+      StandardMetrics.ms_v_env_hvac->SetValue((d[3] & 0x10) == 0);
+      StandardMetrics.ms_v_env_cabinfan->SetValue(fan * 10);
+      StandardMetrics.ms_v_env_cabinsetpoint->SetValue((float)d[0] / 2);
+      break;
+      }
+    case 0x358: // Lock status
+      {
+      // d[0] is 0x14 or 0x18 when locked, and 0x00 when unlocked
+      StandardMetrics.ms_v_env_locked->SetValue((d[0] & 0x10) != 0);
+      break;
+      }
+    case 0x3d2: // BMS lifetime energy counters, in Wh
+      {
+      uint32_t charged    = ((uint32_t)d[3]<<24) + ((uint32_t)d[2]<<16) + ((uint32_t)d[1]<<8) + d[0];
+      uint32_t discharged = ((uint32_t)d[7]<<24) + ((uint32_t)d[6]<<16) + ((uint32_t)d[5]<<8) + d[4];
+      StandardMetrics.ms_v_bat_energy_recd_total->SetValue((float)charged / 1000);
+      StandardMetrics.ms_v_bat_energy_used_total->SetValue((float)discharged / 1000);
+      break;
+      }
+    case 0x53a: // Climate control estimates (d[0] selects the page)
+      {
+      if (d[0] == 2)
+        StandardMetrics.ms_v_env_cabintemp->SetValue((float)((((int)d[5]&0x07)<<8) + d[4])/10 - 40);
+      break;
+      }
     case 0x222: // Charging related
       {
       m_charge_w = uint16_t(d[1]<<8)+d[0];
@@ -143,7 +367,7 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
       }
     case 0x256: // Speed
       {
-      StandardMetrics.ms_v_pos_speed->SetValue( ((((int)d[3]&0x0f)<<8) + (int)d[2])/10, (d[3]&0x80)?Kph:Mph );
+      StandardMetrics.ms_v_pos_speed->SetValue( (float)((((int)d[3]&0x0f)<<8) + (int)d[2])/10, (d[3]&0x80)?Kph:Mph );
       break;
       }
     case 0x28C: // Charging related
@@ -177,7 +401,14 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
       }
     case 0x302: // SOC
       {
-      StandardMetrics.ms_v_bat_soc->SetValue( (((int)d[1]>>2) + (((int)d[2] & 0x0f)<<6))/10 );
+      m_soc_bms = (float)(((int)d[1]>>2) + (((int)d[2] & 0x0f)<<6))/10;
+      if (!m_soc_from_energy)
+        StandardMetrics.ms_v_bat_soc->SetValue(m_soc_bms);
+      break;
+      }
+    case 0x382: // BMS energy status
+      {
+      IncomingEnergy(d);
       break;
       }
     case 0x306: // Temperatures
@@ -190,16 +421,13 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
       {
       StandardMetrics.ms_v_bat_range_est->SetValue(((uint32_t)d[3]<<8)+d[2],Miles);
       StandardMetrics.ms_v_bat_range_ideal->SetValue(((uint32_t)d[1]<<8)+d[0],Miles);
-      StandardMetrics.ms_v_bat_consumption->SetValue(((uint32_t)d[5]<<8)+d[4],WattHoursPM);
       break;
       }
     case 0x398: // Country
       {
-      m_type[0] = 'T';
-      m_type[1] = 'S';
-      m_type[2] = d[0];
-      m_type[3] = d[1];
-      StandardMetrics.ms_v_type->SetValue(m_type);
+      m_country[0] = d[0];
+      m_country[1] = d[1];
+      UpdateType();
       break;
       }
     case 0x508: // VIN
@@ -208,19 +436,24 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
         {
         case 0:
           memcpy(m_vin,d+1,7);
+          m_vin_parts |= 1;
+          UpdateType();
           break;
         case 1:
           memcpy(m_vin+7,d+1,7);
+          m_vin_parts |= 2;
           break;
         case 2:
           memcpy(m_vin+14,d+1,3);
           m_vin[17] = 0;
-          StandardMetrics.ms_v_vin->SetValue(m_vin);
+          m_vin_parts |= 4;
           break;
         }
+      if (m_vin_parts == 7)
+        StandardMetrics.ms_v_vin->SetValue(m_vin);
       break;
       }
-    case 0x5d8: // Odometer (0x562 is battery, so this is motor or car?)
+    case 0x5d8: // Odometer (same as 0x562 BMS odometer: reads 37km more than the app on one car)
       {
       StandardMetrics.ms_v_pos_odometer->SetValue((float)(((uint32_t)d[3]<<24)
                                                 + ((uint32_t)d[2]<<16)
@@ -230,32 +463,7 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
       }
     case 0x6f2: // BMS brick voltage and module temperatures
       {
-      int v1 = ((int)(d[2]&0x3f)<<8) + d[1];
-      int v2 = (((int)d[4]&0x0f)<<10) + (((int)d[3])<<2) + (d[2]>>6);
-      int v3 = (((int)d[6]&0x03)<<12) + (((int)d[5])<<4) + (d[4]>>4);
-      int v4 = (((int)d[7])<<6) + (((int)d[6]>>2));
-      if ((v1 != 0x3fff)&&(v2 != 0x3fff)&&(v3 != 0x3fff)&&(v4 != 0x3fff)&&
-          (v1 != 0)&&(v2 != 0)&&(v3 != 0)&&(v4 != 0))
-        {
-        if (d[0]<24)
-          {
-          // Voltages
-          int k = d[0]*4;
-          BmsSetCellVoltage(k,   0.000305 * v1);
-          BmsSetCellVoltage(k+1, 0.000305 * v2);
-          BmsSetCellVoltage(k+2, 0.000305 * v3);
-          BmsSetCellVoltage(k+3, 0.000305 * v4);
-          }
-        else
-          {
-          // Temperatures
-          int k = (d[0]-24)*4;
-          BmsSetCellTemperature(k,   0.0122 * ((v1 & 0x1FFF) - (v1 & 0x2000)));
-          BmsSetCellTemperature(k+1, 0.0122 * ((v2 & 0x1FFF) - (v2 & 0x2000)));
-          BmsSetCellTemperature(k+2, 0.0122 * ((v3 & 0x1FFF) - (v3 & 0x2000)));
-          BmsSetCellTemperature(k+3, 0.0122 * ((v4 & 0x1FFF) - (v4 & 0x2000)));
-          }
-        }
+      IncomingBms(d);
       break;
       }
     default:
@@ -263,28 +471,28 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan1(CAN_frame_t* p_frame)
     }
   }
 
-void OvmsVehicleTeslaModelS::IncomingFrameCan2(CAN_frame_t* p_frame)
+void OvmsVehicleTeslaModelSX::IncomingFrameCan2(CAN_frame_t* p_frame)
   {
   // Tesla Model S/X CAN6: Chassis
 
   uint8_t *d = p_frame->data.u8;
   uint8_t b;
 
-  if (m_candata_timer < TS_CANDATA_TIMEOUT)
-    {
-    StandardMetrics.ms_v_env_awake->SetValue(true);
-    }
-  m_candata_timer = TS_CANDATA_TIMEOUT;
+  CanActivity();
 
   switch (p_frame->MsgID)
     {
+    case 0x208: // Ambient temperature (0xff is not available)
+      if (d[1] != 0xff)
+        StandardMetrics.ms_v_env_temp->SetValue((float)d[1] / 2 - 40);
+      break;
     case 0x2f8: // MCU GPS speed/heading
       StandardMetrics.ms_v_pos_gpshdop->SetValue((float)d[0] / 10);
       StandardMetrics.ms_v_pos_direction->SetValue((float)(((uint32_t)d[2]<<8)+d[1])/128.0);
       StandardMetrics.ms_v_pos_gpsspeed->SetValue((float)(((uint32_t)d[4]<<8)+d[3])/256.0,Kph);
+      StandardMetrics.ms_v_pos_gpslock->SetValue(d[0] < 255);
       if (d[0] < 255)
         {
-        StandardMetrics.ms_v_pos_gpslock->SetValue(true);
         StandardMetrics.ms_v_pos_gpssq->SetValue(100); // todo: derive from HDOP
         StandardMetrics.ms_v_pos_gpsmode->SetValue("TESLA");
         }
@@ -298,41 +506,20 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan2(CAN_frame_t* p_frame)
       b = (d[6] >> 2) & 0x03; if (b<2) StandardMetrics.ms_v_door_hood->SetValue(b);
       break;
     case 0x3d8: // MCU GPS latitude / longitude
-      StandardMetrics.ms_v_pos_latitude->SetValue((double)(((uint32_t)(d[3]&0x0f) << 24) +
-                                                          ((uint32_t)d[2] << 16) +
-                                                          ((uint32_t)d[1] << 8) +
-                                                          (uint32_t)d[0]) / 1000000.0);
-      StandardMetrics.ms_v_pos_longitude->SetValue((double)(((uint32_t)d[6] << 20) +
-                                                           ((uint32_t)d[5] << 12) +
-                                                           ((uint32_t)d[4] << 4) +
-                                                           ((uint32_t)(d[3]&0xf0) >> 4)) / 1000000.0);
+      {
+      // Signed: latitude is 28 bits, and longitude is the next 29 bits
+      uint32_t lat = ((uint32_t)(d[3]&0x0f) << 24) + ((uint32_t)d[2] << 16)
+                   + ((uint32_t)d[1] << 8) + d[0];
+      uint32_t lon = ((uint32_t)(d[7]&0x01) << 28) + ((uint32_t)d[6] << 20)
+                   + ((uint32_t)d[5] << 12) + ((uint32_t)d[4] << 4) + (d[3] >> 4);
+      StandardMetrics.ms_v_pos_latitude->SetValue((double)((int32_t)(lat << 4) >> 4) / 1000000.0);
+      StandardMetrics.ms_v_pos_longitude->SetValue((double)((int32_t)(lon << 3) >> 3) / 1000000.0);
       StandardMetrics.ms_v_pos_gpstime->SetValue(time(NULL));
       break;
-    case 0x31f: // TPMS Baolong tyre pressures + temperatures
-      // Note: Baolong TPMS in Model S does not specify which wheel is which, so
-      // the numbers may not correspond to the correct wheel
-      // (further work needs to be done with this)
+      }
+    case 0x31f: // TPMS tyre pressures + temperatures
       {
-      if (d[1]>0) // Front-left
-        {
-        StandardMetrics.ms_v_tpms_pressure->SetElemValue(MS_V_TPMS_IDX_FL, (float)d[0] / 2.755, PSI);
-        StandardMetrics.ms_v_tpms_temp->SetElemValue(MS_V_TPMS_IDX_FL, (float)d[1] - 40);
-        }
-      if (d[3]>0) // Front-right
-        {
-        StandardMetrics.ms_v_tpms_pressure->SetElemValue(MS_V_TPMS_IDX_FR, (float)d[2] / 2.755, PSI);
-        StandardMetrics.ms_v_tpms_temp->SetElemValue(MS_V_TPMS_IDX_FR, (float)d[3] - 40);
-        }
-      if (d[5]>0) // Rear-left
-        {
-        StandardMetrics.ms_v_tpms_pressure->SetElemValue(MS_V_TPMS_IDX_RL, (float)d[4] / 2.755, PSI);
-        StandardMetrics.ms_v_tpms_temp->SetElemValue(MS_V_TPMS_IDX_RL, (float)d[5] - 40);
-        }
-      if (d[7]>0) // Rear-right
-        {
-        StandardMetrics.ms_v_tpms_pressure->SetElemValue(MS_V_TPMS_IDX_RR, (float)d[6] / 2.755, PSI);
-        StandardMetrics.ms_v_tpms_temp->SetElemValue(MS_V_TPMS_IDX_RR, (float)d[7] - 40);
-        }
+      IncomingTpms(d);
       break;
       }
 #ifdef CONFIG_OVMS_COMP_TPMS
@@ -400,26 +587,26 @@ void OvmsVehicleTeslaModelS::IncomingFrameCan2(CAN_frame_t* p_frame)
     }
   }
 
-void OvmsVehicleTeslaModelS::IncomingFrameCan3(CAN_frame_t* p_frame)
+void OvmsVehicleTeslaModelSX::IncomingFrameCan3(CAN_frame_t* p_frame)
   {
   // Tesla Model S/X CAN4: Body Fault-Tolerant (OVT1 cable)
   }
 
-void OvmsVehicleTeslaModelS::Notify12vCritical()
+void OvmsVehicleTeslaModelSX::Notify12vCritical()
   { // Not supported on Model S
   }
 
-void OvmsVehicleTeslaModelS::Notify12vRecovered()
+void OvmsVehicleTeslaModelSX::Notify12vRecovered()
   { // Not supported on Model S
   }
 
-void OvmsVehicleTeslaModelS::NotifyBmsAlerts()
+void OvmsVehicleTeslaModelSX::NotifyBmsAlerts()
   { // Not supported on Model S
   }
 
 #ifdef CONFIG_OVMS_COMP_TPMS
 
-bool OvmsVehicleTeslaModelS::TPMSRead(std::vector<uint32_t> *tpms)
+bool OvmsVehicleTeslaModelSX::TPMSRead(std::vector<uint32_t> *tpms)
   {
   CAN_frame_t frame;
   memset(&frame,0,sizeof(frame));
@@ -485,7 +672,7 @@ bool OvmsVehicleTeslaModelS::TPMSRead(std::vector<uint32_t> *tpms)
   return false;
   }
 
-bool OvmsVehicleTeslaModelS::TPMSWrite(std::vector<uint32_t> &tpms)
+bool OvmsVehicleTeslaModelSX::TPMSWrite(std::vector<uint32_t> &tpms)
   {
   CAN_frame_t frame;
 
@@ -630,14 +817,14 @@ bool OvmsVehicleTeslaModelS::TPMSWrite(std::vector<uint32_t> &tpms)
 
 #endif // #ifdef CONFIG_OVMS_COMP_TPMS
 
-class OvmsVehicleTeslaModelSInit
+class OvmsVehicleTeslaModelSXInit
   {
-  public: OvmsVehicleTeslaModelSInit();
-} MyOvmsVehicleTeslaModelSInit  __attribute__ ((init_priority (9000)));
+  public: OvmsVehicleTeslaModelSXInit();
+} MyOvmsVehicleTeslaModelSXInit  __attribute__ ((init_priority (9000)));
 
-OvmsVehicleTeslaModelSInit::OvmsVehicleTeslaModelSInit()
+OvmsVehicleTeslaModelSXInit::OvmsVehicleTeslaModelSXInit()
   {
-  ESP_LOGI(TAG, "Registering Vehicle: Tesla Model S (9000)");
-
-  MyVehicleFactory.RegisterVehicle<OvmsVehicleTeslaModelS>("TS","Tesla Model S");
+  ESP_LOGI(TAG, "Registering Vehicle: Tesla Model S and X (9000)");
+  MyVehicleFactory.RegisterVehicle<OvmsVehicleTeslaModelSX>("TS","Tesla Model S");
+  MyVehicleFactory.RegisterVehicle<OvmsVehicleTeslaModelSX>("TX","Tesla Model X");
   }
