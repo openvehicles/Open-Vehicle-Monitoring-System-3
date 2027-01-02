@@ -2101,6 +2101,12 @@ void OvmsPollers::PollerStatus(int verbosity, OvmsWriter* writer)
     writer->puts("OBD Polling task is not running");
     return;
     }
+  std::string filter;
+    {
+    OvmsMutexLock lock(&m_filter_mutex);
+    filter = m_filter.Info();
+    }
+  writer->printf("Receive filter: %s\n", filter.empty() ? "none" : filter.c_str());
   bool found_list = false;
   for (uint8_t busno = 1; busno <= VEHICLE_MAXBUSSES; ++busno)
     {

@@ -53,6 +53,9 @@ Open Vehicle Monitor System v3 - Change log
     the DBC file. Without "full", a reset keeps both.
   New command:
     can <bus> reset full              -- Reset bus including its runtime configuration
+- CAN: "can <bus> status" now shows the hardware acceptance filter, and "poller status" the software
+    receive filter of the poller. Extended IDs are marked "ext:". On the ESP32CAN (can1) a filter applies
+    to both standard and extended IDs, so both are shown.
 - Vittil crash reports: optional component (CONFIG_OVMS_COMP_VITTIL, off by default). A module that
     crashes sends a summary of the crash on its next boot to a Vittil project, where it is shown
     decoded. Runs beside the module's own crash record (boot status), which is unchanged.
