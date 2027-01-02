@@ -1040,6 +1040,9 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             m_batctrl.IncomingBapStatus(p_frame);
             break;
         }
+        case 0x17330110:  // Climatronic (BAP)
+            IncomingClimaStatus(p_frame);
+            break;
         case 0x17331210:  // service interval display (BAP)
             IncomingServiceStatus(p_frame);
             break;
@@ -1075,6 +1078,38 @@ static bool BapShortStatus(const CAN_frame_t* p_frame, uint8_t lsg, bap::Element
     const uint8_t len = p_frame->FIR.B.DLC;
     return len <= 8 && bap::isShortFrame(p_frame->data.u8[0]) && bap::decodeElement(p_frame->data.u8, len, el) &&
            el.lsg == lsg && (el.opcode == bap::OP_STATUS || el.opcode == bap::OP_HEARTBEAT);
+}
+
+// v.e.cabinfan / v.e.cabinintake / v.e.cabinvent: the state of the climate panel. Sent at once on a change and every
+// 24 s as a heartbeat.
+void OvmsVehicleVWeGolf::IncomingClimaStatus(const CAN_frame_t* p_frame) {
+    enum : uint8_t { LSG = 0x01, FUNC_RECIRCULATION = 0x10, FUNC_BLOWER = 0x1C, FUNC_AIR_DIRECTION = 0x1E };
+    bap::Element el;
+    if (!BapShortStatus(p_frame, LSG, el) || el.bodyLen < 1) return;
+    const uint8_t* b = el.body;
+    switch (el.func) {
+        case FUNC_BLOWER:  // step 1-7 of the panel, 0 = off
+            if (b[0] <= 7) StdMetrics.ms_v_env_cabinfan->SetValue((b[0] * 100 + 3) / 7);
+            break;
+        case FUNC_RECIRCULATION:  // bit 0: air recirculation
+            StdMetrics.ms_v_env_cabinintake->SetValue((b[0] & 0x01) ? "recirc" : "fresh");
+            break;
+        case FUNC_AIR_DIRECTION:  // one byte each for windscreen, face and feet (0 = off), then flags
+        {
+            if (el.bodyLen < 4) break;
+            static const char* const names[3] = {"screen", "face", "feet"};
+            std::string vent;
+            for (int i = 0; i < 3; i++) {
+                if (b[i] == 0) continue;
+                if (!vent.empty()) vent += ",";
+                vent += names[i];
+            }
+            // Byte 3 bit 0: the car controls the direction. It can be set along with a direction; that one counts then.
+            if (vent.empty() && (b[3] & 0x01)) vent = "auto";
+            StdMetrics.ms_v_env_cabinvent->SetValue(vent);
+            break;
+        }
+    }
 }
 
 // v.e.serv.range / v.e.serv.time: the next inspection, as on the service screen of the car (every 11 s).

@@ -331,6 +331,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint16_t m_range_full_raw = 0;  // 0 = not received yet
     bool m_range_miles = false;
 
+    // Blower, air recirculation and air direction, from the Climatronic (BAP device 0x01)
+    void IncomingClimaStatus(const CAN_frame_t* p_frame);
+
     // Next inspection, from the service interval display (BAP device 0x12)
     void IncomingServiceStatus(const CAN_frame_t* p_frame);
 

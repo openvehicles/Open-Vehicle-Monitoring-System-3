@@ -954,6 +954,47 @@ void test_dcdc_0x3B1() {
     delete v;
 }
 
+// Blower, air recirculation and air direction, BAP device 0x01 on 0x17330110. Recorded frames.
+void test_clima_bap() {
+    printf("\ntest_clima_bap\n");
+    auto* v = make_vehicle();
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x17330110, bytes); };
+    auto fan    = [] { return StandardMetrics.ms_v_env_cabinfan->AsInt(); };
+    auto intake = [] { return StandardMetrics.ms_v_env_cabinintake->AsString(); };
+    auto vent   = [] { return StandardMetrics.ms_v_env_cabinvent->AsString(); };
+
+    static const int percent[8] = {0, 14, 29, 43, 57, 71, 86, 100};
+    bool steps = true;
+    for (uint8_t step = 0; step <= 7; step++) {
+        feed({0x40, 0x5c, step});
+        steps = steps && fan() == percent[step];
+    }
+    CHECK(steps, "blower step 0-7 -> 0, 14, 29, 43, 57, 71, 86, 100 %");
+    feed({0x40, 0x5c, 0x08});
+    feed({0x10, 0x5c});
+    CHECK(fan() == 100, "step out of range / not a status -> value kept");
+    feed({0x30, 0x5c, 0x00});
+    CHECK(fan() == 0, "heartbeat, blower off -> 0 %");
+
+    feed({0x40, 0x50, 0x01});
+    CHECK(intake() == "recirc", "recirculation on -> recirc");
+    feed({0x30, 0x50, 0x00});
+    CHECK(intake() == "fresh", "recirculation off -> fresh");
+
+    auto dir = [&](uint8_t screen, uint8_t face, uint8_t feet, uint8_t flags) {
+        feed({0x40, 0x5e, screen, face, feet, flags, 0x00});
+        return vent();
+    };
+    CHECK(dir(0x0c, 0, 0, 0) == "screen" && dir(0, 0x0c, 0, 0) == "face" && dir(0, 0, 0x0c, 0) == "feet",
+          "one direction");
+    CHECK(dir(0, 0x0c, 0x0c, 0) == "face,feet" && dir(0x0c, 0, 0x0c, 0) == "screen,feet" &&
+          dir(0x0c, 0x0c, 0x0c, 0) == "screen,face,feet", "more than one direction");
+    CHECK(dir(0, 0, 0, 0x03) == "auto" && dir(0, 0, 0, 0x01) == "auto", "controlled by the car -> auto");
+    CHECK(dir(0, 0x0c, 0x0c, 0x01) == "face,feet", "automatic flag along with a direction -> the direction");
+
+    delete v;
+}
+
 // Next inspection, BAP device 0x12 on 0x17331210. Recorded frames, except the overdue and the "no data" ones.
 void test_service_bap() {
     printf("\ntest_service_bap\n");
@@ -1544,6 +1585,7 @@ int main() {
     test_sentinel_filters();
     test_range();
     test_dcdc_0x3B1();
+    test_clima_bap();
     test_service_bap();
     test_charge_current_0x191();
     test_fcan_191_kcan_awake();
