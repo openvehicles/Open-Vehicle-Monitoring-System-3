@@ -55,6 +55,12 @@
 // consecutive Ticker1 ticks with no incoming frames, the bus is treated as offline
 // and we suppress OCU keepalive transmission to avoid accumulating TX errors.
 #define VWEGOLF_BUS_TIMEOUT_SECS 10
+// Anti-theft alarm (AlarmTicker): v.e.alarm goes on when both alarm signals have been on for ON_MS, and off when
+// the alarm flashing has been off for OFF_MS (or at once when the alarm is no longer set). Neither signal is enough
+// alone: "set" is also on while the alarm is only armed. The ignition switched on with the alarm set gives both
+// signals for a moment (31 ms seen) until the car has accepted the key, and the flashing for up to 1 s.
+#define VWEGOLF_ALARM_ON_MS 1000
+#define VWEGOLF_ALARM_OFF_MS 2000
 
 // Car-state model: CHARGING and ON (the states that allow diagnostic polling) are entered only after
 // their evidence has held this long. Leaving them, and every other change, happens at once.
@@ -335,6 +341,14 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // Metric index for a driver / passenger based signal. seat: 0 driver, 1 passenger, 2 rear driver
     // side, 3 rear passenger side. LHD: the same; RHD: left and right swapped.
     uint8_t SideIndex(uint8_t seat) const { return m_rhd ? (uint8_t)(seat ^ 1) : seat; }
+
+    // Anti-theft alarm gone off (v.e.alarm). AlarmSignals stores what the car reports (CAN task; AlarmTicker clears it
+    // while KCAN is silent), AlarmTicker sets the metric from it (Ticker1).
+    void AlarmSignals(bool flashing, bool set);
+    void AlarmTicker(bool bus_alive);
+    volatile bool m_alarm_flashing = false;  // 0x366 d[1] bit 7: lights flash for the alarm
+    volatile bool m_alarm_set = false;       // 0x583 d[3] bit 7: alarm armed or gone off
+    volatile uint32_t m_alarm_change_ms = 0;  // when "both on" changed; written before them, read after them
 
     // `xvg charge profile list` handler: fetch the car's charge profiles (charge locations) via the
     // BatteryControl controller and print them to the writer. Blocks (bounded) while the BCU is woken

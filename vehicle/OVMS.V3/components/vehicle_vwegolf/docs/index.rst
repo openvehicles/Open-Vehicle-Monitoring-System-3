@@ -197,6 +197,7 @@ Metric                           Meaning
 ================================ =========================================================================
 ``v.d.fl`` … ``v.d.rr``          Door open (standard metrics), ``v.d.trunk`` tailgate, ``v.d.hood`` bonnet
 ``v.e.locked``                   All doors locked (key fob, keyless entry or central-lock button)
+``v.e.alarm``                    Anti-theft alarm has gone off
 ``xvg.v.d.lock.fl`` … ``rr``     Door locked, per door
 ``xvg.v.d.window.fl`` … ``rr``   Window position in % open (0 = closed, 100 = fully open, -1 = not seen yet)
 ``xvg.v.e.sidelights``           Light switch in the side-light position
@@ -215,6 +216,10 @@ Metric                           Meaning
 * After a module restart, the door metrics have no value until the car sends them. The per-door lock metrics and
   ``xvg.v.e.sidelights`` show ``no`` until the car sends them, also if a door is locked. The window metrics show -1.
   ``v.e.locked`` keeps its value over a restart.
+* When the anti-theft alarm goes off, OVMS sets ``v.e.alarm`` to ``yes`` and sends an alert. OVMS sends a second alert
+  when the alarm stops. The first alert comes 1 to 2 seconds after the car reports the alarm.
+* ``v.e.alarm`` does not show if the alarm is armed. The panic button of the key fob and the hazard lights do not
+  change it.
 
 -------
 Driving

@@ -70,8 +70,12 @@ BO_ 1411 ZV_02: 8 BCM
  SG_ DoorRL : 26|1@1+ (1,0) [0|1] "" OVMS
  SG_ DoorRR : 27|1@1+ (1,0) [0|1] "" OVMS
  SG_ DoorTrunk : 28|1@1+ (1,0) [0|1] "" OVMS
+ SG_ AlarmSet : 31|1@1+ (1,0) [0|1] "" OVMS
  SG_ RearLockDriverSide : 50|1@1+ (1,0) [0|1] "" OVMS
  SG_ RearLockPassengerSide : 52|1@1+ (1,0) [0|1] "" OVMS
+
+BO_ 870 Blinkmodi_02: 8 BCM
+ SG_ AlarmFlashing : 15|1@1+ (1,0) [0|1] "" OVMS
 
 BO_ 976 TSG_FT_01: 8 DoorCtrl
  SG_ DoorLocked : 1|1@1+ (1,0) [0|1] "" OVMS
@@ -250,6 +254,7 @@ CM_ BO_ 1157 "KCAN. GPS altitude above sea level and UTC time (NavData_02), sent
 CM_ BO_ 1158 "KCAN. GPS position (NavPos_01), sent by the infotainment. Position confirmed from captures. The sign bits for south / west, the satellites and the fix type are from the infotainment firmware. Placeholder after a wake: FE FF FF F7 FF FF FF 3D.";
 CM_ SG_ 1158 FixType "0 = placeholder, 1 = no fix (the coordinates can be old), 2 = 2D, 3 = 3D.";
 CM_ BO_ 1411 "KCAN. ZV_02 central locking and door open status. Confirmed from captures. Door and rear-lock bits are driver / passenger based (DoorFL = driver, DoorFR = passenger, DoorRL / DoorRR = rear driver / passenger side); OVMS swaps them to left / right on a right-hand-drive car (LH_EPS_01).";
+CM_ BO_ 870 "KCAN. Blinkmodi_02, why the turn signal lights flash. Only the alarm bit is decoded.";
 CM_ BO_ 976 "KCAN. TSG_FT_01, driver's door control unit: window position and door lock. Confirmed from captures (LHD car).";
 CM_ BO_ 977 "KCAN. TSG_BT_01, passenger's door control unit: window position and door lock. Confirmed from captures (LHD car).";
 CM_ BO_ 974 "KCAN. TSG_HFS_01, rear door driver side: window position. Its byte 0 bit 1 stays 0 even when locked; rear locks are in ZV_02. Confirmed from captures.";
@@ -286,6 +291,8 @@ CM_ SG_ 1158 Longitude "Factor 1e-6 deg/LSB. Magnitude only (28 bits). Apply Lon
 CM_ SG_ 1158 LonSign "0=East, 1=West. Bit 56 (d[7] bit 0). Inferred from bit layout; confirmed 0 for known N/E location. Needs S/W capture to fully verify.";
 CM_ SG_ 1411 LockState "Lock state: 0x0A locked with the fob or KESSY (alarm armed), 0x05 locked from inside, 0x04 locked from inside with one door unlocked by its inside handle, 0x40 partly unlocked (driver side, single fob press), 0x80 all unlocked, 0x8A locked with the tailgate open; 0x08 / 0x04 briefly while locking. Not a plain lock flag: bit 1 alone reads a car locked from inside as unlocked.";
 CM_ SG_ 1411 Locked "Locking mode: 2 = locked, 1 = unlocked, whatever the lock method; the only values seen on-car. Stays 2 when one door is unlocked by its inside handle (only that door's DoorLocked / RearLock* bit clears). v.e.locked = Locked 2 and all four doors locked.";
+CM_ SG_ 1411 AlarmSet "1 = anti-theft alarm armed or gone off. Set about 30 s after locking with the fob. Confirmed from captures.";
+CM_ SG_ 870 AlarmFlashing "1 = the anti-theft alarm has gone off. Steady during the alarm, does not follow the flashing. Also 1 for less than 1 s when the ignition is switched on with the alarm armed. v.e.alarm = AlarmFlashing and AlarmSet for 1 s. Confirmed from captures (alarm set off by the driver's door).";
 CM_ SG_ 976 WindowPos "0 = closed, ~200 raw (100 %) = fully open. Use only when WindowPosValid is set (clear in the first frames after a wake).";
 CM_ SG_ 976 WindowClosedStop "1 = window at its closed stop. The rear windows read raw 2 there, so OVMS reports 0 % when this bit is set.";
 CM_ SG_ 810 SteeringSide "1 = left-hand drive (seen on-car), 2 = right-hand drive (OEM OCU firmware, not yet seen on a car).";
@@ -315,6 +322,8 @@ VAL_ 1428 ChargeType 0 "None" 1 "AC_Type2" 2 "DC_CCS" 3 "ParkingClimate" ;
 VAL_ 1428 PlugStatus 0 "Init" 1 "No_plug" 2 "Plugged_not_locked" 3 "Plugged_locked" ;
 VAL_ 1428 ChargeTimerMode 0 "Inactive" 1 "Active" 2 "Unknown_2" 3 "Unknown_3" ;
 VAL_ 1428 ChargeInProgress 0 "Idle" 1 "Charging" ;
+VAL_ 870 AlarmFlashing 0 "Off" 1 "Alarm" ;
+VAL_ 1411 AlarmSet 0 "Not_armed" 1 "Armed_or_gone_off" ;
 VAL_ 1411 Locked 1 "Unlocked" 2 "Locked" ;
 VAL_ 1411 DoorFL 0 "Closed" 1 "Open" ;
 VAL_ 1411 DoorFR 0 "Closed" 1 "Open" ;

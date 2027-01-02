@@ -376,6 +376,7 @@ struct StandardMetricsType {
     OvmsMetricBool*   ms_v_env_on               = new OvmsMetricBool("ms_v_env_on");
     OvmsMetricBool*   ms_v_env_awake            = new OvmsMetricBool("ms_v_env_awake");
     OvmsMetricBool*   ms_v_env_locked           = new OvmsMetricBool("ms_v_env_locked");
+    OvmsMetricBool*   ms_v_env_alarm            = new OvmsMetricBool("ms_v_env_alarm");
     OvmsMetricBool*   ms_v_env_hvac             = new OvmsMetricBool("ms_v_env_hvac");
     OvmsMetricBool*   ms_v_env_heating          = new OvmsMetricBool("ms_v_env_heating");
     OvmsMetricBool*   ms_v_env_cooling          = new OvmsMetricBool("ms_v_env_cooling");

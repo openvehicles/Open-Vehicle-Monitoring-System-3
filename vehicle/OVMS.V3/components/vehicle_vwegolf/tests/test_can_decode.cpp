@@ -1185,6 +1185,178 @@ void test_fcan_filter_reapplied() {
     CHECK(MyEvents.SignalEvent("power.can2.on") == 0, "vehicle stopped: no longer subscribed");
 }
 
+// v.e.alarm: 0x366 d[1] bit 7 (alarm flashing) and 0x583 d[3] bit 7 (alarm armed or gone off), both for
+// VWEGOLF_ALARM_ON_MS. The simulation runs in 10 ms steps, sends the frames as the car does (at once on a change, then
+// 0x366 every 50 ms while flashing or every second, 0x583 every 200 ms) and Ticker1 every second, `phase` ms after the
+// start: the result must not depend on where the ticks fall.
+struct AlarmSim {
+    OvmsVehicleVWeGolf* v = make_vehicle();
+    uint32_t start_ms = g_tick_count, now = 0, phase;
+    uint8_t why = 0, why2 = 0;  // 0x366 d[1], d[2]
+    bool set = false;           // 0x583 d[3] bit 7
+    bool awake = true;
+    bool ticks = true;          // false: Ticker1 is held up
+    int changes = 0;            // v.e.alarm changes = alerts
+    uint32_t changed_at = 0;
+
+    explicit AlarmSim(uint32_t tick_phase = 0) : phase(tick_phase) {}
+    ~AlarmSim() {
+        delete v;
+        g_tick_count = start_ms;
+    }
+    bool on() const { return StandardMetrics.ms_v_env_alarm->AsBool(); }
+    void tick() {
+        const bool was = on();
+        static_cast<OvmsVehicle*>(v)->Ticker1(1);
+        if (on() != was) {
+            changes++;
+            changed_at = now;
+        }
+    }
+    void send366() {
+        const bool flashing = why || why2;
+        auto f = make_frame(0x366, {0x00, why, why2, (uint8_t)(flashing ? 0x3E : 0x20), 0x80, 0x03, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+    }
+    void send583() {
+        auto f = make_frame(0x583, {0x00, 0x00, 0x0A, (uint8_t)(set ? 0x80 : 0x00), 0x00, 0x08, 0x57, 0x80});
+        v->IncomingFrameCan3(&f);
+    }
+    // Change the signals, then run for ms.
+    void run(uint32_t ms) {
+        if (awake) {
+            send583();
+            send366();
+        }
+        for (uint32_t end = now + ms; now < end;) {
+            now += 10;
+            g_tick_count = start_ms + now;  // mock: 1 tick = 1 ms
+            if (awake && now % 200 == 0) send583();
+            if (awake && now % ((why || why2) ? 50 : 1000) == 0) send366();
+            if (ticks && now % 1000 == phase) tick();
+        }
+    }
+    void signals(uint8_t w, bool s, uint32_t ms) {
+        why = w;
+        set = s;
+        run(ms);
+    }
+};
+
+void test_alarm() {
+    printf("\ntest_alarm\n");
+
+    // Alarm: on 1 to 2 s after both signals, one alert, steady over the flashing, off at the first tick after a disarm.
+    bool on_ok = true, steady_ok = true, off_ok = true;
+    // Ignition switched on with the alarm set: 0x366 for 800 ms, 0x583 clears after 31 ms (here 40, one step more).
+    bool ignition_ok = true;
+    for (uint32_t phase = 0; phase < 1000; phase += 10) {
+        {
+            AlarmSim s(phase);
+            s.signals(0x00, true, 3000);  // armed only
+            on_ok = on_ok && !s.on() && s.changes == 0;
+            const uint32_t t0 = s.now;
+            s.signals(0x80, true, 2000);
+            on_ok = on_ok && s.on() && s.changed_at - t0 >= 1000 && s.changed_at - t0 <= 2000;
+            s.run(40000);
+            steady_ok = steady_ok && s.on() && s.changes == 1;
+            const uint32_t t1 = s.now;
+            s.signals(0x80, false, 500);  // disarmed: the flashing goes on for a moment
+            s.signals(0x00, false, 3000);
+            off_ok = off_ok && !s.on() && s.changes == 2 && s.changed_at - t1 <= 1000;
+        }
+        {
+            AlarmSim s(phase);
+            s.signals(0x00, true, 3000);
+            s.signals(0x80, true, 40);
+            s.signals(0x80, false, 760);
+            s.signals(0x00, false, 3000);
+            ignition_ok = ignition_ok && !s.on() && s.changes == 0;
+        }
+    }
+    CHECK(on_ok, "Alarm: on 1-2 s after both signals, not while only armed");
+    CHECK(steady_ok, "Alarm: stays on, one alert only");
+    CHECK(off_ok, "Alarm: off at the next tick after the disarm");
+    CHECK(ignition_ok, "Ignition on with the alarm set: no alert");
+
+    {
+        AlarmSim s;
+        s.signals(0x80, false, 5000);
+        CHECK(s.changes == 0, "0x366 without the alarm set: no alert");
+    }
+    {
+        // Ticks held up, then two right after each other while both signals are on for a moment.
+        AlarmSim s;
+        s.signals(0x00, true, 3000);
+        s.ticks = false;
+        s.signals(0x80, true, 20);
+        s.tick();
+        s.tick();
+        s.tick();
+        CHECK(!s.on(), "Late ticks right after each other: no alert");
+    }
+    {
+        // Locking, unlocking, hazard lights, panic button: other bits of 0x366.
+        AlarmSim s;
+        s.signals(0x20, false, 1000);
+        s.signals(0x00, false, 30000);
+        s.signals(0x00, true, 5000);
+        s.signals(0x20, true, 5000);  // locked again while armed
+        s.signals(0x10, true, 5000);
+        s.why2 = 0x10;
+        s.signals(0x00, true, 5000);
+        s.why2 = 0x02;
+        s.signals(0x00, true, 5000);
+        CHECK(!s.on() && s.changes == 0, "Lock, unlock, hazard lights, panic button: no alert");
+    }
+    {
+        // Module start during an alarm. A short gap in the flashing does not end the alarm; a longer one does (alarm
+        // over, armed again).
+        AlarmSim s;
+        s.signals(0x80, true, 2000);
+        CHECK(s.on() && s.changes == 1, "Module start during an alarm: on");
+        s.run(28000);
+        s.signals(0x00, true, 1900);
+        s.signals(0x80, true, 30000);
+        CHECK(s.on() && s.changes == 1, "Gap of 1.9 s in the flashing: still one alarm");
+        const uint32_t t0 = s.now;
+        s.signals(0x00, true, 10000);
+        CHECK(!s.on() && s.changes == 2, "Alarm over, armed again: off");
+        CHECK(s.changed_at - t0 >= 2000 && s.changed_at - t0 <= 3000, "Off 2-3 s after the last flash");
+        s.signals(0x80, true, 3000);
+        CHECK(s.on() && s.changes == 3, "Next alarm: on again");
+    }
+    {
+        // KCAN silent during an alarm: off after the bus timeout. The old signals must not count at the next wake,
+        // whatever frame comes first.
+        AlarmSim s;
+        s.signals(0x80, true, 5000);
+        s.awake = false;
+        s.run(8000);
+        CHECK(s.on(), "KCAN silent for 8 s: still on");
+        s.run(4000);
+        CHECK(!s.on() && s.changes == 2, "KCAN asleep: off");
+        s.awake = true;
+        s.why = 0x00;
+        s.send583();
+        s.tick();
+        CHECK(!s.on(), "Wake with the alarm set: the old flashing does not count");
+        s.run(5000);
+        CHECK(!s.on() && s.changes == 2, "Awake, armed only: off");
+    }
+    {
+        // The alarm wakes KCAN: 0x583 comes first, 0x366 half a second later.
+        AlarmSim s;
+        s.awake = false;
+        s.run(20000);
+        CHECK(g_metrics.numbers.count("ms_v_env_alarm") == 1 && !s.on(), "Module start, KCAN asleep: v.e.alarm = no");
+        s.awake = true;
+        s.signals(0x00, true, 500);
+        s.signals(0x80, true, 2000);
+        CHECK(s.on() && s.changes == 1, "Alarm that wakes KCAN: on");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -1229,6 +1401,7 @@ int main() {
     test_charge_port_0x594();
     test_parktime_0x6B7();
     test_fcan_filter_reapplied();
+    test_alarm();
     test_crtd_replay();
     test_bat_ctrl_all();
     test_bap_all();

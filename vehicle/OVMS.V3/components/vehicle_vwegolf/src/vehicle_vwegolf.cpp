@@ -458,6 +458,14 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // ESP_LOGV(TAG, "0x0386 drivemode raw=0x%02x", d[5]);
             break;
         }
+        case 0x366:  // Blinkmodi_02: why the turn signal lights flash.
+        {
+            // d[1] bit 7: the anti-theft alarm has gone off. Steady during the alarm, it does not follow the
+            // flashing. Locking (d[1] bit 5), unlocking (d[1] bit 4), the hazard lights (d[2] bit 4) and the panic
+            // button of the key fob (d[2] bit 1) have their own bits.
+            AlarmSignals((d[1] & 0x80) != 0, m_alarm_set);
+            break;
+        }
         case 0x583:  // ZV_02: central locking and door open states.
         {
             // d[7] bits 7:6: locking mode, 0x80 = locked, 0x40 = unlocked, for the fob, keyless entry
@@ -500,6 +508,7 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             m_door_lock[SideIndex(2)]->SetValue((d[6] & 0x04) != 0);
             m_door_lock[SideIndex(3)]->SetValue((d[6] & 0x10) != 0);
             UpdateLocked();
+            AlarmSignals(m_alarm_flashing, (d[3] & 0x80) != 0);  // d[3] bit 7: alarm armed or gone off
             // ESP_LOGV(TAG, "0x0583 lock=0x%02x fl=%u fr=%u rl=%u rr=%u trunk=%u", d[7],
                      // d[3] & 0x1, (d[3] & 0x2) >> 1, (d[3] & 0x4) >> 2, (d[3] & 0x8) >> 3,
                      // (d[3] & 0x10) >> 4);
@@ -1024,6 +1033,35 @@ void OvmsVehicleVWeGolf::UpdateLocked() {
     StdMetrics.ms_v_env_locked->SetValue(locked);
 }
 
+void OvmsVehicleVWeGolf::AlarmSignals(bool flashing, bool set) {
+    if ((flashing && set) != (m_alarm_flashing && m_alarm_set)) m_alarm_change_ms = VWeGolfNowMs();
+    m_alarm_flashing = flashing;
+    m_alarm_set = set;
+}
+
+// v.e.alarm, see VWEGOLF_ALARM_ON_MS for the rule. The framework sends the events vehicle.alarm.on / .off and the
+// alerts when it changes. The time is measured, not counted in ticks: ticks can come late and then right after each
+// other. The car keeps KCAN awake during an alarm (BCM firmware analysis), so a silent KCAN means no alarm.
+void OvmsVehicleVWeGolf::AlarmTicker(bool bus_alive) {
+    const bool was_on = StandardMetrics.ms_v_env_alarm->AsBool();
+    bool on = false;
+    if (!bus_alive) {
+        AlarmSignals(false, false);  // old values must not count after the next wake
+    } else {
+        // In this order, as the CAN task can change them: signals, time stamp, current time.
+        const bool set = m_alarm_set;
+        const bool both = m_alarm_flashing && set;
+        const uint32_t since = m_alarm_change_ms;
+        const uint32_t ms = VWeGolfNowMs() - since;
+        if (both)
+            on = was_on || ms >= VWEGOLF_ALARM_ON_MS;
+        else
+            on = was_on && set && ms < VWEGOLF_ALARM_OFF_MS;
+    }
+    if (on != was_on) ESP_LOGI(TAG, "Anti-theft alarm %s", on ? "has gone off" : "has stopped");
+    StandardMetrics.ms_v_env_alarm->SetValue(on);
+}
+
 // ---------------------------------------------------------------------------
 // Periodic tickers
 // ---------------------------------------------------------------------------
@@ -1214,6 +1252,8 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         // Locked from inside, then locked with the fob: not known if this wakes KCAN, so "not armed" ends here.
         if (m_alarm_armed == 0 && m_lock_mode == 1) m_alarm_armed = -1;
     }
+
+    AlarmTicker(bus_alive);  // v.e.alarm
 
     // 12V charging status (v.e.charging12v). The e-Golf has no alternator: the 12V battery is charged
     // only by the DC-DC converter, which runs while the HV system is up. Sources, OR'ed:
