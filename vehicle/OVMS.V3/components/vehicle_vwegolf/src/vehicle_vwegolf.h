@@ -327,6 +327,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricInt*  m_window[4] = {};            // xvg.v.d.window.*: % open, 0 = closed, -1 = not seen
     OvmsMetricBool* m_door_lock[4] = {};         // xvg.v.d.lock.*: door locked
     int8_t m_lock_mode = -1;                     // 0x583 d[7]: 1 locked, 0 unlocked, -1 not seen yet
+    // Anti-theft alarm from 0x583: 1 armed or locked from outside, 0 not armed, -1 not seen yet or not known.
+    volatile int8_t m_alarm_armed = -1;
     // v.e.locked = locking mode locked and every door locked (see UpdateLocked in the .cpp).
     void UpdateLocked();
     OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: light switch on side lights
@@ -356,9 +358,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
 
     // ---- OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp) ----
     // can1 is the ESP32's own controller. It is started (ACTIVE) only while it is wanted: obd.enable, no
-    // pause, car CHARGING or a read session (ObdReadAllowsCan1). A stopped can1 keeps its old error flags, and the
-    // esp32can bus-off check would then restart it from them: every stop is followed by ClearStatus(), and ObdTicker1
-    // clears flags again if they show up while can1 is off.
+    // pause, not kept off for the anti-theft alarm (ObdAlarmReason), car CHARGING or a read session
+    // (ObdReadAllowsCan1). A stopped can1 keeps its old error flags, and the esp32can bus-off check would then restart
+    // it from them: every stop is followed by ClearStatus(), and ObdTicker1 clears flags again if they show up while
+    // can1 is off.
     enum ObdCan1 : uint8_t {
         OBD_CAN1_OFF,       // not started by this code (stopped, or never started)
         OBD_CAN1_SETTLING,  // started, waiting VWEGOLF_OBD_SETTLE_MS and a gateway frame
@@ -372,7 +375,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     };
     void ObdInit(OvmsCommand* cmd_xvg);  // metric + commands (constructor)
     void ObdShutdown();                  // destructor: stop can1 if this code started it
-    void ObdConfigChanged();             // reads xvg obd.enable (ObdInit, ConfigChanged)
+    void ObdConfigChanged();             // reads xvg obd.enable, obd.enable.alarm_armed (ObdInit, ConfigChanged)
     void ObdGateTicker(canbus* bus);     // send gate: poll list install / removal (PollerStateTicker)
     // This code started can1 and still runs it (and only then stops it).
     bool ObdOwned() const { return m_obd_can1 != OBD_CAN1_OFF; }
@@ -385,6 +388,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdSyncPollState();             // resend a poll state change the poller did not get (Ticker1)
     // Send gate: nullptr = open, else why it is closed. Read in the poller task.
     const char* ObdGateClosedReason(uint32_t now) const;
+    // xvg obd.enable.alarm_armed = no: why can1 stays off for the anti-theft alarm, nullptr = it may run.
+    const char* ObdAlarmReason() const;
+    const char* ObdOffReason() const;    // why can1 is not wanted (setting, alarm, pause, car state), nullptr = wanted
     bool ObdForeignActive(uint32_t now) const;
     void ObdCommandStatus(OvmsWriter* writer);
     void ObdCommandPause(OvmsWriter* writer);
@@ -439,7 +445,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     ChargeEnergy m_charge_grid;           // v.c.kwh.grid
     ChargeEnergy m_charge_batt;           // v.c.kwh
     double m_charge_total_base = 0;       // v.c.kwh.grid.total at the session start
-    bool m_charge_grid_known = false;     // a mains reading in this session (else v.c.kwh.grid stays undefined)
+    bool m_charge_grid_known = false;     // mains sum of this session valid (else v.c.kwh.grid stays undefined)
+    bool m_charge_grid_partial = false;   // it misses the time with the alarm armed: not valid until the next charge
     bool m_charge_frame_seen = false;     // a 0x594 frame was decoded since the module started
     bool m_charge_energy_new = false;     // the next charge starts the sums at zero (car seen not charging)
     bool m_charge_energy_loaded = false;  // sums valid (else taken over from the metrics after a restart)
@@ -710,6 +717,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     char m_parked_error[64] = "";       // why the last 74BE was not used, empty after a usable one
 
     bool m_obd_enabled = false;                    // config xvg obd.enable
+    bool m_obd_alarm_armed_ok = true;              // config xvg obd.enable.alarm_armed: also while the alarm is armed
     bool m_obd_ticker_busy = false;                // PollerStateTicker running (atomic access only)
     volatile uint8_t m_obd_can1 = OBD_CAN1_OFF;    // ObdCan1
     volatile uint8_t m_obd_pause = OBD_PAUSE_NONE;  // ObdPause

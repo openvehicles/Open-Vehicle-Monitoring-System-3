@@ -63,9 +63,10 @@ Select the VW e-Golf vehicle module. OVMS shows data when the car is awake.
 To use the optional OBD diagnostics:
 
 1. Make sure that the OBD CAN is connected to can1 (see `Adapter`_).
-2. Enter ``config set xvg obd.enable yes``.
-3. Charge the car for a minimum of 10 minutes.
-4. Enter ``xvg obd status``. Make sure that "Battery health" shows a capacity in Ah.
+2. Read the warning about the anti-theft alarm in `OBD Diagnostics (optional)`_.
+3. Enter ``config set xvg obd.enable yes``.
+4. Charge the car for a minimum of 10 minutes.
+5. Enter ``xvg obd status``. Make sure that "Battery health" shows a capacity in Ah.
 
 If ``xvg.b.variant`` shows 0, set the battery variant (see `Battery Variant`_).
 
@@ -521,6 +522,27 @@ OBD Diagnostics (optional)
 OVMS can read battery and charge data from the control units of the car through the OBD CAN. OVMS only reads
 data. It does not write data, change the coding or adaptations, or erase fault codes.
 
+.. warning::
+  On some cars, OBD requests cause an anti-theft alarm while the car is locked. This can occur if the adaptation
+  "OBD Alarm" in control unit 09 is active. Examine this adaptation with VCDS or OBDeleven before you set the
+  diagnostics to on. The setting is not the same on all cars. Some cars have the factory setting ``not_active``.
+
+  If the adaptation is active, you have three options:
+
+  * Keep the diagnostics off.
+  * Enter ``config set xvg obd.enable.alarm_armed no``. OVMS then sends no OBD requests while the alarm is armed
+    (see `Anti-Theft Alarm`_).
+  * Set the adaptation ``IDE04928-ENG142249-Anti-theft protection-OBD Alarm`` to ``not_active``. The car then does
+    not give an alarm if a person uses the OBD port while the car is locked. The other alarm functions do not
+    change.
+
+  To do a test after you set the diagnostics to on:
+
+  1. Start a charge without a departure timer.
+  2. Lock the car.
+  3. Stay near the car for 2 minutes.
+  4. If the alarm starts, unlock the car. Then enter ``config set xvg obd.enable no``.
+
 * The diagnostics are off by default. To set them to on, enter ``config set xvg obd.enable yes``. The read
   commands also need this setting.
 * OVMS reads automatically only while the car charges. It does not read automatically while you drive, and it
@@ -541,6 +563,35 @@ To send your own diagnostic requests on can1:
 5. Send your requests, for example with ``obdii can1 request``.
 6. Enter ``can can1 stop``.
 7. Enter ``xvg obd resume``.
+
+Anti-Theft Alarm
+^^^^^^^^^^^^^^^^
+
+The setting ``xvg obd.enable.alarm_armed`` applies only if the diagnostics are on:
+
+* ``yes`` (default): OVMS also reads while the alarm is armed.
+* ``no``: OVMS keeps can1 off while the alarm is armed. The alarm is armed when you lock the car with the key fob
+  or at the door handle.
+
+If you set it to ``no``:
+
+* OVMS reads no OBD data while the car charges with the alarm armed.
+* The automatic battery health read starts after 5 minutes of the charge. If the alarm is armed at that time, OVMS
+  reads the data when you unlock the car, if the car still charges.
+* OVMS does not count the energy from the mains (``v.c.kwh.grid``).
+* You can use ``xvg obd read`` when the car is unlocked or switched on. This command reads the battery data, but not
+  the mains values of an AC charge.
+* OVMS refuses ``xvg obd read`` and ``xvg obd ident`` while the alarm is armed. It does not wake the car.
+* After a restart of the OVMS module, OVMS does not know the alarm state. It reads no data until the car sends the
+  alarm state or until you switch on the ignition.
+* If you lock the car from inside, OVMS stops the OBD requests when the car's CAN bus goes to sleep.
+* If you lock the car during a read, OVMS stops the read. OVMS cannot cancel a request that it sent before you
+  locked the car.
+
+``xvg obd status`` shows the alarm state if the setting is ``no``.
+
+Automatic Reads
+^^^^^^^^^^^^^^^
 
 While the car charges, OVMS reads this data:
 

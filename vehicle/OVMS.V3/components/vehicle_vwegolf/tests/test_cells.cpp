@@ -373,6 +373,33 @@ static void test_cells_session() {
     }
 }
 
+// xvg obd.enable.alarm_armed = no: the car is locked while the cell requests are queued.
+static void test_cells_alarm() {
+    printf("\ntest_cells_alarm\n");
+    const CAN_frame_t unlocked = frame(0x583, {0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x43, 0x40});
+    const CAN_frame_t arming   = frame(0x583, {0x00, 0x00, 0x08, 0x00, 0x00, 0x08, 0x43, 0x80});
+    auto open = [](Rig& r) {
+        int n = 0;
+        for (auto& q : r.base()->m_test_poll_requests) n += q.first.rfind("!v.xvg.cells.", 0) == 0;
+        return n;
+    };
+    for (const bool allowed : {false, true}) {
+        Rig r;
+        MyConfig.SetParamValue("xvg", "obd.enable.alarm_armed", allowed ? "yes" : "no");
+        r.v->ConfigChanged(nullptr);
+        r.sec(unlocked);
+        r.cells_answer = false;
+        for (int i = 0; i < 400 && open(r) == 0; i++) r.sec(kChgOn);
+        CHECK(open(r) > 1, "cell requests queued");
+        CAN_frame_t f = arming;
+        r.v->IncomingFrameCan3(&f);
+        if (allowed)
+            CHECK(open(r) > 1, "setting yes: locking changes nothing");
+        else
+            CHECK(open(r) == 0, "setting no: all cancelled by the lock frame itself");
+    }
+}
+
 void test_cells_all() {
     test_cells_decoder();
     test_cells_while_charging();
@@ -381,4 +408,5 @@ void test_cells_all() {
     test_cells_not_while_driving();
     test_cells_failures();
     test_cells_session();
+    test_cells_alarm();
 }

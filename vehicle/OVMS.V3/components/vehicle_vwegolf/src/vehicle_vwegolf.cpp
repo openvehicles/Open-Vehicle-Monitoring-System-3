@@ -464,10 +464,13 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // and the interior central-lock button; other values not seen on-car, mode left as is.
             // The mode stays locked when one door is unlocked by pulling its inside handle, so
             // v.e.locked also checks every door's own lock bit (UpdateLocked).
-            // d[2] is a lock-state value, not a flag: 0x0A locked with the fob (alarm armed),
-            // 0x05 locked from inside (0x04 while a door is unlocked by its inside handle), 0x40
-            // partly unlocked (driver side, single fob press), 0x80 all unlocked; reading its bit 1
-            // alone showed a car locked from inside as unlocked.
+            // d[2] lock bits (BCM firmware analysis; bits 4 / 5 seen on another e-Golf only), "requested"
+            // about 0.3 s before "confirmed": bit 2 / bit 0 locked from inside (also ignition switched on
+            // after a fob lock; bit 0 clears while a door is unlocked by its inside handle), bit 3 / bit 1
+            // locked from outside, bit 5 / bit 4 the same with safelock, bit 6 only the driver side
+            // unlocked (single fob press), bit 7 tailgate unlocked or open. Bit 1 alone reads a car locked
+            // from inside as unlocked.
+            // d[3] bit 7: anti-theft alarm armed or triggered. Set about 30 s after locking from outside.
             // d[3] bits 4:0 (1 = open): tailgate, rear passenger side, rear driver side, passenger,
             // driver. d[6] bit 2 / bit 4: rear door driver side / passenger side locked. Driver /
             // passenger based like the window frames (OEM OCU); SideIndex() maps them to left / right.
@@ -475,6 +478,18 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 m_lock_mode = 1;
             else if ((d[7] & 0xC0) == 0x40)
                 m_lock_mode = 0;
+            // The alarm state for the OBD diagnostics (ObdAlarmReason). Locked from outside counts as armed
+            // at once, before the alarm bit is set. Unlocked or locked from inside: not armed.
+            const bool obd_allowed = ObdAlarmReason() == nullptr;
+            if ((d[2] & 0x0A) || (d[3] & 0x80))
+                m_alarm_armed = 1;
+            else if ((d[7] & 0xC0) == 0x40 || (d[2] & 0x05))
+                m_alarm_armed = 0;
+            else
+                m_alarm_armed = -1;
+            // Close the send gate now, not at the next poll round (up to 1 s later): queued requests are cancelled.
+            // Frames are decoded in the poller task, as PollerStateTicker runs.
+            if (obd_allowed && ObdAlarmReason() != nullptr) PollerStateTicker(m_can1);
             {
                 OvmsMetricBool* const door[4] = {StdMetrics.ms_v_door_fl, StdMetrics.ms_v_door_fr,
                                                  StdMetrics.ms_v_door_rl, StdMetrics.ms_v_door_rr};
@@ -1196,6 +1211,8 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         // frame 0x187 stops broadcasting when the car sleeps).
         m_recup_level->SetValue(-1);
         m_hv_active = false;  // 0x187 stopped: HV system / DC-DC is down
+        // Locked from inside, then locked with the fob: not known if this wakes KCAN, so "not armed" ends here.
+        if (m_alarm_armed == 0 && m_lock_mode == 1) m_alarm_armed = -1;
     }
 
     // 12V charging status (v.e.charging12v). The e-Golf has no alternator: the 12V battery is charged
