@@ -410,6 +410,7 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_charge_kwh           = new OvmsMetricFloat("ms_v_charge_kwh");
     OvmsMetricFloat*  ms_v_charge_kwh_grid      = new OvmsMetricFloat("ms_v_charge_kwh_grid");
     OvmsMetricFloat*  ms_v_charge_kwh_grid_total = new OvmsMetricFloat("ms_v_charge_kwh_grid_total");
+    OvmsMetricBool*   ms_v_charge_pilot         = new OvmsMetricBool("ms_v_charge_pilot");
     OvmsMetricFloat*  ms_v_charge_12v_voltage   = new OvmsMetricFloat("ms_v_charge_12v_voltage");
     OvmsMetricFloat*  ms_v_charge_12v_current   = new OvmsMetricFloat("ms_v_charge_12v_current");
     OvmsMetricFloat*  ms_v_charge_12v_power     = new OvmsMetricFloat("ms_v_charge_12v_power");
