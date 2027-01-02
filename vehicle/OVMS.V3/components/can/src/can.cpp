@@ -365,6 +365,9 @@ void can_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, c
                                    ((sbus->m_mode==CAN_MODE_LISTEN)?"Listen":"Active"));
   writer->printf("Speed:     %d\n",MAP_CAN_SPEED(sbus->m_speed));
   writer->printf("DBC:       %s\n",(sbus->GetDBC())?sbus->GetDBC()->GetName().c_str():"none");
+  std::string filter;
+  if (sbus->GetAcceptanceFilterDesc(filter))
+    writer->printf("Filter:    %s\n",filter.empty()?"none":filter.c_str());
 
   writer->printf("\nInterrupts:%20" PRId32 "\n",sbus->m_status.interrupts);
   writer->printf("Isr Ovrflw:%20d\n",sbus->m_status.isr_queue_overrun);
@@ -825,6 +828,80 @@ const char* canbus::GetErrorStateName()
 bool canbus::GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags)
   {
   return false;
+  }
+
+/**
+ * GetAcceptanceFilterDesc: describe the hardware acceptance filter in human readable text
+ *  (see overrides for bus specific implementations)
+ *    - returns false if the driver has no acceptance filter
+ *    - the buffer is left empty if no filter is set
+ */
+bool canbus::GetAcceptanceFilterDesc(std::string &buffer)
+  {
+  return false;
+  }
+
+/**
+ * AddFilterDesc: add one filter to a description, unless already included (driver utility)
+ *  Mask bits are 1 for the bits that need to match. The high byte of data & datamask is for the
+ *  first data byte, the low byte for the second.
+ *  Examples:
+ *    318                  standard ID
+ *    300/7f0              standard ID & mask
+ *    std:all              all standard IDs
+ *    ext:18daf110         extended ID
+ *    318[d0=02,d1=10/f0]  standard ID, first data byte, second data byte & mask
+ *    318[rtr]             only remote frames
+ */
+void canbus::AddFilterDesc(std::string &buffer, CAN_frame_format_t format, uint32_t id, uint32_t idmask,
+    uint16_t data /*=0*/, uint16_t datamask /*=0*/, bool rtr /*=false*/)
+  {
+  const bool ext = (format == CAN_frame_ext);
+  const uint32_t idbits = ext ? 0x1fffffff : 0x7ff;
+  const int width = ext ? 8 : 3;
+  char buf[32];
+
+  idmask &= idbits;
+  id &= idmask;
+
+  std::string item;
+  if (idmask == 0)
+    item = ext ? "ext:all" : "std:all";
+  else
+    {
+    snprintf(buf, sizeof(buf), "%s%0*" PRIx32, ext ? "ext:" : "", width, id);
+    item = buf;
+    if (idmask != idbits)
+      {
+      snprintf(buf, sizeof(buf), "/%0*" PRIx32, width, idmask);
+      item += buf;
+      }
+    }
+
+  std::string cond;
+  for (int i = 0; i < 2; i++)
+    {
+    uint8_t mask = datamask >> (i ? 0 : 8);
+    uint8_t value = (data >> (i ? 0 : 8)) & mask;
+    if (mask == 0) continue;
+    snprintf(buf, sizeof(buf), "%sd%d=%02x", cond.empty() ? "" : ",", i, value);
+    cond += buf;
+    if (mask != 0xff)
+      {
+      snprintf(buf, sizeof(buf), "/%02x", mask);
+      cond += buf;
+      }
+    }
+  if (rtr)
+    cond += cond.empty() ? "rtr" : ",rtr";
+  if (!cond.empty())
+    item += "[" + cond + "]";
+
+  if ((" " + buffer + " ").find(" " + item + " ") != std::string::npos)
+    return;
+  if (!buffer.empty())
+    buffer += ' ';
+  buffer += item;
   }
 
 uint32_t can::AddLogger(canlog* logger, int filterc, const char* const* filterv, OvmsWriter* writer)

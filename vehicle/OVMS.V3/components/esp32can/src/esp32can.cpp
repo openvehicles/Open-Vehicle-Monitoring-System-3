@@ -991,6 +991,43 @@ void esp32can::SetPowerMode(PowerMode powermode)
 
 
 /**
+ * GetAcceptanceFilterDesc: describe the acceptance filter in human readable text
+ *
+ * The controller applies the same filter bits to standard & extended frames, with a different
+ * layout. We can't know which was intended, so show what is accepted of both.
+ */
+bool esp32can::GetAcceptanceFilterDesc(std::string &buffer)
+  {
+  const esp32can_filter_config_t cfg = m_filter_cfg;
+  buffer.clear();
+  if (cfg.mask.u32 == 0xffffffff)
+    return true;
+
+  // Invert the mask, so 1 = bit needs to match:
+  esp32can_filter_t code = cfg.code;
+  esp32can_filter_t mask;
+  mask.u32 = ~cfg.mask.u32;
+
+  if (cfg.single_filter)
+    {
+    AddFilterDesc(buffer, CAN_frame_std, code.bss.id, mask.bss.id,
+      code.bss.db1 << 8 | code.bss.db2, mask.bss.db1 << 8 | mask.bss.db2, code.bss.rtr & mask.bss.rtr);
+    AddFilterDesc(buffer, CAN_frame_ext, code.bse.id, mask.bse.id, 0, 0, code.bse.rtr & mask.bse.rtr);
+    }
+  else
+    {
+    AddFilterDesc(buffer, CAN_frame_std, code.bds.f1id, mask.bds.f1id,
+      (code.bds.f1db1hn << 4 | code.bds.f1db1ln) << 8, (mask.bds.f1db1hn << 4 | mask.bds.f1db1ln) << 8,
+      code.bds.f1rtr & mask.bds.f1rtr);
+    AddFilterDesc(buffer, CAN_frame_std, code.bds.f2id, mask.bds.f2id, 0, 0, code.bds.f2rtr & mask.bds.f2rtr);
+    // Only the upper 16 bits of an extended ID are compared:
+    AddFilterDesc(buffer, CAN_frame_ext, code.bde.f1id << 13, mask.bde.f1id << 13);
+    AddFilterDesc(buffer, CAN_frame_ext, code.bde.f2id << 13, mask.bde.f2id << 13);
+    }
+  return true;
+  }
+
+/**
  * GetErrorFlagsDesc: decode error flags into human readable text
  */
 bool esp32can::GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags)

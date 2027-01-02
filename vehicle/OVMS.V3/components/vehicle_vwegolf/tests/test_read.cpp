@@ -129,6 +129,11 @@ struct Rig {
         for (auto& r : base()->m_can3->tx_log) if (r.extended && r.id == kNmId) last = &r;
         return last && (last->data[2] & 0x40) == 0;  // wake-request bit cleared
     }
+    std::string status() {
+        OvmsWriter w;
+        v->test_obd_status_cmd(&w);
+        return w.out;
+    }
     std::string cmd(bool wake) {
         OvmsWriter w;
         v->test_obd_read_cmd(&w, wake);
@@ -249,6 +254,52 @@ static void test_read_guards() {
         Rig r;
         r.v->test_obd_pause_cmd(nullptr);
         CHECK(r.cmd(true).find("Not read: paused") != std::string::npos, "paused: refused");
+    }
+}
+
+// xvg obd.enable.alarm_armed = no
+static void test_read_alarm() {
+    printf("\ntest_read_alarm\n");
+    const CAN_frame_t armed    = frame(0x583, {0x00, 0x00, 0x0A, 0x00, 0x00, 0x08, 0x57, 0x80});
+    const CAN_frame_t unlocked = frame(0x583, {0x00, 0x00, 0x80, 0x00, 0x00, 0x08, 0x43, 0x40});
+    {
+        Rig r;
+        MyConfig.SetParamValue("xvg", "obd.enable.alarm_armed", "no");
+        r.v->ConfigChanged(nullptr);
+        r.sec(nullptr, 3);
+        CHECK(r.cmd(true).find("Not read: anti-theft alarm state not known") != std::string::npos,
+              "asleep, state not known: refused with wake");
+        r.sec(&armed);
+        CHECK(r.cmd(false).find("Not read: anti-theft alarm armed") != std::string::npos, "armed, awake: refused");
+        r.sec(nullptr, VWEGOLF_BUS_TIMEOUT_SECS + 2);
+        CHECK(r.v->test_car_state() == VWEGOLF_OFF, "car asleep");
+        CHECK(r.cmd(true).find("Not read: anti-theft alarm armed") != std::string::npos,
+              "armed, asleep: refused with wake");
+        r.sec(nullptr, 5);
+        CHECK(r.base()->m_can3->tx_log.empty() && r.can1.start_count == 0, "car not woken, can1 not started");
+
+        r.sec(&unlocked);
+        r.cmd(false);
+        CHECK(r.until_request(12), "unlocked: read sent");
+        r.kcan(armed);
+        CHECK(!r.request(), "locked during the read: request cancelled at once");
+        r.sec(&armed, 2);
+        CHECK(r.status().find("anti-theft alarm armed") != std::string::npos, "status: why the read ended");
+        r.sec(&armed, VWEGOLF_OBD_STOP_DELAY_SECS + 1);
+        CHECK(r.can1.m_mode == CAN_MODE_OFF, "can1 stopped");
+    }
+    {
+        // Charge with the car locked: the automatic read waits and goes out after the unlock.
+        Rig r;
+        MyConfig.SetParamValue("xvg", "obd.enable.alarm_armed", "no");
+        r.v->ConfigChanged(nullptr);
+        r.sec(&armed);
+        r.sec(&kChgOn, VWEGOLF_STATE_ENTRY_SECS + VWEGOLF_HEALTH_CHARGING_SECS + 60);
+        CHECK(!r.request() && r.can1.start_count == 0, "charging locked: nothing read");
+        CHECK(r.status().find("waiting (anti-theft alarm armed)") != std::string::npos, "status: battery health waits");
+        r.sec(&unlocked);
+        r.sec(&kChgOn, 6);
+        CHECK(r.request() != nullptr, "unlocked: battery health read sent");
     }
 }
 
@@ -588,6 +639,7 @@ void test_read_all() {
     test_read_wake_no_answer();
     test_read_wake_cap();
     test_read_guards();
+    test_read_alarm();
     test_read_awake_plain();
     test_read_on();
     test_read_takes_auto_read();
