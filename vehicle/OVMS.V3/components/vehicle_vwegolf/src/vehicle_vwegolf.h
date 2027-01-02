@@ -325,6 +325,18 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // D1 = 1, D2 = 2, D3 = 3, B = 4. -1 = N/A (not in gear D or B).
     OvmsMetricInt* m_recup_level = nullptr;
 
+    // Range with a full battery (0x5F5), in miles if the car's display uses miles (0x5F7).
+    void UpdateRangeFull();
+    void UpdateRangeIdeal();
+    uint16_t m_range_full_raw = 0;  // 0 = not received yet
+    bool m_range_miles = false;
+
+    // Blower, air recirculation and air direction, from the Climatronic (BAP device 0x01)
+    void IncomingClimaStatus(const CAN_frame_t* p_frame);
+
+    // Next inspection, from the service interval display (BAP device 0x12)
+    void IncomingServiceStatus(const CAN_frame_t* p_frame);
+
     // Body signals (comfort bus): window positions, per-door locks, side lights.
     // The door / window frames are driver / passenger based; m_rhd (from 0x32A) maps them to left /
     // right, as the OEM OCU does. Array index: 0 fl, 1 fr, 2 rl, 3 rr.
@@ -337,7 +349,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     volatile int8_t m_alarm_armed = -1;
     // v.e.locked = locking mode locked and every door locked (see UpdateLocked in the .cpp).
     void UpdateLocked();
-    OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: light switch on side lights
+    OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: side lights (also on with the low beam)
     // Metric index for a driver / passenger based signal. seat: 0 driver, 1 passenger, 2 rear driver
     // side, 3 rear passenger side. LHD: the same; RHD: left and right swapped.
     uint8_t SideIndex(uint8_t seat) const { return m_rhd ? (uint8_t)(seat ^ 1) : seat; }

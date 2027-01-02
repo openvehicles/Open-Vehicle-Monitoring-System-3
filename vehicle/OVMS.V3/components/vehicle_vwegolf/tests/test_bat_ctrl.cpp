@@ -1444,6 +1444,31 @@ void test_status_abort_notifications() {
     delete v;
 }
 
+// v.c.pilot from the supply state (high nibble of byte 1). Sequence of the first three seen on the car: charging, the
+// station switched off with the cable still plugged in and locked, and on again.
+void test_charge_pilot() {
+    printf("\ntest_charge_pilot\n");
+    g_metrics = MetricStore{};
+    auto* v = new OvmsVehicleVWeGolf();
+    auto pilot = [] { return StandardMetrics.ms_v_charge_pilot->AsBool(); };
+
+    inject_plug(v, 0x1f, 0x11);
+    CHECK(pilot(), "supply active -> pilot on");
+    inject_plug(v, 0x1f, 0x01);
+    CHECK(!pilot(), "station switched off -> pilot off");
+    inject_plug(v, 0x1f, 0x21);
+    inject_plug(v, 0x1f, 0xf1);
+    CHECK(!pilot() && g_metrics.write_count("ms_v_charge_pilot") == 2, "supply 2 / 15 -> last value (off) kept");
+    inject_plug(v, 0x1f, 0x11);
+    inject_plug(v, 0x1f, 0x21);
+    inject_plug(v, 0x1f, 0xf1);
+    CHECK(pilot(), "supply 2 / 15 -> last value (on) kept");
+    inject_plug(v, 0x0f, 0x00);
+    CHECK(!pilot(), "unplugged -> pilot off");
+
+    delete v;
+}
+
 // A seat / window heating state that is not defined for it ("unknown (N)") is only logged. A false
 // alert seen on the car ("Window/seat heating not started: unknown (14)") came from such a value,
 // read from a ClimateState stitched together from two telegrams.
@@ -3990,6 +4015,7 @@ void test_bat_ctrl_all() {
     test_climate_state_metrics();
     test_climate_state_owns_hvac();
     test_status_abort_notifications();
+    test_charge_pilot();
     test_heater_unknown_state_no_alert();
     test_climate_abort_held();
     test_climate_power_reduction();

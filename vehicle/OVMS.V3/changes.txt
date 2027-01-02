@@ -67,6 +67,11 @@ Open Vehicle Monitor System v3 - Change log
     warning in the e-Golf user guide before you enable the OBD diagnostics.
   New config:
     [xvg] obd.enable.alarm_armed     -- OBD diagnostics also while the alarm is armed (default: yes)
+- VW e-Golf: more standard metrics: range with a full battery (v.b.range.full), output of the DC-DC converter
+    (v.c.12v.voltage, v.c.12v.current, v.c.12v.power), power from the charging station (v.c.pilot), next inspection
+    (v.e.serv.range, v.e.serv.time), blower, air recirculation and air direction (v.e.cabinfan, v.e.cabinintake,
+    v.e.cabinvent) and low beam (v.e.headlights).
+    v.b.range.ideal now is the range for the current SOC. It was the range with a full battery before.
 - smart EQ: added ED4scan Data web UI page (`/xsq/ed4scan`, Vehicle → ED4scan Data) displaying
     live BMS, EVC and OBL diagnostic data analogous to `xsq ed4scan` (serial/ident numbers, SOH,
     HV contactor cycles, SOC kernel & recalibration, battery state, 12V DCDC, OBL charger/leakage,

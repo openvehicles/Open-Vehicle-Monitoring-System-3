@@ -186,7 +186,9 @@ struct OvmsEvents {
 };
 extern OvmsEvents MyEvents;
 
-// Unit tags used in some metric SetValue calls (real code passes metric_unit_t; ignored here)
+// Unit tags used in some metric SetValue calls (real code passes metric_unit_t; ignored here, except Miles)
+static constexpr int Kilometers = 0;
+static constexpr int Miles      = 1;  // converted to km
 static constexpr int Minutes = 0;
 static constexpr int Amps    = 0;
 static constexpr int Celcius = 0;  // OVMS spells it 'Celcius'
@@ -261,7 +263,7 @@ struct OvmsMetric {
         g_metrics.wrote(name);
         if (auto hook = g_metric_hook) hook(name);
     }
-    void SetValue(T v, int /*unit*/) { SetValue(v); }  // unit arg used by real metrics, ignored here
+    void SetValue(T v, int unit)    { SetValue(unit == Miles ? static_cast<T>(v * 1.609347) : v); }
     void Clear()                    { g_metrics.numbers.erase(name); }
     double Number() const {  // 0 while undefined; reading doesn't define it
         auto it = g_metrics.numbers.find(name);
@@ -345,6 +347,7 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_bat_cac              = new OvmsMetricFloat("ms_v_bat_cac");
     OvmsMetricBool*   ms_v_bat_12v_voltage_alert = new OvmsMetricBool("ms_v_bat_12v_voltage_alert");
     OvmsMetricFloat*  ms_v_bat_range_est        = new OvmsMetricFloat("ms_v_bat_range_est");
+    OvmsMetricFloat*  ms_v_bat_range_full       = new OvmsMetricFloat("ms_v_bat_range_full");
     OvmsMetricFloat*  ms_v_bat_range_ideal      = new OvmsMetricFloat("ms_v_bat_range_ideal");
     OvmsMetricFloat*  ms_v_bat_pack_vmin          = new OvmsMetricFloat("ms_v_bat_pack_vmin");
     OvmsMetricFloat*  ms_v_bat_pack_vmax          = new OvmsMetricFloat("ms_v_bat_pack_vmax");
@@ -371,6 +374,12 @@ struct StandardMetricsType {
     OvmsMetricInt*    ms_v_env_gear             = new OvmsMetricInt("ms_v_env_gear");
     OvmsMetricInt*    ms_v_env_drivemode        = new OvmsMetricInt("ms_v_env_drivemode");
     OvmsMetricFloat*  ms_v_env_temp             = new OvmsMetricFloat("ms_v_env_temp");
+    OvmsMetricBool*   ms_v_env_headlights       = new OvmsMetricBool("ms_v_env_headlights");
+    OvmsMetricInt*    ms_v_env_cabinfan         = new OvmsMetricInt("ms_v_env_cabinfan");
+    OvmsMetricString* ms_v_env_cabinintake      = new OvmsMetricString("ms_v_env_cabinintake");
+    OvmsMetricString* ms_v_env_cabinvent        = new OvmsMetricString("ms_v_env_cabinvent");
+    OvmsMetricInt*    ms_v_env_service_range    = new OvmsMetricInt("ms_v_env_service_range");
+    OvmsMetricInt64*  ms_v_env_service_time     = new OvmsMetricInt64("ms_v_env_service_time");
     OvmsMetricFloat*  ms_v_env_cabintemp        = new OvmsMetricFloat("ms_v_env_cabintemp");
     OvmsMetricFloat*  ms_v_env_cabinsetpoint    = new OvmsMetricFloat("ms_v_env_cabinsetpoint");
     OvmsMetricBool*   ms_v_env_on               = new OvmsMetricBool("ms_v_env_on");
@@ -407,6 +416,10 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_charge_kwh           = new OvmsMetricFloat("ms_v_charge_kwh");
     OvmsMetricFloat*  ms_v_charge_kwh_grid      = new OvmsMetricFloat("ms_v_charge_kwh_grid");
     OvmsMetricFloat*  ms_v_charge_kwh_grid_total = new OvmsMetricFloat("ms_v_charge_kwh_grid_total");
+    OvmsMetricBool*   ms_v_charge_pilot         = new OvmsMetricBool("ms_v_charge_pilot");
+    OvmsMetricFloat*  ms_v_charge_12v_voltage   = new OvmsMetricFloat("ms_v_charge_12v_voltage");
+    OvmsMetricFloat*  ms_v_charge_12v_current   = new OvmsMetricFloat("ms_v_charge_12v_current");
+    OvmsMetricFloat*  ms_v_charge_12v_power     = new OvmsMetricFloat("ms_v_charge_12v_power");
     // Identity
     OvmsMetricString* ms_v_vin                  = new OvmsMetricString("ms_v_vin");
     // Monotonic time
