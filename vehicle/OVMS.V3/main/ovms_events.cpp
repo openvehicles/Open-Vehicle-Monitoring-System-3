@@ -326,9 +326,10 @@ void OvmsEvents::HandleQueueSignalEvent(event_queue_t* msg)
     }
 
   // Run callbacks:
+  // Note: only the EventTask (we) may change the map, so we don't need to lock it here.
+  //  Do not lock m_map_mutex while running callbacks: callbacks may wait for a resource held
+  //  by a task calling DeregisterEvent() (e.g. Mongoose for remote commands) → deadlock.
     {
-    OvmsRecMutexLock lock(&m_map_mutex);
-
     // run callbacks registered specifically for the event:
     auto k = m_map.find(m_current_event);
     if (k != m_map.end())
@@ -340,7 +341,7 @@ void OvmsEvents::HandleQueueSignalEvent(event_queue_t* msg)
           {
           m_current_started = monotonictime;
           m_current_callback = *itc;
-          if (m_current_callback->m_callback)
+          if (m_current_callback->m_callback && !m_current_callback->m_deregistered)
             {
             m_current_callback->m_callback(m_current_event, msg->body.signal.data);
             }
@@ -360,7 +361,7 @@ void OvmsEvents::HandleQueueSignalEvent(event_queue_t* msg)
           {
           m_current_started = monotonictime;
           m_current_callback = *itc;
-          if (m_current_callback->m_callback)
+          if (m_current_callback->m_callback && !m_current_callback->m_deregistered)
             {
             m_current_callback->m_callback(m_current_event, msg->body.signal.data);
             }
@@ -417,7 +418,17 @@ void OvmsEvents::RegisterEvent(std::string caller, std::string event, EventCallb
   msg.body.addhandler.event = strdup(event.c_str());
   msg.body.addhandler.handler = new EventCallbackEntry(caller, callback);
 
-  if (xQueueSend(m_taskqueue, &msg, 0) != pdTRUE)
+  // Until the EventTask has added the handler to the map, keep track of it in m_pending,
+  // so DeregisterEvent() can find it:
+  bool queued;
+    {
+    OvmsRecMutexLock lock(&m_map_mutex);
+    queued = (xQueueSend(m_taskqueue, &msg, 0) == pdTRUE);
+    if (queued)
+      m_pending.push_back(msg.body.addhandler.handler);
+    }
+
+  if (!queued)
     {
     CheckQueueOverflow("RegisterEvent", msg.body.addhandler.event);
     free(msg.body.addhandler.event);
@@ -431,6 +442,8 @@ void OvmsEvents::HandleQueueAddHandler(event_queue_t* msg)
   std::string event = msg->body.addhandler.event;
 
   OvmsRecMutexLock lock(&m_map_mutex);
+
+  m_pending.remove(msg->body.addhandler.handler);
 
   auto k = m_map.find(event);
   if (k == m_map.end())
@@ -456,40 +469,39 @@ void OvmsEvents::HandleQueueAddHandler(event_queue_t* msg)
 
 void OvmsEvents::DeregisterEvent(std::string caller)
   {
-  // We need to invalidate all registered handlers in a first pass, to allow this
-  // being called from within a callback (ie within HandleQueueSignalEvent).
+  // We need to invalidate all handlers of the caller in a first pass: the caller may be deleted
+  // right after this call, while the EventTask may still be processing an event. This may also
+  // be called from within a callback (ie within HandleQueueSignalEvent).
   // Actual deletion of the handlers is then delegated to the EventTask.
+  //
+  // Note: this does not wait for a callback already running. Waiting could deadlock, as the
+  //  callback may need a resource held by our caller (e.g. Mongoose for remote commands).
 
-  // !! Invalidation of handlers must only be done when running within the events context,
-  //    to avoid potential deadlocks with remote command calls implying a deregistration and
-  //    concurrently executing event handlers needing to lock Mongoose (like server v3):
-  if (xTaskGetCurrentTaskHandle() == m_taskid)
-    {
-    OvmsRecMutexLock lock(&m_map_mutex);
-    EventMap::iterator itm=m_map.begin();
-    while (itm!=m_map.end())
-      {
-      EventCallbackList* el = itm->second;
-      EventCallbackList::iterator itc=el->begin();
-      while (itc!=el->end())
-        {
-        EventCallbackEntry* ec = *itc;
-        if (ec->m_caller == caller)
-          {
-          ec->m_callback = nullptr;
-          }
-        ++itc;
-        }
-      ++itm;
-      }
-    }
-
-  // Schedule deletion:
   event_queue_t msg = {};
   msg.type = EVENT_removehandlers;
   msg.body.removehandlers.caller = strdup(caller.c_str());
 
-  if (xQueueSend(m_taskqueue, &msg, 0) != pdTRUE)
+  auto invalidate = [&caller](EventCallbackList& el)
+    {
+    for (EventCallbackEntry* ec : el)
+      {
+      if (ec->m_caller == caller)
+        ec->m_deregistered = true;
+      }
+    };
+
+  bool queued;
+    {
+    OvmsRecMutexLock lock(&m_map_mutex);
+    for (auto& entry : m_map)
+      invalidate(*entry.second);
+    invalidate(m_pending);
+
+    // Schedule deletion:
+    queued = (xQueueSend(m_taskqueue, &msg, 0) == pdTRUE);
+    }
+
+  if (!queued)
     {
     CheckQueueOverflow("DeregisterEvent", msg.body.removehandlers.caller);
     free(msg.body.removehandlers.caller);
@@ -988,6 +1000,7 @@ EventCallbackEntry::EventCallbackEntry(std::string caller, EventCallback callbac
   {
   m_caller = caller;
   m_callback = callback;
+  m_deregistered = false;
   }
 
 EventCallbackEntry::~EventCallbackEntry()
