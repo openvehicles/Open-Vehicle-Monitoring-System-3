@@ -82,6 +82,15 @@ Peripherals::Peripherals()
 #endif
 #endif // #if defined(CONFIG_OVMS_COMP_WIFI)||defined(CONFIG_OVMS_COMP_CELLULAR)
 
+#ifdef CONFIG_OVMS_COMP_MCP2515
+  // A software reset keeps the GPIO interrupt settings and the state of the MCP2515 chips.
+  // If one still holds its INT line low, the low level interrupt would fire for ever as
+  // soon as the ISR service is installed, as its handler is not registered yet. So mask
+  // these first. The mcp2515 driver enables them when it is ready.
+  gpio_intr_disable((gpio_num_t)VSPI_PIN_MCP2515_1_INT);
+  gpio_intr_disable((gpio_num_t)VSPI_PIN_MCP2515_2_INT);
+#endif // #ifdef CONFIG_OVMS_COMP_MCP2515
+
   gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
 
   gpio_set_direction((gpio_num_t)VSPI_PIN_MISO, GPIO_MODE_INPUT);
