@@ -1289,9 +1289,68 @@ bool modem::IsDuplicateSms(const std::string& sender, const std::string& timesta
   return false;
   }
 
+static std::string FormatSmsTimestamp(const std::string& scts)
+  {
+  int yy = 0, MM = 0, dd = 0, hh = 0, mm = 0, ss = 0;
+  if (sscanf(scts.c_str(), "%2d/%2d/%2d,%2d:%2d:%2d", &yy, &MM, &dd, &hh, &mm, &ss) != 6)
+    return scts;
+  if (yy < 0 || yy > 99 || MM < 1 || MM > 12 || dd < 1 || dd > 31 ||
+      hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59)
+    return scts;
+
+  size_t comma = scts.find(',');
+  if (comma == std::string::npos)
+    return scts;
+  size_t tz_pos = scts.find_first_of("+-", comma);
+  if (tz_pos == std::string::npos || tz_pos + 2 >= scts.length())
+    return scts;
+
+  int quarters = atoi(scts.substr(tz_pos + 1, 2).c_str());
+  if (scts[tz_pos] == '-')
+    quarters = -quarters;
+  if (quarters < -48 || quarters > 56)
+    return scts;
+
+  int year = (yy >= 70) ? (1900 + yy) : (2000 + yy);
+  unsigned long jd = dd - 32075 + 1461L * (year + 4800 + (MM - 14) / 12) / 4
+                     + 367 * (MM - 2 - (MM - 14) / 12 * 12) / 12
+                     - 3 * ((year + 4900 + (MM - 14) / 12) / 100) / 4;
+  int64_t scts_sec = (int64_t)(jd - 2440588L) * 86400L + (hh * 3600) + (mm * 60) + ss;
+  int64_t utc_sec = scts_sec - (quarters * 15 * 60);
+
+  time_t rawtime = (time_t)utc_sec;
+  struct tm timeinfo;
+  struct tm* tmu = localtime_r(&rawtime, &timeinfo);
+  if (!tmu)
+    return scts;
+
+  char tb[32];
+  if (strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", tmu) == 0)
+    return scts;
+
+  char zbuf[16];
+  char out[64];
+  if (strftime(zbuf, sizeof(zbuf), "%Z", tmu) > 0 && strcmp(zbuf, "UTC") != 0 && zbuf[0] != '\0')
+    snprintf(out, sizeof(out), "%s %s", tb, zbuf);
+  else if (strftime(zbuf, sizeof(zbuf), "%z", tmu) > 0 && strcmp(zbuf, "+0000") != 0)
+    {
+    if (strlen(zbuf) == 5 && strcmp(zbuf + 3, "00") == 0)
+      snprintf(out, sizeof(out), "%s (UTC%.3s)", tb, zbuf);
+    else if (strlen(zbuf) == 5)
+      snprintf(out, sizeof(out), "%s (UTC%.3s:%s)", tb, zbuf, zbuf + 3);
+    else
+      snprintf(out, sizeof(out), "%s (UTC%s)", tb, zbuf);
+    }
+  else
+    snprintf(out, sizeof(out), "%s UTC", tb);
+
+  return std::string(out);
+  }
+
 void modem::ProcessReceivedSms(const std::string& sender, const std::string& timestamp, int coding, std::string data, const std::string& raw_sms)
   {
-  ESP_LOGI(TAG, "SMS received from %s (%s) (%d bytes)", sender.c_str(), timestamp.c_str(), (int)data.size());
+  std::string local_ts = FormatSmsTimestamp(timestamp);
+  ESP_LOGI(TAG, "SMS received from %s (%s) (%d bytes)", sender.c_str(), local_ts.c_str(), (int)data.size());
   if (!MyConfig.GetParamValueBool("modem", "enable.sms"))
     {
     ESP_LOGI(TAG, "SMS processing disabled by user");
@@ -1309,17 +1368,17 @@ void modem::ProcessReceivedSms(const std::string& sender, const std::string& tim
 
   if (IsDuplicateSms(sender, timestamp, data))
     {
-    ESP_LOGI(TAG, "Duplicate SMS from %s (%s) ignored", sender.c_str(), timestamp.c_str());
+    ESP_LOGI(TAG, "Duplicate SMS from %s (%s) ignored", sender.c_str(), local_ts.c_str());
     return;
     }
 
-  if (!MySms.HandleIncomingSms(sender, timestamp, data))
+  if (!MySms.HandleIncomingSms(sender, local_ts, data))
     {
     // Forward non-command SMS to system & user:
-    ESP_LOGI(TAG, "SMS from %s (%s): %s", sender.c_str(), timestamp.c_str(), data.c_str());
+    ESP_LOGI(TAG, "SMS from %s (%s): %s", sender.c_str(), local_ts.c_str(), data.c_str());
     MyEvents.SignalEvent("system.modem.received.sms", (void*)raw_sms.c_str(), raw_sms.size() + 1);
     MyNotify.NotifyStringf("info", "modem.received.sms", "SMS From: %s\nDate: %s\n\n%s",
-      sender.c_str(), timestamp.c_str(), data.c_str());
+      sender.c_str(), local_ts.c_str(), data.c_str());
     }
   }
 
@@ -3008,6 +3067,9 @@ CellularModemInit::CellularModemInit()
   //   'apn.user': GSM username
   //   'apn.password': GMS password
   //   'enable.sms': Is SMS enabled? yes/no (default: yes)
+  //   'enable.sms.cmd': Allow shell commands via SMS? yes/no (default: no)
+  //   'sms.cmd.reply': Send SMS reply with command output? yes/no (default: yes)
+  //   'sms.whitelist': Comma-separated list of authorized sender phone numbers
   //   'enable.net': Is NET enabled? yes/no (default: yes)
   //   'enable.gps': Is GPS enabled? yes/no (default: no)
   //   'enable.gpstime': use GPS time as system time? yes/no (default: no)
