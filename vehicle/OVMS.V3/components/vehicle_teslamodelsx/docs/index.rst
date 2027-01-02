@@ -26,7 +26,7 @@ GPS Location                Yes (from car's built in GPS)
 Speed Display               Yes
 Temperature Display         Yes
 BMS v+t Display             Yes
-TPMS Display                Not currently supported
+TPMS Display                Yes
 Charge Status Display       Yes
 Charge Interruption Alerts  Yes
 Charge Control              Not currently supported

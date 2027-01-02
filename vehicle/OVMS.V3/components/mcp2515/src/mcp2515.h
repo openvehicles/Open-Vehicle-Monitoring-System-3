@@ -101,6 +101,7 @@ class mcp2515 : public canbus
   public:
     void SetPowerMode(PowerMode powermode) override;
     bool GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags) override;
+    bool GetAcceptanceFilterDesc(std::string &buffer) override;
     void SetTransceiverMode(CAN_mode_t mode);
     bool CheckRxStalled() override;
 

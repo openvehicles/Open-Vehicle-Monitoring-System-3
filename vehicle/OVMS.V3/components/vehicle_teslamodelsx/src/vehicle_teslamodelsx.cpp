@@ -38,9 +38,29 @@ static const char *TAG = "v-teslamodelsx";
 #include "vehicle_teslamodelsx.h"
 #include "ovms_metrics.h"
 #include "metrics_standard.h"
+#ifdef CONFIG_OVMS_COMP_MCP2515
+#include "ovms_peripherals.h"
+#endif
 #ifdef CONFIG_OVMS_COMP_WEBSERVER
 #include "ovms_webserver.h"
 #endif
+
+// The messages that we use. With the car on, the buses together carry thousands of messages
+// a second, which is more than the vehicle task can handle. So have the others dropped
+// before they get there. Any message added to IncomingFrameCanX() belongs here too.
+static const uint16_t can1_messages[] =
+  {
+    0x102, 0x116, 0x207, 0x209, 0x20b, 0x210,
+    0x222, 0x237, 0x256, 0x28c, 0x2aa, 0x2c8,
+    0x302, 0x306, 0x338, 0x33a, 0x358, 0x382,
+    0x398, 0x3a2, 0x3d2, 0x508, 0x53a, 0x5d8,
+    0x6f2
+  };
+// The CAN controller of this bus has six filters, so it can do this by itself
+static const uint16_t can2_messages[] =
+  {
+    0x2f8, 0x318, 0x31f, 0x3d8, 0x65f
+  };
 
 OvmsVehicleTeslaModelSX::OvmsVehicleTeslaModelSX()
   {
@@ -51,6 +71,18 @@ OvmsVehicleTeslaModelSX::OvmsVehicleTeslaModelSX()
   memset(m_country,0,sizeof(m_country));
   m_vin_parts = 0;
   m_charge_w = 0;
+  m_charger_seen = false;
+  for (int k=0; k<3; k++)
+    {
+    m_ac_voltage[k] = 0;
+    m_ac_current[k] = 0;
+    }
+  m_ac_limit = 0;
+  m_charge_minutes = -1;
+  m_charge_limit = 0;
+  m_buffer = 0;
+  m_charge_stopping = 0;
+  m_charge_startkwh = 0;
   m_soc_from_energy = false;
   m_soc_bms = 0;
   m_bms_lastmux = -1;
@@ -75,9 +107,27 @@ OvmsVehicleTeslaModelSX::OvmsVehicleTeslaModelSX()
   m_tpms_pos = 0;
 #endif // #ifdef CONFIG_OVMS_COMP_TPMS
 
+#ifdef CONFIG_OVMS_COMP_POLLER
+  MyPollers.ClearFilters();
+  for (uint16_t id : can1_messages) MyPollers.AddFilter(1, id, id);
+  for (uint16_t id : can2_messages) MyPollers.AddFilter(2, id, id);
+#endif // #ifdef CONFIG_OVMS_COMP_POLLER
+
+#ifdef CONFIG_OVMS_COMP_MCP2515
+  // To see all messages on this bus (e.g. for a CAN log): can can2 setaccfilter
+  mcp2515_filter_config_t filter = {};
+  filter.mask[0].b.sid = 0x7ff;
+  filter.mask[1].b.sid = 0x7ff;
+  const int count = sizeof(can2_messages) / sizeof(can2_messages[0]);
+  static_assert(count <= 6, "The MCP2515 has six filters");
+  for (int k=0; k<6; k++) filter.filter[k].b.sid = can2_messages[(k < count) ? k : 0];
+  MyPeripherals->m_mcp2515_1->SetAcceptanceFilter(filter);
+#endif // #ifdef CONFIG_OVMS_COMP_MCP2515
+
   RegisterCanBus(1,CAN_MODE_ACTIVE,CAN_SPEED_500KBPS);  // Tesla Model S/X CAN3: Powertrain
   RegisterCanBus(2,CAN_MODE_ACTIVE,CAN_SPEED_500KBPS);  // Tesla Model S/X CAN6: Chassis
-  RegisterCanBus(3,CAN_MODE_ACTIVE,CAN_SPEED_125KBPS);  // Tesla Model S/X CAN4: Body Fault-Tolerant (OVT1 cable)
+  // Tesla Model S/X CAN4: Body Fault-Tolerant (OVT1 cable) is on bus 3, at 125kbps. We don't
+  // use any of its messages, so leave it off. To look at it: can can3 start listen 125000
 
   // Start with the largest pack; IncomingBms() reduces this to suit the car
   BmsSetCellArrangementVoltage(96, 6);
@@ -93,6 +143,9 @@ OvmsVehicleTeslaModelSX::OvmsVehicleTeslaModelSX()
 OvmsVehicleTeslaModelSX::~OvmsVehicleTeslaModelSX()
   {
   ESP_LOGI(TAG, "Shutdown Tesla Model S and X vehicle module");
+#ifdef CONFIG_OVMS_COMP_POLLER
+  MyPollers.ClearFilters();
+#endif // #ifdef CONFIG_OVMS_COMP_POLLER
   StandardMetrics.ms_v_tpms_temp->SetAutoStale(SM_STALE_HIGH);
   StandardMetrics.ms_v_tpms_pressure->SetAutoStale(SM_STALE_HIGH);
   MyCommandApp.UnregisterCommand("xts");
@@ -108,12 +161,134 @@ void OvmsVehicleTeslaModelSX::Ticker1(uint32_t ticker)
     // Car has gone to sleep
     ESP_LOGI(TAG,"Car has gone to sleep (CAN bus timeout)");
     StandardMetrics.ms_v_env_awake->SetValue(false);
+    StandardMetrics.ms_v_env_on->SetValue(false);
+    StandardMetrics.ms_v_env_footbrake->SetValue(0);
     StandardMetrics.ms_v_env_hvac->SetValue(false);
     StandardMetrics.ms_v_env_cabinfan->SetValue(0);
     StandardMetrics.ms_v_env_charging12v->SetValue(false);
     StandardMetrics.ms_v_charge_12v_current->SetValue(0);
     StandardMetrics.ms_v_charge_12v_power->SetValue(0);
+    for (int k=0; k<3; k++)
+      {
+      m_ac_voltage[k] = 0;
+      m_ac_current[k] = 0;
+      }
+    m_ac_limit = 0;
+    m_charge_minutes = -1;
     }
+
+  UpdateCharging();
+
+  // The car is often awake while parked, so only count time in gear towards the idle alert
+  if (!StandardMetrics.ms_v_env_on->AsBool() || StandardMetrics.ms_v_env_on->IsStale())
+    {
+    m_idle_ticker = 15 * 60;
+    }
+  }
+
+// Charging, from the messages of the three chargers (one per phase), called once a second.
+void OvmsVehicleTeslaModelSX::UpdateCharging()
+  {
+  if (!m_charger_seen) return;
+
+  // The car has a time remaining whenever a cable is connected
+  bool connected = (m_charge_minutes >= 0);
+  StandardMetrics.ms_v_charge_pilot->SetValue(connected);
+  StandardMetrics.ms_v_door_chargeport->SetValue(connected);
+
+  // The limit includes the energy buffer, which the car doesn't show
+  float limit = 0;
+  if ((m_charge_limit > 0)&&(m_buffer > 0))
+    {
+    limit = roundf((m_charge_limit - m_buffer) * 100 / (100 - m_buffer));
+    StandardMetrics.ms_v_charge_limit_soc->SetValue(limit);
+    }
+
+  float voltage = 0, current = 0, power = 0;
+  int phases = 0;
+  for (int k=0; k<3; k++)
+    {
+    if (m_ac_voltage[k] == 0) continue;
+    phases++;
+    voltage += m_ac_voltage[k];
+    current += m_ac_current[k];
+    power += m_ac_voltage[k] * m_ac_current[k] / 1000;
+    }
+
+  // Before it starts, the car briefly tests each charger. The current limit stays below 2A
+  // until that is done, so use that rather than the current.
+  bool ac = (phases > 0)&&(m_ac_limit >= 2);
+  // DC charging doesn't use the chargers (battery current is negative when charging)
+  bool dc = (phases == 0)&&(connected)&&(!StandardMetrics.ms_v_env_on->AsBool())
+    &&(StandardMetrics.ms_v_bat_current->AsFloat() < -5);
+
+  if (ac || dc)
+    {
+    if (ac)
+      {
+      voltage /= phases;
+      current /= phases;
+      }
+    else
+      {
+      voltage = StandardMetrics.ms_v_bat_voltage->AsFloat();
+      current = -StandardMetrics.ms_v_bat_current->AsFloat();
+      power = voltage * current / 1000;
+      }
+    float charged = StandardMetrics.ms_v_bat_energy_recd_total->AsFloat();
+    if (!StandardMetrics.ms_v_charge_inprogress->AsBool() || (m_charge_startkwh == 0))
+      m_charge_startkwh = charged;
+    m_charge_stopping = TS_CHARGE_STOP_DELAY;
+
+    StandardMetrics.ms_v_charge_voltage->SetValue(voltage);
+    StandardMetrics.ms_v_charge_current->SetValue(current);
+    StandardMetrics.ms_v_charge_power->SetValue(power);
+    StandardMetrics.ms_v_charge_climit->SetValue(ac ? m_ac_limit : 0);
+    StandardMetrics.ms_v_charge_kwh->SetValue(charged - m_charge_startkwh);
+    // The time is to the charge limit
+    StandardMetrics.ms_v_charge_duration_soc->SetValue(connected ? m_charge_minutes : 0);
+    StandardMetrics.ms_v_charge_duration_full->SetValue((connected && (limit >= 100)) ? m_charge_minutes : 0);
+    StandardMetrics.ms_v_charge_mode->SetValue("standard");
+    StandardMetrics.ms_v_charge_substate->SetValue("onrequest");
+    StandardMetrics.ms_v_charge_state->SetValue("charging");
+    StandardMetrics.ms_v_charge_inprogress->SetValue(true);
+    return;
+    }
+
+  StandardMetrics.ms_v_charge_voltage->SetValue(0);
+  StandardMetrics.ms_v_charge_current->SetValue(0);
+  StandardMetrics.ms_v_charge_power->SetValue(0);
+  StandardMetrics.ms_v_charge_climit->SetValue(0);
+  StandardMetrics.ms_v_charge_duration_soc->SetValue(0);
+  StandardMetrics.ms_v_charge_duration_full->SetValue(0);
+
+  // Ignore short gaps
+  if ((m_charge_stopping > 0)&&(--m_charge_stopping > 0)) return;
+
+  if (StandardMetrics.ms_v_charge_inprogress->AsBool())
+    {
+    if ((limit > 0)&&(StandardMetrics.ms_v_bat_soc->AsFloat() >= limit - 1))
+      {
+      StandardMetrics.ms_v_charge_substate->SetValue("onrequest");
+      StandardMetrics.ms_v_charge_state->SetValue("done");
+      }
+    else
+      {
+      // We can't tell why it stopped. But the cable can only be removed on request.
+      StandardMetrics.ms_v_charge_substate->SetValue(connected ? "interrupted" : "onrequest");
+      StandardMetrics.ms_v_charge_state->SetValue("stopped");
+      }
+    }
+  StandardMetrics.ms_v_charge_inprogress->SetValue(false);
+  }
+
+// Sending this message on the powertrain bus wakes the car. It is not known to be used
+// for anything else. Tested on a 2016 Model X.
+OvmsVehicle::vehicle_command_t OvmsVehicleTeslaModelSX::CommandWakeup()
+  {
+  uint8_t data = 0;
+  esp_err_t result = m_can1->WriteStandard(0x55f, 1, &data);
+  return ((result == ESP_OK)||(result == ESP_QUEUED)) ? Success : Fail;
   }
 
 void OvmsVehicleTeslaModelSX::CanActivity()
@@ -161,6 +336,7 @@ void OvmsVehicleTeslaModelSX::IncomingEnergy(const uint8_t* d)
   if (soc < 0) soc = 0;
   if (soc > 100) soc = 100;
   m_soc_from_energy = true;
+  m_buffer = buffer * 100 / full;
   StandardMetrics.ms_v_bat_soc->SetValue(soc);
   StandardMetrics.ms_v_bat_capacity->SetValue(full - buffer);
   }
@@ -288,33 +464,32 @@ void OvmsVehicleTeslaModelSX::IncomingFrameCan1(CAN_frame_t* p_frame)
         }
       break;
       }
-    case 0x116: // Gear selector
+    case 0x116: // Gear selector (12V charging comes from 0x210: setting it here too makes it flip constantly)
       {
+      // Brake pedal (the gear is 7 when this message has no data yet)
+      if ((d[1]&0x70) != 0x70)
+        StandardMetrics.ms_v_env_footbrake->SetValue((d[1] & 0x80) ? 100 : 0);
       switch ((d[1]&0x70)>>4)
         {
         case 1: // Park
           StandardMetrics.ms_v_env_gear->SetValue(0);
           StandardMetrics.ms_v_env_on->SetValue(false);
           StandardMetrics.ms_v_env_handbrake->SetValue(true);
-          StandardMetrics.ms_v_env_charging12v->SetValue(false);
           break;
         case 2: // Reverse
           StandardMetrics.ms_v_env_gear->SetValue(-1);
           StandardMetrics.ms_v_env_on->SetValue(true);
           StandardMetrics.ms_v_env_handbrake->SetValue(false);
-          StandardMetrics.ms_v_env_charging12v->SetValue(true);
           break;
         case 3: // Neutral
           StandardMetrics.ms_v_env_gear->SetValue(0);
           StandardMetrics.ms_v_env_on->SetValue(false);
           StandardMetrics.ms_v_env_handbrake->SetValue(false);
-          StandardMetrics.ms_v_env_charging12v->SetValue(true);
           break;
         case 4: // Drive
           StandardMetrics.ms_v_env_gear->SetValue(1);
           StandardMetrics.ms_v_env_on->SetValue(true);
           StandardMetrics.ms_v_env_handbrake->SetValue(false);
-          StandardMetrics.ms_v_env_charging12v->SetValue(true);
           break;
         default:
           break;
@@ -360,6 +535,33 @@ void OvmsVehicleTeslaModelSX::IncomingFrameCan1(CAN_frame_t* p_frame)
         StandardMetrics.ms_v_env_cabintemp->SetValue((float)((((int)d[5]&0x07)<<8) + d[4])/10 - 40);
       break;
       }
+    case 0x207: // Chargers: AC voltage and current
+    case 0x209:
+    case 0x20b:
+      {
+      int k = (p_frame->MsgID - 0x207) / 2;
+      m_ac_voltage[k] = d[1];
+      m_ac_current[k] = (float)((((int)d[6]&0x01)<<8) + d[5]) / 30;
+      m_charger_seen = true;
+      break;
+      }
+    case 0x237: // Charger current limit
+      {
+      m_ac_limit = (float)d[3] / 15;
+      break;
+      }
+    case 0x2c8: // Charge limit (raw SOC, including the energy buffer)
+      {
+      int limit = (((int)d[2]&0x03)<<8) + d[1];
+      m_charge_limit = (limit <= 1000) ? (float)limit / 10 : 0;
+      break;
+      }
+    case 0x3a2: // Charge time remaining (0xfff when no cable is connected)
+      {
+      int minutes = (((int)d[1]&0x0f)<<8) + d[0];
+      m_charge_minutes = (minutes == 0xfff) ? -1 : minutes;
+      break;
+      }
     case 0x222: // Charging related
       {
       m_charge_w = uint16_t(d[1]<<8)+d[0];
@@ -370,8 +572,9 @@ void OvmsVehicleTeslaModelSX::IncomingFrameCan1(CAN_frame_t* p_frame)
       StandardMetrics.ms_v_pos_speed->SetValue( (float)((((int)d[3]&0x0f)<<8) + (int)d[2])/10, (d[3]&0x80)?Kph:Mph );
       break;
       }
-    case 0x28C: // Charging related
+    case 0x28C: // Charging related (not sent by newer firmware, see UpdateCharging)
       {
+      if (m_charger_seen) break;
       float charge_v = (float)(uint16_t(d[1]<<8) + d[0])/256;
       if ((charge_v != 0)&&(m_charge_w != 0))
         { // Charging
@@ -417,6 +620,13 @@ void OvmsVehicleTeslaModelSX::IncomingFrameCan1(CAN_frame_t* p_frame)
       StandardMetrics.ms_v_mot_temp->SetValue((int)d[2]-40);
       break;
       }
+    case 0x33a: // Ambient temperature (0xff is not available)
+      {
+      // As shown by the car. 0x208 on CAN6 has the sensor itself, which reads high when parked.
+      if (d[4] != 0xff)
+        StandardMetrics.ms_v_env_temp->SetValue((float)d[4] / 2 - 40);
+      break;
+      }
     case 0x338: // MCU_range
       {
       StandardMetrics.ms_v_bat_range_est->SetValue(((uint32_t)d[3]<<8)+d[2],Miles);
@@ -453,7 +663,7 @@ void OvmsVehicleTeslaModelSX::IncomingFrameCan1(CAN_frame_t* p_frame)
         StandardMetrics.ms_v_vin->SetValue(m_vin);
       break;
       }
-    case 0x5d8: // Odometer (same as 0x562 BMS odometer: reads 37km more than the app on one car)
+    case 0x5d8: // Odometer (same as 0x562, and matches the dashboard)
       {
       StandardMetrics.ms_v_pos_odometer->SetValue((float)(((uint32_t)d[3]<<24)
                                                 + ((uint32_t)d[2]<<16)
@@ -482,10 +692,6 @@ void OvmsVehicleTeslaModelSX::IncomingFrameCan2(CAN_frame_t* p_frame)
 
   switch (p_frame->MsgID)
     {
-    case 0x208: // Ambient temperature (0xff is not available)
-      if (d[1] != 0xff)
-        StandardMetrics.ms_v_env_temp->SetValue((float)d[1] / 2 - 40);
-      break;
     case 0x2f8: // MCU GPS speed/heading
       StandardMetrics.ms_v_pos_gpshdop->SetValue((float)d[0] / 10);
       StandardMetrics.ms_v_pos_direction->SetValue((float)(((uint32_t)d[2]<<8)+d[1])/128.0);
