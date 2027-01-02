@@ -55,6 +55,12 @@
 // consecutive Ticker1 ticks with no incoming frames, the bus is treated as offline
 // and we suppress OCU keepalive transmission to avoid accumulating TX errors.
 #define VWEGOLF_BUS_TIMEOUT_SECS 10
+// Anti-theft alarm (AlarmTicker): v.e.alarm goes on when both alarm signals have been on for ON_MS, and off when
+// the alarm flashing has been off for OFF_MS (or at once when the alarm is no longer set). Neither signal is enough
+// alone: "set" is also on while the alarm is only armed. The ignition switched on with the alarm set gives both
+// signals for a moment (31 ms seen) until the car has accepted the key, and the flashing for up to 1 s.
+#define VWEGOLF_ALARM_ON_MS 1000
+#define VWEGOLF_ALARM_OFF_MS 2000
 
 // Car-state model: CHARGING and ON (the states that allow diagnostic polling) are entered only after
 // their evidence has held this long. Leaving them, and every other change, happens at once.
@@ -319,6 +325,18 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     // D1 = 1, D2 = 2, D3 = 3, B = 4. -1 = N/A (not in gear D or B).
     OvmsMetricInt* m_recup_level = nullptr;
 
+    // Range with a full battery (0x5F5), in miles if the car's display uses miles (0x5F7).
+    void UpdateRangeFull();
+    void UpdateRangeIdeal();
+    uint16_t m_range_full_raw = 0;  // 0 = not received yet
+    bool m_range_miles = false;
+
+    // Blower, air recirculation and air direction, from the Climatronic (BAP device 0x01)
+    void IncomingClimaStatus(const CAN_frame_t* p_frame);
+
+    // Next inspection, from the service interval display (BAP device 0x12)
+    void IncomingServiceStatus(const CAN_frame_t* p_frame);
+
     // Body signals (comfort bus): window positions, per-door locks, side lights.
     // The door / window frames are driver / passenger based; m_rhd (from 0x32A) maps them to left /
     // right, as the OEM OCU does. Array index: 0 fl, 1 fr, 2 rl, 3 rr.
@@ -327,12 +345,22 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     OvmsMetricInt*  m_window[4] = {};            // xvg.v.d.window.*: % open, 0 = closed, -1 = not seen
     OvmsMetricBool* m_door_lock[4] = {};         // xvg.v.d.lock.*: door locked
     int8_t m_lock_mode = -1;                     // 0x583 d[7]: 1 locked, 0 unlocked, -1 not seen yet
+    // Anti-theft alarm from 0x583: 1 armed or locked from outside, 0 not armed, -1 not seen yet or not known.
+    volatile int8_t m_alarm_armed = -1;
     // v.e.locked = locking mode locked and every door locked (see UpdateLocked in the .cpp).
     void UpdateLocked();
-    OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: light switch on side lights
+    OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: side lights (also on with the low beam)
     // Metric index for a driver / passenger based signal. seat: 0 driver, 1 passenger, 2 rear driver
     // side, 3 rear passenger side. LHD: the same; RHD: left and right swapped.
     uint8_t SideIndex(uint8_t seat) const { return m_rhd ? (uint8_t)(seat ^ 1) : seat; }
+
+    // Anti-theft alarm gone off (v.e.alarm). AlarmSignals stores what the car reports (CAN task; AlarmTicker clears it
+    // while KCAN is silent), AlarmTicker sets the metric from it (Ticker1).
+    void AlarmSignals(bool flashing, bool set);
+    void AlarmTicker(bool bus_alive);
+    volatile bool m_alarm_flashing = false;  // 0x366 d[1] bit 7: lights flash for the alarm
+    volatile bool m_alarm_set = false;       // 0x583 d[3] bit 7: alarm armed or gone off
+    volatile uint32_t m_alarm_change_ms = 0;  // when "both on" changed; written before them, read after them
 
     // `xvg charge profile list` handler: fetch the car's charge profiles (charge locations) via the
     // BatteryControl controller and print them to the writer. Blocks (bounded) while the BCU is woken
@@ -356,9 +384,10 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
 
     // ---- OBD diagnostics on can1 (vehicle_vwegolf_obd.cpp) ----
     // can1 is the ESP32's own controller. It is started (ACTIVE) only while it is wanted: obd.enable, no
-    // pause, car CHARGING or a read session (ObdReadAllowsCan1). A stopped can1 keeps its old error flags, and the
-    // esp32can bus-off check would then restart it from them: every stop is followed by ClearStatus(), and ObdTicker1
-    // clears flags again if they show up while can1 is off.
+    // pause, not kept off for the anti-theft alarm (ObdAlarmReason), car CHARGING or a read session
+    // (ObdReadAllowsCan1). A stopped can1 keeps its old error flags, and the esp32can bus-off check would then restart
+    // it from them: every stop is followed by ClearStatus(), and ObdTicker1 clears flags again if they show up while
+    // can1 is off.
     enum ObdCan1 : uint8_t {
         OBD_CAN1_OFF,       // not started by this code (stopped, or never started)
         OBD_CAN1_SETTLING,  // started, waiting VWEGOLF_OBD_SETTLE_MS and a gateway frame
@@ -372,7 +401,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     };
     void ObdInit(OvmsCommand* cmd_xvg);  // metric + commands (constructor)
     void ObdShutdown();                  // destructor: stop can1 if this code started it
-    void ObdConfigChanged();             // reads xvg obd.enable (ObdInit, ConfigChanged)
+    void ObdConfigChanged();             // reads xvg obd.enable, obd.enable.alarm_armed (ObdInit, ConfigChanged)
     void ObdGateTicker(canbus* bus);     // send gate: poll list install / removal (PollerStateTicker)
     // This code started can1 and still runs it (and only then stops it).
     bool ObdOwned() const { return m_obd_can1 != OBD_CAN1_OFF; }
@@ -385,6 +414,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     void ObdSyncPollState();             // resend a poll state change the poller did not get (Ticker1)
     // Send gate: nullptr = open, else why it is closed. Read in the poller task.
     const char* ObdGateClosedReason(uint32_t now) const;
+    // xvg obd.enable.alarm_armed = no: why can1 stays off for the anti-theft alarm, nullptr = it may run.
+    const char* ObdAlarmReason() const;
+    const char* ObdOffReason() const;    // why can1 is not wanted (setting, alarm, pause, car state), nullptr = wanted
     bool ObdForeignActive(uint32_t now) const;
     void ObdCommandStatus(OvmsWriter* writer);
     void ObdCommandPause(OvmsWriter* writer);
@@ -439,7 +471,8 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     ChargeEnergy m_charge_grid;           // v.c.kwh.grid
     ChargeEnergy m_charge_batt;           // v.c.kwh
     double m_charge_total_base = 0;       // v.c.kwh.grid.total at the session start
-    bool m_charge_grid_known = false;     // a mains reading in this session (else v.c.kwh.grid stays undefined)
+    bool m_charge_grid_known = false;     // mains sum of this session valid (else v.c.kwh.grid stays undefined)
+    bool m_charge_grid_partial = false;   // it misses the time with the alarm armed: not valid until the next charge
     bool m_charge_frame_seen = false;     // a 0x594 frame was decoded since the module started
     bool m_charge_energy_new = false;     // the next charge starts the sums at zero (car seen not charging)
     bool m_charge_energy_loaded = false;  // sums valid (else taken over from the metrics after a restart)
@@ -710,6 +743,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     char m_parked_error[64] = "";       // why the last 74BE was not used, empty after a usable one
 
     bool m_obd_enabled = false;                    // config xvg obd.enable
+    bool m_obd_alarm_armed_ok = true;              // config xvg obd.enable.alarm_armed: also while the alarm is armed
     bool m_obd_ticker_busy = false;                // PollerStateTicker running (atomic access only)
     volatile uint8_t m_obd_can1 = OBD_CAN1_OFF;    // ObdCan1
     volatile uint8_t m_obd_pause = OBD_PAUSE_NONE;  // ObdPause

@@ -31,6 +31,11 @@ static CAN_frame_t make_frame(uint32_t id, std::initializer_list<uint8_t> bytes)
     return f;
 }
 
+static void feed_kcan(OvmsVehicleVWeGolf* v, uint32_t id, std::initializer_list<uint8_t> bytes) {
+    auto f = make_frame(id, bytes);
+    v->IncomingFrameCan3(&f);
+}
+
 static bool near(float a, float b, float tol = 0.01f) {
     return std::fabs(a - b) < tol;
 }
@@ -857,6 +862,208 @@ void test_sentinel_filters() {
               "0x5EA cabin_temp not overwritten by 0x3FF sentinel");
         delete v;
     }
+
+    // 0x5F5 ranges — first frame after a wake (recorded): 0x7FE in both ranges (decodes to 2046 km)
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_bat_range_est->SetValue(134.0f);
+        StandardMetrics.ms_v_bat_range_full->SetValue(188.0f);
+        auto f = make_frame(0x5F5, {0xFE, 0x07, 0xF8, 0xDF, 0xFF, 0xFF, 0xC7, 0xFF});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_bat_range_est->AsFloat(), 134.0f),
+              "0x5F5 range_est not overwritten by 0x7FE placeholder");
+        CHECK(near(StandardMetrics.ms_v_bat_range_full->AsFloat(), 188.0f),
+              "0x5F5 range_full not overwritten by 0x7FE placeholder");
+        delete v;
+    }
+}
+
+// Ranges: 0x5F5 (range now, range with a full battery), 0x5F7 (display unit) and the SOC. Recorded frames.
+void test_range() {
+    printf("\ntest_range\n");
+    auto* v = make_vehicle();
+    auto feed = [v](uint32_t id, std::initializer_list<uint8_t> bytes) { feed_kcan(v, id, bytes); };
+    auto est   = [] { return StandardMetrics.ms_v_bat_range_est->AsFloat(); };
+    auto full  = [] { return StandardMetrics.ms_v_bat_range_full->AsFloat(); };
+    auto ideal = [] { return StandardMetrics.ms_v_bat_range_ideal->AsFloat(); };
+
+    feed(0x5F7, {0x80, 0x42, 0x14, 0xa2, 0xff, 0xfd, 0xe7, 0xff});
+    CHECK(!StandardMetrics.ms_v_bat_range_full->IsDefined(), "0x5F7 before the first 0x5F5 -> no full range");
+    feed(0x5F5, {0xbc, 0x00, 0x90, 0xc0, 0x10, 0x97, 0xc8, 0x10});
+    CHECK(near(est(), 134) && near(full(), 188), "0x5F5 -> 134 km now, 188 km with a full battery");
+    CHECK(!StandardMetrics.ms_v_bat_range_ideal->IsDefined(), "SOC not known yet -> no ideal range");
+    feed(0x131, {0x00, 0x00, 0x00, 0x8f, 0x00, 0x00, 0xd0, 0xff});
+    CHECK(near(ideal(), 134.42f), "SOC 71.5 % -> ideal range 134.4 km");
+
+    // Display changed to miles: only the full range changes the unit, 0x5F7 follows 0.1 s after 0x5F5.
+    feed(0x5F5, {0xbe, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    CHECK(near(est(), 139) && near(full(), 190), "0x5F5 in km -> 139 km now, 190 km full");
+    feed(0x5F5, {0x76, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    feed(0x5F7, {0x40, 0x2b, 0x58, 0xa1, 0xff, 0xfd, 0xe7, 0xff});
+    CHECK(near(est(), 139) && near(full(), 189.9f, 0.1f), "display in miles -> still 139 km now, 118 mi = 189.9 km full");
+    CHECK(near(ideal(), 135.78f, 0.1f), "display in miles -> ideal range from the converted value");
+
+    // First frame after a wake: placeholder, its unit bit (0) says nothing.
+    feed(0x5F7, {0x00, 0xff, 0xfb, 0xdf, 0xff, 0xfe, 0xe7, 0xff});
+    feed(0x5F5, {0x76, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    CHECK(near(full(), 189.9f, 0.1f), "0x5F7 placeholder -> unit kept");
+    feed(0x5F5, {0xbe, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    feed(0x5F7, {0x80, 0x45, 0x2c, 0xa2, 0xff, 0xfd, 0xe7, 0xff});
+    CHECK(near(full(), 190), "display back to km -> 190 km");
+
+    delete v;
+}
+
+// DC-DC converter, 0x3B1. Recorded frames.
+void test_dcdc_0x3B1() {
+    printf("\ntest_dcdc_0x3B1\n");
+    auto* v = make_vehicle();
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x3B1, bytes); };
+    auto tick = [v]() { static_cast<OvmsVehicle*>(v)->Ticker1(1); };
+    auto volts = [] { return StandardMetrics.ms_v_charge_12v_voltage->AsFloat(); };
+    auto amps  = [] { return StandardMetrics.ms_v_charge_12v_current->AsFloat(); };
+    auto watts = [] { return StandardMetrics.ms_v_charge_12v_power->AsFloat(); };
+
+    // After a wake: placeholder voltage in three frames, placeholder current only in the first.
+    feed({0x00, 0xe0, 0xbf, 0xff, 0xfe, 0x84, 0xff, 0xfe});
+    feed({0x00, 0xf0, 0xdf, 0x7f, 0xfe, 0x84, 0xff, 0x00});
+    feed({0x00, 0xf0, 0xdf, 0x7f, 0xfe, 0x84, 0x7f, 0x00});
+    CHECK(!StandardMetrics.ms_v_charge_12v_voltage->IsDefined() &&
+          !StandardMetrics.ms_v_charge_12v_current->IsDefined(), "placeholders after a wake -> no values");
+    feed({0x00, 0xf0, 0xdf, 0x7f, 0x7b, 0x84, 0x7f, 0x00});
+    CHECK(near(volts(), 12.3f) && near(amps(), 0) && near(watts(), 0), "converter off -> 12.3 V, 0 A");
+    feed({0x41, 0xf5, 0xa0, 0xb6, 0x84, 0x20, 0x80, 0x10});
+    CHECK(near(volts(), 13.2f) && near(amps(), 16) && near(watts(), 211.2f, 0.1f), "ignition on -> 13.2 V, 16 A, 211 W");
+
+    // KCAN goes to sleep during a charge: last values kept. Charge over, KCAN still asleep: no current.
+    StandardMetrics.ms_v_charge_inprogress->SetValue(true);
+    for (int i = 0; i < 30; i++) tick();
+    CHECK(near(amps(), 16) && near(watts(), 211.2f, 0.1f), "KCAN asleep during a charge -> last values kept");
+    StandardMetrics.ms_v_charge_inprogress->SetValue(false);
+    tick();
+    CHECK(near(amps(), 0) && near(watts(), 0) && near(volts(), 13.2f), "charge over, KCAN asleep -> 0 A, 0 W");
+    const int writes = g_metrics.write_count("ms_v_charge_12v_current");
+    tick();
+    CHECK(g_metrics.write_count("ms_v_charge_12v_current") == writes, "KCAN asleep, already 0 A -> not set again");
+
+    // KCAN awake without a charge: the value of the car counts.
+    feed({0x41, 0xf5, 0xa0, 0xb6, 0x84, 0x20, 0x80, 0x10});
+    tick();
+    CHECK(near(amps(), 16), "KCAN awake -> value of the car kept");
+
+    delete v;
+}
+
+// Blower, air recirculation and air direction, BAP device 0x01 on 0x17330110. Recorded frames.
+void test_clima_bap() {
+    printf("\ntest_clima_bap\n");
+    auto* v = make_vehicle();
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x17330110, bytes); };
+    auto fan    = [] { return StandardMetrics.ms_v_env_cabinfan->AsInt(); };
+    auto intake = [] { return StandardMetrics.ms_v_env_cabinintake->AsString(); };
+    auto vent   = [] { return StandardMetrics.ms_v_env_cabinvent->AsString(); };
+
+    static const int percent[8] = {0, 14, 29, 43, 57, 71, 86, 100};
+    bool steps = true;
+    for (uint8_t step = 0; step <= 7; step++) {
+        feed({0x40, 0x5c, step});
+        steps = steps && fan() == percent[step];
+    }
+    CHECK(steps, "blower step 0-7 -> 0, 14, 29, 43, 57, 71, 86, 100 %");
+    feed({0x40, 0x5c, 0x08});
+    feed({0x10, 0x5c});
+    CHECK(fan() == 100, "step out of range / not a status -> value kept");
+    feed({0x30, 0x5c, 0x00});
+    CHECK(fan() == 0, "heartbeat, blower off -> 0 %");
+
+    feed({0x40, 0x50, 0x01});
+    CHECK(intake() == "recirc", "recirculation on -> recirc");
+    feed({0x30, 0x50, 0x00});
+    CHECK(intake() == "fresh", "recirculation off -> fresh");
+
+    auto dir = [&](uint8_t screen, uint8_t face, uint8_t feet, uint8_t flags) {
+        feed({0x40, 0x5e, screen, face, feet, flags, 0x00});
+        return vent();
+    };
+    CHECK(dir(0x0c, 0, 0, 0) == "screen" && dir(0, 0x0c, 0, 0) == "face" && dir(0, 0, 0x0c, 0) == "feet",
+          "one direction");
+    CHECK(dir(0, 0x0c, 0x0c, 0) == "face,feet" && dir(0x0c, 0, 0x0c, 0) == "screen,feet" &&
+          dir(0x0c, 0x0c, 0x0c, 0) == "screen,face,feet", "more than one direction");
+    CHECK(dir(0, 0, 0, 0x03) == "auto" && dir(0, 0, 0, 0x01) == "auto", "controlled by the car -> auto");
+    CHECK(dir(0, 0x0c, 0x0c, 0x01) == "face,feet", "automatic flag along with a direction -> the direction");
+
+    delete v;
+}
+
+// Low beam and side lights, 0x3D5. Recorded frames.
+void test_headlights_0x3D5() {
+    printf("\ntest_headlights_0x3D5\n");
+    auto* v = make_vehicle();
+    auto low  = [] { return StandardMetrics.ms_v_env_headlights->AsBool(); };
+    auto side = [] { return num("xvg.v.e.sidelights") != 0; };
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x3D5, bytes); };
+    feed({0x12, 0x08, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00});
+    CHECK(!low() && !side(), "daytime lights -> low beam off, side lights off");
+    feed({0x92, 0x40, 0x40, 0x00, 0x04, 0x00, 0x00, 0x00});
+    CHECK(!low() && side(), "side lights -> low beam off");
+    feed({0x21, 0xc8, 0x40, 0x00, 0x04, 0x00, 0x00, 0x00});
+    CHECK(low() && side(), "low beam -> on, side lights on too");
+    feed({0xd5, 0xc5, 0x40, 0x00, 0x06, 0x00, 0x00, 0x00});
+    CHECK(low(), "high beam -> low beam on");
+    delete v;
+}
+
+// Next inspection, BAP device 0x12 on 0x17331210. Recorded frames, except the overdue and the "no data" ones.
+void test_service_bap() {
+    printf("\ntest_service_bap\n");
+    auto* v = make_vehicle();
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x17331210, bytes); };
+    auto km = [] { return StandardMetrics.ms_v_env_service_range->AsInt(); };
+    auto due = [](const char* date) {
+        const time_t t = (time_t)StandardMetrics.ms_v_env_service_time->AsValue();
+        struct tm tm;
+        localtime_r(&t, &tm);
+        char buf[20];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm);
+        return std::string(buf) == std::string(date) + " 12:00";
+    };
+    auto new_year = [](int hour) {  // 2027-01-01, local time
+        struct tm tm = {};
+        tm.tm_year = 2027 - 1900; tm.tm_mday = 1; tm.tm_hour = hour; tm.tm_isdst = -1;
+        return mktime(&tm);
+    };
+
+    feed({0x34, 0x92, 0x00, 0xbd, 0x00});
+    feed({0x34, 0x92, 0x10, 0xbd, 0x00});
+    feed({0x34, 0x92, 0x20, 0xff, 0xff});
+    feed({0x34, 0x92, 0x20});
+    feed({0x14, 0x92, 0x20, 0xbd, 0x00});
+    CHECK(!StandardMetrics.ms_v_env_service_range->IsDefined(),
+          "distance undefined / not calculated / out of range / too short / not a status -> no value");
+    feed({0x34, 0x92, 0x20, 0xbd, 0x00});
+    CHECK(km() == 18900, "inspection in 18900 km");
+    feed({0x44, 0x92, 0x21, 0x75, 0x00});
+    CHECK(km() >= 18828 && km() <= 18830, "display in miles: 11700 mi = 18829 km");
+    feed({0x34, 0x92, 0x30, 0x0c, 0x00});
+    CHECK(km() == -1200, "overdue by 1200 km -> negative");
+
+    const time_t before = vwegolf_test_wall_time;
+    vwegolf_test_wall_time = 1000;
+    feed({0x34, 0x93, 0x02, 0xad, 0x02});
+    CHECK(!StandardMetrics.ms_v_env_service_time->IsDefined(), "clock not set -> no date");
+    vwegolf_test_wall_time = new_year(0);
+    feed({0x34, 0x93, 0x02, 0xad, 0x02});
+    CHECK(due("2028-11-16"), "685 days from 2027-01-01 -> 2028-11-16 12:00");
+    vwegolf_test_wall_time = new_year(23);
+    feed({0x34, 0x93, 0x02, 0xad, 0x02});
+    CHECK(due("2028-11-16"), "same date at the end of the day");
+    feed({0x34, 0x93, 0x01, 0x00, 0x00});
+    CHECK(due("2028-11-16"), "not calculated -> date kept");
+    feed({0x34, 0x93, 0x03, 0x05, 0x00});
+    CHECK(due("2026-12-27"), "overdue by 5 days -> date in the past");
+    vwegolf_test_wall_time = before;
+
+    delete v;
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,6 +1392,178 @@ void test_fcan_filter_reapplied() {
     CHECK(MyEvents.SignalEvent("power.can2.on") == 0, "vehicle stopped: no longer subscribed");
 }
 
+// v.e.alarm: 0x366 d[1] bit 7 (alarm flashing) and 0x583 d[3] bit 7 (alarm armed or gone off), both for
+// VWEGOLF_ALARM_ON_MS. The simulation runs in 10 ms steps, sends the frames as the car does (at once on a change, then
+// 0x366 every 50 ms while flashing or every second, 0x583 every 200 ms) and Ticker1 every second, `phase` ms after the
+// start: the result must not depend on where the ticks fall.
+struct AlarmSim {
+    OvmsVehicleVWeGolf* v = make_vehicle();
+    uint32_t start_ms = g_tick_count, now = 0, phase;
+    uint8_t why = 0, why2 = 0;  // 0x366 d[1], d[2]
+    bool set = false;           // 0x583 d[3] bit 7
+    bool awake = true;
+    bool ticks = true;          // false: Ticker1 is held up
+    int changes = 0;            // v.e.alarm changes = alerts
+    uint32_t changed_at = 0;
+
+    explicit AlarmSim(uint32_t tick_phase = 0) : phase(tick_phase) {}
+    ~AlarmSim() {
+        delete v;
+        g_tick_count = start_ms;
+    }
+    bool on() const { return StandardMetrics.ms_v_env_alarm->AsBool(); }
+    void tick() {
+        const bool was = on();
+        static_cast<OvmsVehicle*>(v)->Ticker1(1);
+        if (on() != was) {
+            changes++;
+            changed_at = now;
+        }
+    }
+    void send366() {
+        const bool flashing = why || why2;
+        auto f = make_frame(0x366, {0x00, why, why2, (uint8_t)(flashing ? 0x3E : 0x20), 0x80, 0x03, 0x00, 0x00});
+        v->IncomingFrameCan3(&f);
+    }
+    void send583() {
+        auto f = make_frame(0x583, {0x00, 0x00, 0x0A, (uint8_t)(set ? 0x80 : 0x00), 0x00, 0x08, 0x57, 0x80});
+        v->IncomingFrameCan3(&f);
+    }
+    // Change the signals, then run for ms.
+    void run(uint32_t ms) {
+        if (awake) {
+            send583();
+            send366();
+        }
+        for (uint32_t end = now + ms; now < end;) {
+            now += 10;
+            g_tick_count = start_ms + now;  // mock: 1 tick = 1 ms
+            if (awake && now % 200 == 0) send583();
+            if (awake && now % ((why || why2) ? 50 : 1000) == 0) send366();
+            if (ticks && now % 1000 == phase) tick();
+        }
+    }
+    void signals(uint8_t w, bool s, uint32_t ms) {
+        why = w;
+        set = s;
+        run(ms);
+    }
+};
+
+void test_alarm() {
+    printf("\ntest_alarm\n");
+
+    // Alarm: on 1 to 2 s after both signals, one alert, steady over the flashing, off at the first tick after a disarm.
+    bool on_ok = true, steady_ok = true, off_ok = true;
+    // Ignition switched on with the alarm set: 0x366 for 800 ms, 0x583 clears after 31 ms (here 40, one step more).
+    bool ignition_ok = true;
+    for (uint32_t phase = 0; phase < 1000; phase += 10) {
+        {
+            AlarmSim s(phase);
+            s.signals(0x00, true, 3000);  // armed only
+            on_ok = on_ok && !s.on() && s.changes == 0;
+            const uint32_t t0 = s.now;
+            s.signals(0x80, true, 2000);
+            on_ok = on_ok && s.on() && s.changed_at - t0 >= 1000 && s.changed_at - t0 <= 2000;
+            s.run(40000);
+            steady_ok = steady_ok && s.on() && s.changes == 1;
+            const uint32_t t1 = s.now;
+            s.signals(0x80, false, 500);  // disarmed: the flashing goes on for a moment
+            s.signals(0x00, false, 3000);
+            off_ok = off_ok && !s.on() && s.changes == 2 && s.changed_at - t1 <= 1000;
+        }
+        {
+            AlarmSim s(phase);
+            s.signals(0x00, true, 3000);
+            s.signals(0x80, true, 40);
+            s.signals(0x80, false, 760);
+            s.signals(0x00, false, 3000);
+            ignition_ok = ignition_ok && !s.on() && s.changes == 0;
+        }
+    }
+    CHECK(on_ok, "Alarm: on 1-2 s after both signals, not while only armed");
+    CHECK(steady_ok, "Alarm: stays on, one alert only");
+    CHECK(off_ok, "Alarm: off at the next tick after the disarm");
+    CHECK(ignition_ok, "Ignition on with the alarm set: no alert");
+
+    {
+        AlarmSim s;
+        s.signals(0x80, false, 5000);
+        CHECK(s.changes == 0, "0x366 without the alarm set: no alert");
+    }
+    {
+        // Ticks held up, then two right after each other while both signals are on for a moment.
+        AlarmSim s;
+        s.signals(0x00, true, 3000);
+        s.ticks = false;
+        s.signals(0x80, true, 20);
+        s.tick();
+        s.tick();
+        s.tick();
+        CHECK(!s.on(), "Late ticks right after each other: no alert");
+    }
+    {
+        // Locking, unlocking, hazard lights, panic button: other bits of 0x366.
+        AlarmSim s;
+        s.signals(0x20, false, 1000);
+        s.signals(0x00, false, 30000);
+        s.signals(0x00, true, 5000);
+        s.signals(0x20, true, 5000);  // locked again while armed
+        s.signals(0x10, true, 5000);
+        s.why2 = 0x10;
+        s.signals(0x00, true, 5000);
+        s.why2 = 0x02;
+        s.signals(0x00, true, 5000);
+        CHECK(!s.on() && s.changes == 0, "Lock, unlock, hazard lights, panic button: no alert");
+    }
+    {
+        // Module start during an alarm. A short gap in the flashing does not end the alarm; a longer one does (alarm
+        // over, armed again).
+        AlarmSim s;
+        s.signals(0x80, true, 2000);
+        CHECK(s.on() && s.changes == 1, "Module start during an alarm: on");
+        s.run(28000);
+        s.signals(0x00, true, 1900);
+        s.signals(0x80, true, 30000);
+        CHECK(s.on() && s.changes == 1, "Gap of 1.9 s in the flashing: still one alarm");
+        const uint32_t t0 = s.now;
+        s.signals(0x00, true, 10000);
+        CHECK(!s.on() && s.changes == 2, "Alarm over, armed again: off");
+        CHECK(s.changed_at - t0 >= 2000 && s.changed_at - t0 <= 3000, "Off 2-3 s after the last flash");
+        s.signals(0x80, true, 3000);
+        CHECK(s.on() && s.changes == 3, "Next alarm: on again");
+    }
+    {
+        // KCAN silent during an alarm: off after the bus timeout. The old signals must not count at the next wake,
+        // whatever frame comes first.
+        AlarmSim s;
+        s.signals(0x80, true, 5000);
+        s.awake = false;
+        s.run(8000);
+        CHECK(s.on(), "KCAN silent for 8 s: still on");
+        s.run(4000);
+        CHECK(!s.on() && s.changes == 2, "KCAN asleep: off");
+        s.awake = true;
+        s.why = 0x00;
+        s.send583();
+        s.tick();
+        CHECK(!s.on(), "Wake with the alarm set: the old flashing does not count");
+        s.run(5000);
+        CHECK(!s.on() && s.changes == 2, "Awake, armed only: off");
+    }
+    {
+        // The alarm wakes KCAN: 0x583 comes first, 0x366 half a second later.
+        AlarmSim s;
+        s.awake = false;
+        s.run(20000);
+        CHECK(g_metrics.numbers.count("ms_v_env_alarm") == 1 && !s.on(), "Module start, KCAN asleep: v.e.alarm = no");
+        s.awake = true;
+        s.signals(0x00, true, 500);
+        s.signals(0x80, true, 2000);
+        CHECK(s.on() && s.changes == 1, "Alarm that wakes KCAN: on");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -1222,6 +1601,11 @@ int main() {
     test_gps_frames_stop();
     test_gps_modem();
     test_sentinel_filters();
+    test_range();
+    test_dcdc_0x3B1();
+    test_clima_bap();
+    test_headlights_0x3D5();
+    test_service_bap();
     test_charge_current_0x191();
     test_fcan_191_kcan_awake();
     test_charge_state_no_spurious_stop();
@@ -1229,6 +1613,7 @@ int main() {
     test_charge_port_0x594();
     test_parktime_0x6B7();
     test_fcan_filter_reapplied();
+    test_alarm();
     test_crtd_replay();
     test_bat_ctrl_all();
     test_bap_all();

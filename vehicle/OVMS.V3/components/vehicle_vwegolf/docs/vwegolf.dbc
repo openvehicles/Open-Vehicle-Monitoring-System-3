@@ -70,8 +70,12 @@ BO_ 1411 ZV_02: 8 BCM
  SG_ DoorRL : 26|1@1+ (1,0) [0|1] "" OVMS
  SG_ DoorRR : 27|1@1+ (1,0) [0|1] "" OVMS
  SG_ DoorTrunk : 28|1@1+ (1,0) [0|1] "" OVMS
+ SG_ AlarmSet : 31|1@1+ (1,0) [0|1] "" OVMS
  SG_ RearLockDriverSide : 50|1@1+ (1,0) [0|1] "" OVMS
  SG_ RearLockPassengerSide : 52|1@1+ (1,0) [0|1] "" OVMS
+
+BO_ 870 Blinkmodi_02: 8 BCM
+ SG_ AlarmFlashing : 15|1@1+ (1,0) [0|1] "" OVMS
 
 BO_ 976 TSG_FT_01: 8 DoorCtrl
  SG_ DoorLocked : 1|1@1+ (1,0) [0|1] "" OVMS
@@ -96,7 +100,12 @@ BO_ 975 TSG_HBFS_01: 8 DoorCtrl
  SG_ WindowPosValid : 39|1@1+ (1,0) [0|1] "" OVMS
 
 BO_ 981 Licht_Anf_01: 8 BCM
+ SG_ LowBeam : 15|1@1+ (1,0) [0|1] "" OVMS
  SG_ SideLights : 22|1@1+ (1,0) [0|1] "" OVMS
+
+BO_ 945 DC_Hybrid_01: 8 Powertrain
+ SG_ DcDcCurrent : 12|10@1+ (1,-511) [-511|512] "A" OVMS
+ SG_ DcDcVoltage : 32|8@1+ (0.1,0) [0|25.5] "V" OVMS
 
 BO_ 810 LH_EPS_01: 8 EPS
  SG_ SteeringSide : 41|2@1+ (1,0) [0|3] "" OVMS
@@ -129,7 +138,11 @@ BO_ 1516 ClimaStatus_5EC: 8 ClimaECU
 
 BO_ 1525 Instruments_Range: 8 Instruments
  SG_ RangeEst : 29|11@1+ (1,0) [0|2047] "km" OVMS
- SG_ RangeIdeal : 0|11@1+ (1,0) [0|2047] "km" OVMS
+ SG_ RangeFull : 0|11@1+ (1,0) [0|2047] "km or mi" OVMS
+
+BO_ 1527 Instruments_RangeDisplay: 8 Instruments
+ SG_ DisplayUnit : 6|1@1+ (1,0) [0|1] "" OVMS
+ SG_ RangeDisplayed : 7|11@1+ (1,0) [0|2047] "km or mi" OVMS
 
 BO_ 1626 BCM_01: 8 BCM
  SG_ HoodOpen : 31|1@1+ (1,0) [0|1] "" OVMS
@@ -202,11 +215,15 @@ BO_ 902 DriveProfile: 8 Gateway
 // CAN ID in DBC = raw_id | 0x80000000 to flag as extended frame.
 // ---------------------------------------------------------------------------
 
-// 0x17330110 (extended) — J533 Gateway → bus BAP status broadcast, node 0x01.
+// 0x17330110 (extended) — BAP status of the Climatronic, node 0x01.
 // Port 0x1B (driver zone) and port 0x21 (passenger zone) carry the real-time clima setpoint
 // as a LE uint16: raw = (setpoint_C - 10.0) * 10. Confirmed Capture 2 (kcan-can3-clima_range).
 // Multi-frame BAP — not a conventional signal. See bat-ctrl-bap.md.
-BO_ 2536702224 BAP_GatewayStatus: 8 Gateway
+BO_ 2536702224 BAP_ClimatronicStatus: 8 ClimaECU
+ SG_ BAP_FrameType : 0|8@1+ (1,0) [0|255] "" OVMS
+
+// 0x17331210 (extended) — service interval display (BAP device 0x12)
+BO_ 2536706576 BAP_ServiceStatus: 8 Instruments
  SG_ BAP_FrameType : 0|8@1+ (1,0) [0|255] "" OVMS
 
 // 0x17332501 (extended) — OVMS → ClimaECU BAP command channel
@@ -239,7 +256,7 @@ CM_ BU_ Powertrain "Powertrain / motor controller — terminal status and OBD re
 
 CM_ BO_ 949 "KCAN. Secondary clima running indicator from clima ECU. Byte[0] bit 7. Confirmed Captures 1 and 2.";
 CM_ BO_ 1516 "KCAN. Secondary clima status byte from clima ECU. Observed 0x04=idle, 0x07=active. Full decode not confirmed.";
-CM_ BO_ 2536702224 "KCAN (extended 29-bit ID 0x17330110). J533 gateway BAP status broadcast, node 0x01. Port 0x1B carries real-time driver-zone setpoint; port 0x21 mirrors it for passenger zone. Encoding: raw = (setpoint_C - 10.0) * 10, LE uint16. Confirmed Capture 2. Multi-frame BAP — see bat-ctrl-bap.md.";
+CM_ BO_ 2536702224 "KCAN (extended 29-bit ID 0x17330110). BAP status of the Climatronic, node 0x01, sent on a change and as a heartbeat about every 24 s. Port 0x10 bit 0 = air recirculation, port 0x1C = blower step 0-7, port 0x1E = air direction (bytes 0 / 1 / 2 = windscreen / face / feet, 0 = off; byte 3 bit 0 = automatic); confirmed on-car. Port 0x1B carries real-time driver-zone setpoint; port 0x21 mirrors it for passenger zone. Encoding: raw = (setpoint_C - 10.0) * 10, LE uint16. Confirmed Capture 2. Multi-frame BAP — see bat-ctrl-bap.md.";
 CM_ BO_ 253 "KCAN. Vehicle speed from ESP. Confirmed from captures.";
 CM_ BO_ 305 "KCAN. State of charge from BMS. Confirmed. 0xFE is a startup sentinel (127.0%) — discard.";
 CM_ BO_ 401 "FCAN, on some cars also KCAN. OVMS reads it on FCAN. HV bus current and voltage from BMS. Confirmed from captures.";
@@ -250,17 +267,21 @@ CM_ BO_ 1157 "KCAN. GPS altitude above sea level and UTC time (NavData_02), sent
 CM_ BO_ 1158 "KCAN. GPS position (NavPos_01), sent by the infotainment. Position confirmed from captures. The sign bits for south / west, the satellites and the fix type are from the infotainment firmware. Placeholder after a wake: FE FF FF F7 FF FF FF 3D.";
 CM_ SG_ 1158 FixType "0 = placeholder, 1 = no fix (the coordinates can be old), 2 = 2D, 3 = 3D.";
 CM_ BO_ 1411 "KCAN. ZV_02 central locking and door open status. Confirmed from captures. Door and rear-lock bits are driver / passenger based (DoorFL = driver, DoorFR = passenger, DoorRL / DoorRR = rear driver / passenger side); OVMS swaps them to left / right on a right-hand-drive car (LH_EPS_01).";
+CM_ BO_ 870 "KCAN. Blinkmodi_02, why the turn signal lights flash. Only the alarm bit is decoded.";
 CM_ BO_ 976 "KCAN. TSG_FT_01, driver's door control unit: window position and door lock. Confirmed from captures (LHD car).";
 CM_ BO_ 977 "KCAN. TSG_BT_01, passenger's door control unit: window position and door lock. Confirmed from captures (LHD car).";
 CM_ BO_ 974 "KCAN. TSG_HFS_01, rear door driver side: window position. Its byte 0 bit 1 stays 0 even when locked; rear locks are in ZV_02. Confirmed from captures.";
 CM_ BO_ 975 "KCAN. TSG_HBFS_01, rear door passenger side: window position. Rear locks are in ZV_02. Confirmed from captures.";
-CM_ BO_ 981 "KCAN. Licht_Anf_01 light requests. Bytes 0-1 are CRC / counter. Only the side-light bit is decoded (confirmed); the OEM OCU's stalk parking-light bits were not seen.";
+CM_ BO_ 981 "KCAN. Licht_Anf_01 light requests. Bytes 0-1 are CRC / counter. Decoded: low beam, also when the automatic headlights switch it on, and side lights, also on with the low beam (both confirmed); the OEM OCU's stalk parking-light bits were not seen.";
 CM_ BO_ 810 "KCAN. LH_EPS_01 steering. Only the steering side is decoded.";
 CM_ BO_ 1428 "KCAN. HV charge management: duration, timer, active HV mode, plug status, cabin setpoint. Encoding partially confirmed.";
 CM_ BO_ 1438 "KCAN. HV battery pack temperature from BMS. Confirmed from captures.";
 CM_ BO_ 1482 "KCAN. HV battery usable energy content. Encoding inferred; values plausible.";
 CM_ BO_ 1514 "KCAN. Clima ECU broadcast status (StandklimaStatus_02). RemoteMode and status field values not yet fully decoded — logged at VERBOSE only.";
-CM_ BO_ 1525 "KCAN. Range estimates from instrument cluster. Confirmed from captures. Bits 8-10 are the top of RangeIdeal, not a climate flag: climate on lowers the range, which can clear bit 8 (256 km).";
+CM_ BO_ 1525 "KCAN. Ranges from the instrument cluster (Reichweite_01). Confirmed from captures. RangeEst is always in km. RangeFull is the range with a full battery at the average consumption, in the unit of the display (Instruments_RangeDisplay). Bits 8-10 are the top of RangeFull, not a climate flag: climate on lowers the range, which can clear bit 8 (256 km). 0x7FD-0x7FF = placeholder, sent in the first frame after a wake.";
+CM_ BO_ 1527 "KCAN. Reichweite_02, sent 0.1 s after Instruments_Range. RangeDisplayed = 0x7FD-0x7FF is a placeholder in the first frame after a wake; DisplayUnit is not valid then. Confirmed on-car by changing the unit.";
+CM_ BO_ 945 "KCAN and FCAN, 10 per second. Output of the DC-DC converter, for the 12 V battery and all 12 V consumers. Plausible in captures with the ignition off, on and during an AC charge. Placeholders in the first frames after a wake: DcDcVoltage raw 0xFE, DcDcCurrent raw 1022.";
+CM_ BO_ 2536706576 "KCAN (extended 29-bit ID 0x17331210). BAP status of the service interval display, device 0x12, every 11 s; the sender is inferred. Port 0x12 = distance to the next inspection: byte 0 bits 4-7 status (2 = due in, 3 = overdue by), bit 0 unit (0 = km, 1 = miles), bytes 1-2 LE uint16 x 100. Port 0x13 = time to the next inspection: byte 0 status, bytes 1-2 LE uint16 in days. Confirmed on-car, except status 3.";
 CM_ BO_ 1626 "KCAN. BCM_01 bonnet/hood open indicator. Confirmed from captures. HoodOpen is the bonnet switch: set as soon as the release pops the bonnet, clear when it is closed (the bit the OEM OCU reads); drives v.d.hood. HoodOpenDelayed (MHWIVSchalter) is set exactly 10 s after HoodOpen and stayed set after closing with the ignition off; not used.";
 CM_ BO_ 1646 "KCAN. Interior cabin temperature sensor (InnenTemp). Confirmed. 0xFE is startup sentinel — discard. Byte[2] bit 1 also carries primary clima running flag.";
 CM_ BO_ 1712 "KCAN. Windshield/front area temperature sensor. Logged but not yet mapped to a standard metric.";
@@ -286,6 +307,8 @@ CM_ SG_ 1158 Longitude "Factor 1e-6 deg/LSB. Magnitude only (28 bits). Apply Lon
 CM_ SG_ 1158 LonSign "0=East, 1=West. Bit 56 (d[7] bit 0). Inferred from bit layout; confirmed 0 for known N/E location. Needs S/W capture to fully verify.";
 CM_ SG_ 1411 LockState "Lock state: 0x0A locked with the fob or KESSY (alarm armed), 0x05 locked from inside, 0x04 locked from inside with one door unlocked by its inside handle, 0x40 partly unlocked (driver side, single fob press), 0x80 all unlocked, 0x8A locked with the tailgate open; 0x08 / 0x04 briefly while locking. Not a plain lock flag: bit 1 alone reads a car locked from inside as unlocked.";
 CM_ SG_ 1411 Locked "Locking mode: 2 = locked, 1 = unlocked, whatever the lock method; the only values seen on-car. Stays 2 when one door is unlocked by its inside handle (only that door's DoorLocked / RearLock* bit clears). v.e.locked = Locked 2 and all four doors locked.";
+CM_ SG_ 1411 AlarmSet "1 = anti-theft alarm armed or gone off. Set about 30 s after locking with the fob. Confirmed from captures.";
+CM_ SG_ 870 AlarmFlashing "1 = the anti-theft alarm has gone off. Steady during the alarm, does not follow the flashing. Also 1 for less than 1 s when the ignition is switched on with the alarm armed. v.e.alarm = AlarmFlashing and AlarmSet for 1 s. Confirmed from captures (alarm set off by the driver's door).";
 CM_ SG_ 976 WindowPos "0 = closed, ~200 raw (100 %) = fully open. Use only when WindowPosValid is set (clear in the first frames after a wake).";
 CM_ SG_ 976 WindowClosedStop "1 = window at its closed stop. The rear windows read raw 2 there, so OVMS reports 0 % when this bit is set.";
 CM_ SG_ 810 SteeringSide "1 = left-hand drive (seen on-car), 2 = right-hand drive (OEM OCU firmware, not yet seen on a car).";
@@ -315,6 +338,8 @@ VAL_ 1428 ChargeType 0 "None" 1 "AC_Type2" 2 "DC_CCS" 3 "ParkingClimate" ;
 VAL_ 1428 PlugStatus 0 "Init" 1 "No_plug" 2 "Plugged_not_locked" 3 "Plugged_locked" ;
 VAL_ 1428 ChargeTimerMode 0 "Inactive" 1 "Active" 2 "Unknown_2" 3 "Unknown_3" ;
 VAL_ 1428 ChargeInProgress 0 "Idle" 1 "Charging" ;
+VAL_ 870 AlarmFlashing 0 "Off" 1 "Alarm" ;
+VAL_ 1411 AlarmSet 0 "Not_armed" 1 "Armed_or_gone_off" ;
 VAL_ 1411 Locked 1 "Unlocked" 2 "Locked" ;
 VAL_ 1411 DoorFL 0 "Closed" 1 "Open" ;
 VAL_ 1411 DoorFR 0 "Closed" 1 "Open" ;
@@ -327,7 +352,9 @@ VAL_ 1411 RearLockDriverSide 0 "Unlocked" 1 "Locked" ;
 VAL_ 1411 RearLockPassengerSide 0 "Unlocked" 1 "Locked" ;
 VAL_ 976 DoorLocked 0 "Unlocked" 1 "Locked" ;
 VAL_ 977 DoorLocked 0 "Unlocked" 1 "Locked" ;
+VAL_ 981 LowBeam 0 "Off" 1 "On" ;
 VAL_ 981 SideLights 0 "Off" 1 "On" ;
+VAL_ 1527 DisplayUnit 0 "km" 1 "mi" ;
 VAL_ 810 SteeringSide 1 "LHD" 2 "RHD" ;
 VAL_ 1447 MirrorFold 0 "Idle" 1 "Fold_requested" ;
 VAL_ 1447 Horn 0 "Idle" 1 "Horn_requested" ;

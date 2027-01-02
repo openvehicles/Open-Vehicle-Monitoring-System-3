@@ -30,12 +30,16 @@
 #include <cstdlib>  // atoi — parse timer slot / profile args
 #include <cstring>  // strchr / strlen — tokenize the weekday list
 #include "vehicle_vwegolf.h"
+#include "bap/bap.h"
 #ifndef VWEGOLF_NATIVE_TEST
 #include "mcp2515.h"  // FCAN (can2) hardware acceptance filter
 #endif
 
 #undef TAG
 #define TAG "v-vwegolf"
+
+// 11-bit ranges (0x5F5, 0x5F7): 0x7FD-0x7FF are placeholders, sent in the first frame after a wake (2046 km).
+static constexpr uint16_t RANGE_PLACEHOLDER = 0x7FD;
 
 OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     ESP_LOGI(TAG, "Start vehicle module: VW e-Golf");
@@ -285,6 +289,7 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             if (d[3] == 0xFE) break;
             tmp_f32 = ((float)d[3]) * 0.5F;
             StandardMetrics.ms_v_bat_soc->SetValue(tmp_f32);
+            UpdateRangeIdeal();
             // ESP_LOGV(TAG, "0x0131 soc=%.1f%%", tmp_f32);
             break;
         }
@@ -458,16 +463,27 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // ESP_LOGV(TAG, "0x0386 drivemode raw=0x%02x", d[5]);
             break;
         }
+        case 0x366:  // Blinkmodi_02: why the turn signal lights flash.
+        {
+            // d[1] bit 7: the anti-theft alarm has gone off. Steady during the alarm, it does not follow the
+            // flashing. Locking (d[1] bit 5), unlocking (d[1] bit 4), the hazard lights (d[2] bit 4) and the panic
+            // button of the key fob (d[2] bit 1) have their own bits.
+            AlarmSignals((d[1] & 0x80) != 0, m_alarm_set);
+            break;
+        }
         case 0x583:  // ZV_02: central locking and door open states.
         {
             // d[7] bits 7:6: locking mode, 0x80 = locked, 0x40 = unlocked, for the fob, keyless entry
             // and the interior central-lock button; other values not seen on-car, mode left as is.
             // The mode stays locked when one door is unlocked by pulling its inside handle, so
             // v.e.locked also checks every door's own lock bit (UpdateLocked).
-            // d[2] is a lock-state value, not a flag: 0x0A locked with the fob (alarm armed),
-            // 0x05 locked from inside (0x04 while a door is unlocked by its inside handle), 0x40
-            // partly unlocked (driver side, single fob press), 0x80 all unlocked; reading its bit 1
-            // alone showed a car locked from inside as unlocked.
+            // d[2] lock bits (BCM firmware analysis; bits 4 / 5 seen on another e-Golf only), "requested"
+            // about 0.3 s before "confirmed": bit 2 / bit 0 locked from inside (also ignition switched on
+            // after a fob lock; bit 0 clears while a door is unlocked by its inside handle), bit 3 / bit 1
+            // locked from outside, bit 5 / bit 4 the same with safelock, bit 6 only the driver side
+            // unlocked (single fob press), bit 7 tailgate unlocked or open. Bit 1 alone reads a car locked
+            // from inside as unlocked.
+            // d[3] bit 7: anti-theft alarm armed or triggered. Set about 30 s after locking from outside.
             // d[3] bits 4:0 (1 = open): tailgate, rear passenger side, rear driver side, passenger,
             // driver. d[6] bit 2 / bit 4: rear door driver side / passenger side locked. Driver /
             // passenger based like the window frames (OEM OCU); SideIndex() maps them to left / right.
@@ -475,6 +491,18 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
                 m_lock_mode = 1;
             else if ((d[7] & 0xC0) == 0x40)
                 m_lock_mode = 0;
+            // The alarm state for the OBD diagnostics (ObdAlarmReason). Locked from outside counts as armed
+            // at once, before the alarm bit is set. Unlocked or locked from inside: not armed.
+            const bool obd_allowed = ObdAlarmReason() == nullptr;
+            if ((d[2] & 0x0A) || (d[3] & 0x80))
+                m_alarm_armed = 1;
+            else if ((d[7] & 0xC0) == 0x40 || (d[2] & 0x05))
+                m_alarm_armed = 0;
+            else
+                m_alarm_armed = -1;
+            // Close the send gate now, not at the next poll round (up to 1 s later): queued requests are cancelled.
+            // Frames are decoded in the poller task, as PollerStateTicker runs.
+            if (obd_allowed && ObdAlarmReason() != nullptr) PollerStateTicker(m_can1);
             {
                 OvmsMetricBool* const door[4] = {StdMetrics.ms_v_door_fl, StdMetrics.ms_v_door_fr,
                                                  StdMetrics.ms_v_door_rl, StdMetrics.ms_v_door_rr};
@@ -485,6 +513,7 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             m_door_lock[SideIndex(2)]->SetValue((d[6] & 0x04) != 0);
             m_door_lock[SideIndex(3)]->SetValue((d[6] & 0x10) != 0);
             UpdateLocked();
+            AlarmSignals(m_alarm_flashing, (d[3] & 0x80) != 0);  // d[3] bit 7: alarm armed or gone off
             // ESP_LOGV(TAG, "0x0583 lock=0x%02x fl=%u fr=%u rl=%u rr=%u trunk=%u", d[7],
                      // d[3] & 0x1, (d[3] & 0x2) >> 1, (d[3] & 0x4) >> 2, (d[3] & 0x8) >> 3,
                      // (d[3] & 0x10) >> 4);
@@ -781,18 +810,28 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // ESP_LOGV(TAG, "0x05EA clima_cabin=%.1f°C d3=%02x", tmp_f32, d[3]);
             break;
         }
-        case 0x5F5:  // Range estimates from the instrument cluster.
+        case 0x5F5:  // Reichweite_01: range at the current average consumption
         {
-            // Estimated range (matches instrument cluster display): 11-bit, factor 1 km.
+            // Estimated range (matches instrument cluster display): 11-bit, always in km.
             tmp_u16 = ((uint16_t)(d[3] & 0xe0) >> 5) | ((uint16_t)(d[4]) << 3);
+            if (tmp_u16 >= RANGE_PLACEHOLDER) break;
             StandardMetrics.ms_v_bat_range_est->SetValue((float)tmp_u16);
 
-            // Ideal range (BMS model, typically lower than estimated): 11-bit, factor 1 km.
+            // Range with a full battery: 11-bit, in the distance unit of the display (0x5F7).
             tmp_u16 = ((uint16_t)(d[0])) | ((uint16_t)(d[1] & 0x7) << 8);
-            StdMetrics.ms_v_bat_range_ideal->SetValue((float)tmp_u16);
-            // ESP_LOGV(TAG, "0x05F5 range_est=%u range_ideal=%u km",
-                     // StandardMetrics.ms_v_bat_range_est->AsInt(),
-                     // StdMetrics.ms_v_bat_range_ideal->AsInt());
+            if (tmp_u16 >= RANGE_PLACEHOLDER) break;
+            m_range_full_raw = tmp_u16;
+            UpdateRangeFull();
+            break;
+        }
+        case 0x5F7:  // Reichweite_02: range as displayed
+        {
+            // d[0] bit 6: distance unit of the display, 1 = miles. Not valid while the displayed range (bits 7-17) is a
+            // placeholder.
+            tmp_u16 = (d[0] >> 7) | ((uint16_t)(d[1]) << 1) | ((uint16_t)(d[2] & 0x3) << 9);
+            if (tmp_u16 >= RANGE_PLACEHOLDER) break;
+            m_range_miles = (d[0] & 0x40) != 0;
+            UpdateRangeFull();
             break;
         }
         case 0x65A:  // BCM_01: bonnet/hood open.
@@ -918,6 +957,20 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // ESP_LOGV(TAG, "0x391 READY=%u", m_drivetrain_ready);
             break;
         }
+        case 0x3B1:  // DC_Hybrid_01: DC-DC converter (charges the 12V battery and supplies the 12V consumers)
+        {
+            // Output current: bits 12-21, factor 1 A, offset -511 A. Output voltage: d[4], factor 0.1 V.
+            // The first three frames after a wake carry a placeholder voltage (0xFE). The current has one (1022) only in
+            // the first of them and then reads 0 A, so the frame counts only if both are real.
+            tmp_u16 = (d[1] >> 4) | ((uint16_t)(d[2] & 0x3f) << 4);
+            if (d[4] >= 0xFD || tmp_u16 >= 0x3FD) break;
+            const float volts = d[4] * 0.1F;
+            const float amps = (float)tmp_u16 - 511;
+            StdMetrics.ms_v_charge_12v_voltage->SetValue(volts);
+            StdMetrics.ms_v_charge_12v_current->SetValue(amps);
+            StdMetrics.ms_v_charge_12v_power->SetValue(volts * amps);
+            break;
+        }
         case 0x3D0:  // TSG_FT_01: driver's door
         case 0x3D1:  // TSG_BT_01: passenger's door
         case 0x3CE:  // TSG_HFS_01: rear door, driver side
@@ -943,8 +996,10 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
         }
         case 0x3D5:  // Licht_Anf_01: light requests
         {
-            // d[2] bit 6: light switch in the side-light position.
+            // d[1] bit 7: low beam, also when the automatic headlights switch it on. Not set for the daytime lights.
+            // d[2] bit 6: side lights, on with the low beam too.
             if (p_frame->FIR.B.DLC < 3) break;
+            StdMetrics.ms_v_env_headlights->SetValue((d[1] & 0x80) != 0);
             m_sidelights->SetValue((d[2] & 0x40) != 0);
             break;
         }
@@ -987,6 +1042,12 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             m_batctrl.IncomingBapStatus(p_frame);
             break;
         }
+        case 0x17330110:  // Climatronic (BAP)
+            IncomingClimaStatus(p_frame);
+            break;
+        case 0x17331210:  // service interval display (BAP)
+            IncomingServiceStatus(p_frame);
+            break;
         default: {
             // only for debug log ALL Incoming frames As i didn't know what frames are coming in
             // after wakeup had to log all only all unknown ESP_LOGI(TAG, "T26: timestamp: %.24i
@@ -998,6 +1059,92 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
     }
 }
 
+// v.b.range.full. Called for 0x5F5 and for 0x5F7, which follows it 0.1 s later: after a change of the display unit
+// the value is right again with that frame.
+void OvmsVehicleVWeGolf::UpdateRangeFull() {
+    if (m_range_full_raw == 0) return;
+    StdMetrics.ms_v_bat_range_full->SetValue((float)m_range_full_raw, m_range_miles ? Miles : Kilometers);
+    UpdateRangeIdeal();
+}
+
+// v.b.range.ideal: the part of the full range for the current SOC. Also follows the SOC while the car charges with
+// KCAN asleep (0x131 then comes from FCAN, the range frames don't).
+void OvmsVehicleVWeGolf::UpdateRangeIdeal() {
+    if (!StdMetrics.ms_v_bat_range_full->IsDefined() || !StdMetrics.ms_v_bat_soc->IsDefined()) return;
+    StdMetrics.ms_v_bat_range_ideal->SetValue(StdMetrics.ms_v_bat_range_full->AsFloat() *
+                                              StdMetrics.ms_v_bat_soc->AsFloat() / 100);
+}
+
+// Status or heartbeat of a BAP function of device lsg that fits in one frame. Longer messages are not handled.
+static bool BapShortStatus(const CAN_frame_t* p_frame, uint8_t lsg, bap::Element& el) {
+    const uint8_t len = p_frame->FIR.B.DLC;
+    return len <= 8 && bap::isShortFrame(p_frame->data.u8[0]) && bap::decodeElement(p_frame->data.u8, len, el) &&
+           el.lsg == lsg && (el.opcode == bap::OP_STATUS || el.opcode == bap::OP_HEARTBEAT);
+}
+
+// v.e.cabinfan / v.e.cabinintake / v.e.cabinvent: the state of the climate panel. Sent at once on a change and every
+// 24 s as a heartbeat.
+void OvmsVehicleVWeGolf::IncomingClimaStatus(const CAN_frame_t* p_frame) {
+    enum : uint8_t { LSG = 0x01, FUNC_RECIRCULATION = 0x10, FUNC_BLOWER = 0x1C, FUNC_AIR_DIRECTION = 0x1E };
+    bap::Element el;
+    if (!BapShortStatus(p_frame, LSG, el) || el.bodyLen < 1) return;
+    const uint8_t* b = el.body;
+    switch (el.func) {
+        case FUNC_BLOWER:  // step 1-7 of the panel, 0 = off
+            if (b[0] <= 7) StdMetrics.ms_v_env_cabinfan->SetValue((b[0] * 100 + 3) / 7);
+            break;
+        case FUNC_RECIRCULATION:  // bit 0: air recirculation
+            StdMetrics.ms_v_env_cabinintake->SetValue((b[0] & 0x01) ? "recirc" : "fresh");
+            break;
+        case FUNC_AIR_DIRECTION:  // one byte each for windscreen, face and feet (0 = off), then flags
+        {
+            if (el.bodyLen < 4) break;
+            static const char* const names[3] = {"screen", "face", "feet"};
+            std::string vent;
+            for (int i = 0; i < 3; i++) {
+                if (b[i] == 0) continue;
+                if (!vent.empty()) vent += ",";
+                vent += names[i];
+            }
+            // Byte 3 bit 0: the car controls the direction. It can be set along with a direction; that one counts then.
+            if (vent.empty() && (b[3] & 0x01)) vent = "auto";
+            StdMetrics.ms_v_env_cabinvent->SetValue(vent);
+            break;
+        }
+    }
+}
+
+// v.e.serv.range / v.e.serv.time: the next inspection, as on the service screen of the car (every 11 s).
+void OvmsVehicleVWeGolf::IncomingServiceStatus(const CAN_frame_t* p_frame) {
+    enum : uint8_t { LSG = 0x12, FUNC_DISTANCE = 0x12, FUNC_TIME = 0x13 };
+    bap::Element el;
+    if (!BapShortStatus(p_frame, LSG, el) || el.bodyLen < 3) return;
+    if (el.func != FUNC_DISTANCE && el.func != FUNC_TIME) return;
+    const bool distance = el.func == FUNC_DISTANCE;
+
+    // Status 2 = due in, 3 = overdue by. Undefined (0) and not calculated yet (1) keep the last value.
+    const uint8_t status = distance ? el.body[0] >> 4 : el.body[0];
+    int value = bap::getLe16(el.body + 1);
+    if ((status != 2 && status != 3) || value > 0x7FF) return;
+    if (status == 3) value = -value;
+
+    if (distance) {
+        // 100 km or 100 miles, as set for the display
+        StdMetrics.ms_v_env_service_range->SetValue(value * 100, (el.body[0] & 0x01) ? Miles : Kilometers);
+        return;
+    }
+    // Days. The metric is a point in time: noon of that day, so it stays the same until the car counts down.
+    const time_t now = VWeGolfWallTime();
+    if (now < VWEGOLF_CLOCK_VALID_EPOCH) return;
+    struct tm tm;
+    localtime_r(&now, &tm);
+    tm.tm_mday += value;
+    tm.tm_hour = 12;
+    tm.tm_min = tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    StdMetrics.ms_v_env_service_time->SetValue(mktime(&tm));
+}
+
 // v.e.locked: the locking mode (0x583 d[7]) is locked and every door reports itself locked. On a car
 // locked from inside, pulling a door's inside handle unlocks only that door while the mode stays
 // locked (seen on the car); the mode alone would then still read "locked".
@@ -1007,6 +1154,35 @@ void OvmsVehicleVWeGolf::UpdateLocked() {
     for (OvmsMetricBool* door : m_door_lock)
         locked = locked && door->AsBool();
     StdMetrics.ms_v_env_locked->SetValue(locked);
+}
+
+void OvmsVehicleVWeGolf::AlarmSignals(bool flashing, bool set) {
+    if ((flashing && set) != (m_alarm_flashing && m_alarm_set)) m_alarm_change_ms = VWeGolfNowMs();
+    m_alarm_flashing = flashing;
+    m_alarm_set = set;
+}
+
+// v.e.alarm, see VWEGOLF_ALARM_ON_MS for the rule. The framework sends the events vehicle.alarm.on / .off and the
+// alerts when it changes. The time is measured, not counted in ticks: ticks can come late and then right after each
+// other. The car keeps KCAN awake during an alarm (BCM firmware analysis), so a silent KCAN means no alarm.
+void OvmsVehicleVWeGolf::AlarmTicker(bool bus_alive) {
+    const bool was_on = StandardMetrics.ms_v_env_alarm->AsBool();
+    bool on = false;
+    if (!bus_alive) {
+        AlarmSignals(false, false);  // old values must not count after the next wake
+    } else {
+        // In this order, as the CAN task can change them: signals, time stamp, current time.
+        const bool set = m_alarm_set;
+        const bool both = m_alarm_flashing && set;
+        const uint32_t since = m_alarm_change_ms;
+        const uint32_t ms = VWeGolfNowMs() - since;
+        if (both)
+            on = was_on || ms >= VWEGOLF_ALARM_ON_MS;
+        else
+            on = was_on && set && ms < VWEGOLF_ALARM_OFF_MS;
+    }
+    if (on != was_on) ESP_LOGI(TAG, "Anti-theft alarm %s", on ? "has gone off" : "has stopped");
+    StandardMetrics.ms_v_env_alarm->SetValue(on);
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,7 +1372,11 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
         // frame 0x187 stops broadcasting when the car sleeps).
         m_recup_level->SetValue(-1);
         m_hv_active = false;  // 0x187 stopped: HV system / DC-DC is down
+        // Locked from inside, then locked with the fob: not known if this wakes KCAN, so "not armed" ends here.
+        if (m_alarm_armed == 0 && m_lock_mode == 1) m_alarm_armed = -1;
     }
+
+    AlarmTicker(bus_alive);  // v.e.alarm
 
     // 12V charging status (v.e.charging12v). The e-Golf has no alternator: the 12V battery is charged
     // only by the DC-DC converter, which runs while the HV system is up. Sources, OR'ed:
@@ -1207,6 +1387,14 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     StandardMetrics.ms_v_env_charging12v->SetValue(
         m_hv_active || StandardMetrics.ms_v_charge_inprogress->AsBool() ||
         StandardMetrics.ms_v_env_hvac->AsBool());
+
+    // DC-DC converter output (0x3B1, KCAN only): the last values stay while KCAN sleeps during a charge, because the
+    // converter keeps running. Without a charge it is off, so the last current must not stay.
+    if (!bus_alive && !StandardMetrics.ms_v_env_charging12v->AsBool() &&
+        StandardMetrics.ms_v_charge_12v_current->AsFloat() != 0) {
+        StandardMetrics.ms_v_charge_12v_current->SetValue(0);
+        StandardMetrics.ms_v_charge_12v_power->SetValue(0);
+    }
 
     GpsTicker();
     UpdateCarState();

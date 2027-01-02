@@ -78,6 +78,11 @@ struct Rig {
     }
     void can1_rx(const CAN_frame_t& f) { CAN_frame_t c = f; v->IncomingFrameCan1(&c); }
     bool list() { return base()->m_test_poll_list != nullptr; }
+    std::string status() {
+        OvmsWriter w;
+        v->test_obd_status_cmd(&w);
+        return w.out;
+    }
     uint8_t poll_state() { return MyPollers.poller.PollState(); }  // what the can1 poller runs
 
     // Plugged in until the car state is CHARGING and the requests have started.
@@ -420,6 +425,154 @@ static void test_obd_config_changed() {
     CHECK(r.can1.m_mode == CAN_MODE_OFF, "config reloaded: disabled, can1 stopped");
 }
 
+// 0x583 (ZV_02) with the lock state in d[2]; d[7] = locking mode.
+static CAN_frame_t lock_frame(uint8_t state) {
+    const bool locked = state != 0x40 && state != 0x80;
+    return frame(0x583, {0x00, 0x00, state, 0x00, 0x00, 0x08, 0x57, (uint8_t)(locked ? 0x80 : 0x40)});
+}
+static void alarm_config(Rig& r, const char* value) {
+    MyConfig.SetParamValue("xvg", "obd.enable.alarm_armed", value);
+    r.config_changed();
+}
+
+static void test_obd_alarm_default() {
+    printf("\ntest_obd_alarm_default\n");
+    Rig r;
+    r.to_requests();
+    CHECK(r.list(), "setting not set, alarm state not known: requests run");
+    const CAN_frame_t armed = lock_frame(0x0A);
+    r.sec(&armed, true, 5);
+    CHECK(r.list() && r.can1.m_mode == CAN_MODE_ACTIVE, "setting not set, alarm armed: requests run");
+    CHECK(r.status().find("Alarm:") == std::string::npos, "status: no alarm line");
+}
+
+static void test_obd_alarm_states() {
+    printf("\ntest_obd_alarm_states\n");
+    static const char* const kArmed = "anti-theft alarm armed";
+    static const char* const kNotArmed = "not armed";
+    static const char* const kUnknown = "anti-theft alarm state not known";
+    static const struct { uint8_t d2, d3, d7; const char* status; const char* msg; } kStates[] = {
+        {0x08, 0x00, 0x80, kArmed, "08 (just locked with the fob): can1 off"},
+        {0x0A, 0x00, 0x80, kArmed, "0A (locked with the fob): can1 off"},
+        {0x0A, 0x80, 0x80, kArmed, "0A with the alarm bit: can1 off"},
+        {0x8A, 0x10, 0x80, kArmed, "8A (locked with the fob, tailgate open): can1 off"},
+        {0x28, 0x00, 0x80, kArmed, "28 (just locked with safelock): can1 off"},
+        {0x3A, 0x00, 0x80, kArmed, "3A (locked with safelock): can1 off"},
+        {0x40, 0x80, 0x40, kArmed, "40 with the alarm bit (just unlocked): can1 off"},
+        {0x04, 0x00, 0x80, kNotArmed, "04 (locked from inside, a door unlocked): can1 runs"},
+        {0x05, 0x00, 0x80, kNotArmed, "05 (locked from inside): can1 runs"},
+        {0x84, 0x10, 0x80, kNotArmed, "84 (just locked from inside, tailgate open): can1 runs"},
+        {0x85, 0x10, 0x80, kNotArmed, "85 (locked from inside, tailgate open): can1 runs"},
+        {0x00, 0x00, 0x40, kNotArmed, "00 (unlocked, tailgate locked): can1 runs"},
+        {0x40, 0x00, 0x40, kNotArmed, "40 (driver side unlocked): can1 runs"},
+        {0x80, 0x00, 0x40, kNotArmed, "80 (unlocked): can1 runs"},
+        {0xC0, 0x10, 0x40, kNotArmed, "C0 (driver side unlocked, tailgate open): can1 runs"},
+        {0x00, 0x00, 0x00, kUnknown, "00 without a locking mode: can1 off"},
+        {0x80, 0x00, 0x80, kUnknown, "locked without a lock bit: can1 off"},
+    };
+    for (const auto& s : kStates) {
+        Rig r;
+        alarm_config(r, "no");
+        const CAN_frame_t f = frame(0x583, {0x00, 0x00, s.d2, s.d3, 0x00, 0x08, 0x57, s.d7});
+        const bool runs = s.status == kNotArmed;
+        r.sec(&f);
+        r.to_requests();
+        CHECK(r.list() == runs && (r.can1.start_count == 1) == runs, s.msg);
+        CHECK(r.status().find(s.status) != std::string::npos, "status: alarm state");
+    }
+}
+
+static void test_obd_alarm_not_known() {
+    printf("\ntest_obd_alarm_not_known\n");
+    {
+        Rig r;
+        alarm_config(r, "no");
+        r.to_requests();
+        CHECK(r.v->test_car_state() == VWEGOLF_CHARGING && r.can1.start_count == 0, "no 0x583 yet: can1 stays off");
+        CHECK(r.status().find("anti-theft alarm state not known") != std::string::npos, "status: why");
+        r.sec(&kKl15On);
+        r.sec(&kChgOn, true, 5);
+        CHECK(r.list(), "ignition on: requests run");
+        const CAN_frame_t armed = lock_frame(0x0A);
+        r.sec(&armed);
+        CHECK(!r.list(), "armed counts also with the ignition on");
+    }
+    {
+        Rig r;
+        alarm_config(r, "no");
+        r.sec(&kKl15On);
+        r.sec(nullptr, true, VWEGOLF_BUS_TIMEOUT_SECS + 1);
+        r.sec(nullptr, true, VWEGOLF_STATE_ENTRY_SECS + 5, &kChgOn);  // charging, only FCAN awake
+        CHECK(r.v->test_car_state() == VWEGOLF_CHARGING && r.can1.start_count == 0,
+              "KCAN silent since the ignition was on: can1 stays off");
+    }
+}
+
+static void test_obd_alarm_lock_unlock() {
+    printf("\ntest_obd_alarm_lock_unlock\n");
+    Rig r;
+    alarm_config(r, "no");
+    const CAN_frame_t unlocked = lock_frame(0x80), arming = lock_frame(0x08), armed = lock_frame(0x0A);
+    r.sec(&unlocked);
+    r.to_requests();
+    CHECK(r.list(), "unlocked, charging: requests run");
+    CHECK(r.status().find("not armed") != std::string::npos, "status: not armed");
+
+    // The frame arrives between two poll rounds: nothing more is sent, without waiting for the next round.
+    CAN_frame_t f = arming;
+    r.v->IncomingFrameCan3(&f);
+    CHECK(!r.list(), "locked: list removed at once, before the next poll round");
+    r.sec(&armed, true, VWEGOLF_OBD_STOP_DELAY_SECS + 1);
+    CHECK(r.can1.m_mode == CAN_MODE_OFF && r.can1.stop_count == 1, "can1 stopped");
+    CHECK(r.status().find("anti-theft alarm armed") != std::string::npos, "status: armed");
+    r.sec(nullptr, true, 600, &kChgOn);
+    CHECK(r.can1.start_count == 1 && !r.list(), "KCAN asleep for 10 min: still off");
+
+    r.sec(&unlocked);
+    r.sec(&kChgOn, true, 5);
+    CHECK(r.can1.start_count == 2 && r.list(), "unlocked: requests run again");
+
+    r.sec(&armed, true, VWEGOLF_OBD_STOP_DELAY_SECS + 2);
+    CHECK(r.can1.m_mode == CAN_MODE_OFF, "locked again: can1 stopped");
+    alarm_config(r, "yes");
+    r.sec(&kChgOn);
+    CHECK(r.can1.m_mode == CAN_MODE_ACTIVE, "setting back to yes: can1 runs while armed");
+}
+
+// "Not armed" while KCAN sleeps: kept for an unlocked car, but not for a car locked from inside.
+static void test_obd_alarm_kcan_asleep() {
+    printf("\ntest_obd_alarm_kcan_asleep\n");
+    {
+        Rig r;
+        alarm_config(r, "no");
+        const CAN_frame_t unlocked = lock_frame(0x80);
+        r.sec(&unlocked);
+        r.to_requests();
+        r.sec(nullptr, true, 600, &kChgOn);
+        CHECK(r.list() && r.can1.stop_count == 0, "unlocked, KCAN asleep for 10 min: requests run");
+    }
+    {
+        Rig r;
+        alarm_config(r, "no");
+        const CAN_frame_t inside = lock_frame(0x05), armed = lock_frame(0x0A);
+        r.sec(&inside);
+        r.to_requests();
+        r.sec(nullptr, true, VWEGOLF_BUS_TIMEOUT_SECS - 2, &kChgOn);
+        CHECK(r.list(), "locked from inside, KCAN silent for less than the timeout: requests run");
+        r.sec(nullptr, true, 1, &kChgOn);
+        CHECK(!r.list(), "KCAN asleep: no requests");
+        CHECK(r.status().find("anti-theft alarm state not known") != std::string::npos, "status: why");
+        r.sec(nullptr, true, VWEGOLF_OBD_STOP_DELAY_SECS + 1, &kChgOn);
+        CHECK(r.can1.m_mode == CAN_MODE_OFF, "can1 stopped");
+        r.sec(&inside);
+        r.sec(&kChgOn, true, VWEGOLF_OBD_MIN_INTERVAL_MS / 1000);  // the rate limit for a new poll list
+        CHECK(r.list(), "KCAN awake, still locked from inside: requests run again");
+        r.sec(&armed);
+        r.sec(nullptr, true, VWEGOLF_BUS_TIMEOUT_SECS + 5, &kChgOn);
+        CHECK(r.status().find("anti-theft alarm armed") != std::string::npos, "armed, KCAN asleep: stays armed");
+    }
+}
+
 static void test_obd_status_frame_newer_than_now() {
     printf("\ntest_obd_status_frame_newer_than_now\n");
     Rig r;
@@ -635,6 +788,11 @@ void test_obd_all() {
     test_obd_stop_waits_for_list();
     test_obd_start_failure();
     test_obd_config_changed();
+    test_obd_alarm_default();
+    test_obd_alarm_states();
+    test_obd_alarm_not_known();
+    test_obd_alarm_lock_unlock();
+    test_obd_alarm_kcan_asleep();
     test_obd_status_frame_newer_than_now();
     test_obd_other_ids_logged_once();
     test_obd_can1_reset_gap();
