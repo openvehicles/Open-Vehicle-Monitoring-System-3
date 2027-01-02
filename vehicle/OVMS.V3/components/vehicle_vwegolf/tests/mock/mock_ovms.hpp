@@ -374,6 +374,7 @@ struct StandardMetricsType {
     OvmsMetricInt*    ms_v_env_gear             = new OvmsMetricInt("ms_v_env_gear");
     OvmsMetricInt*    ms_v_env_drivemode        = new OvmsMetricInt("ms_v_env_drivemode");
     OvmsMetricFloat*  ms_v_env_temp             = new OvmsMetricFloat("ms_v_env_temp");
+    OvmsMetricBool*   ms_v_env_headlights       = new OvmsMetricBool("ms_v_env_headlights");
     OvmsMetricInt*    ms_v_env_cabinfan         = new OvmsMetricInt("ms_v_env_cabinfan");
     OvmsMetricString* ms_v_env_cabinintake      = new OvmsMetricString("ms_v_env_cabinintake");
     OvmsMetricString* ms_v_env_cabinvent        = new OvmsMetricString("ms_v_env_cabinvent");

@@ -995,6 +995,24 @@ void test_clima_bap() {
     delete v;
 }
 
+// Low beam and side lights, 0x3D5. Recorded frames.
+void test_headlights_0x3D5() {
+    printf("\ntest_headlights_0x3D5\n");
+    auto* v = make_vehicle();
+    auto low  = [] { return StandardMetrics.ms_v_env_headlights->AsBool(); };
+    auto side = [] { return num("xvg.v.e.sidelights") != 0; };
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x3D5, bytes); };
+    feed({0x12, 0x08, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00});
+    CHECK(!low() && !side(), "daytime lights -> low beam off, side lights off");
+    feed({0x92, 0x40, 0x40, 0x00, 0x04, 0x00, 0x00, 0x00});
+    CHECK(!low() && side(), "side lights -> low beam off");
+    feed({0x21, 0xc8, 0x40, 0x00, 0x04, 0x00, 0x00, 0x00});
+    CHECK(low() && side(), "low beam -> on, side lights on too");
+    feed({0xd5, 0xc5, 0x40, 0x00, 0x06, 0x00, 0x00, 0x00});
+    CHECK(low(), "high beam -> low beam on");
+    delete v;
+}
+
 // Next inspection, BAP device 0x12 on 0x17331210. Recorded frames, except the overdue and the "no data" ones.
 void test_service_bap() {
     printf("\ntest_service_bap\n");
@@ -1586,6 +1604,7 @@ int main() {
     test_range();
     test_dcdc_0x3B1();
     test_clima_bap();
+    test_headlights_0x3D5();
     test_service_bap();
     test_charge_current_0x191();
     test_fcan_191_kcan_awake();

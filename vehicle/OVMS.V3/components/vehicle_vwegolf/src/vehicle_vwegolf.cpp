@@ -996,8 +996,10 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
         }
         case 0x3D5:  // Licht_Anf_01: light requests
         {
-            // d[2] bit 6: light switch in the side-light position.
+            // d[1] bit 7: low beam, also when the automatic headlights switch it on. Not set for the daytime lights.
+            // d[2] bit 6: side lights, on with the low beam too.
             if (p_frame->FIR.B.DLC < 3) break;
+            StdMetrics.ms_v_env_headlights->SetValue((d[1] & 0x80) != 0);
             m_sidelights->SetValue((d[2] & 0x40) != 0);
             break;
         }

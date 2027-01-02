@@ -349,7 +349,7 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     volatile int8_t m_alarm_armed = -1;
     // v.e.locked = locking mode locked and every door locked (see UpdateLocked in the .cpp).
     void UpdateLocked();
-    OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: light switch on side lights
+    OvmsMetricBool* m_sidelights = nullptr;      // xvg.v.e.sidelights: side lights (also on with the low beam)
     // Metric index for a driver / passenger based signal. seat: 0 driver, 1 passenger, 2 rear driver
     // side, 3 rear passenger side. LHD: the same; RHD: left and right swapped.
     uint8_t SideIndex(uint8_t seat) const { return m_rhd ? (uint8_t)(seat ^ 1) : seat; }
