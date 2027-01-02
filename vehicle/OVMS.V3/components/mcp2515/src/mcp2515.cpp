@@ -1270,6 +1270,28 @@ void mcp2515::SetTransceiverMode(CAN_mode_t mode)
   }
 
 /**
+ * GetAcceptanceFilterDesc: describe the acceptance filter in human readable text
+ */
+bool mcp2515::GetAcceptanceFilterDesc(std::string &buffer)
+  {
+  const mcp2515_filter_config_t cfg = m_filter_cfg;
+  buffer.clear();
+  if (IsFilterEmpty(cfg))
+    return true;
+
+  for (int i = 0; i < 6; i++)
+    {
+    const auto& filter = cfg.filter[i].b;
+    const auto& mask = cfg.mask[(i < 2) ? 0 : 1].b;
+    if (filter.exide)
+      AddFilterDesc(buffer, CAN_frame_ext, filter.sid << 18 | filter.eid, mask.sid << 18 | mask.eid);
+    else
+      AddFilterDesc(buffer, CAN_frame_std, filter.sid, mask.sid, filter.eid & 0xffff, mask.eid & 0xffff);
+    }
+  return true;
+  }
+
+/**
  * GetErrorFlagsDesc: decode error flags into human readable text
  */
 bool mcp2515::GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags)

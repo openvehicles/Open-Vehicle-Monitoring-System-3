@@ -347,6 +347,11 @@ class canbus : public pcp, public InternalRamAllocated
     CAN_errorstate_t GetErrorState();
     const char* GetErrorStateName();
     virtual bool GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags);
+    virtual bool GetAcceptanceFilterDesc(std::string &buffer);
+
+  protected:
+    static void AddFilterDesc(std::string &buffer, CAN_frame_format_t format, uint32_t id, uint32_t idmask,
+      uint16_t data=0, uint16_t datamask=0, bool rtr=false);
 
   public:
     CAN_speed_t m_speed;
