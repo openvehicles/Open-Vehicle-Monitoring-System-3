@@ -34,6 +34,9 @@
 //    request. Nothing is read automatically while driving.
 //  - can1 runs only while the car is CHARGING (car-state model, passive evidence) or for `xvg obd read`, and is
 //    stopped again afterwards. It is never used to wake the car.
+//  - On cars with the adaptation "OBD Alarm" active, requests set off the anti-theft alarm while it is armed. Config
+//    `xvg obd.enable.alarm_armed` = no (default yes) keeps can1 off while the alarm is armed (see ObdAlarmReason).
+//    The energy from the mains is then not counted (ChargeEnergyPublish).
 //  - Send gate, checked at the start of every poll round (PollerStateTicker): the poll list is installed
 //    only while a KCAN or FCAN frame and a gateway frame arrived within VWEGOLF_OBD_GATE_MS. Removing the
 //    list takes effect at once, so a closed gate stops the very round it is detected in.
@@ -144,6 +147,8 @@ static M* ObdMetric(const char* name, Args... args) {
 static const char* const kPausedManual = "paused (xvg obd pause)";
 static const char* const kPausedErrors = "paused (can1 errors)";
 static const char* const kForeignTester = "another tester on can1";
+static const char* const kAlarmArmed = "anti-theft alarm armed";
+static const char* const kAlarmUnknown = "anti-theft alarm state not known";
 
 // Diagnostic traffic: 11-bit 0x700-0x7FF (OBD 0x7DF / 0x7E0-0x7EF and VW's 0x7xx addresses), and on 29 bits the
 // ISO 15765-4 normal fixed addressing (0x18DA.... / 0x18DB....) and VW's diagnostic ids (0x17FC.... / 0x17FE....).
@@ -224,6 +229,7 @@ void OvmsVehicleVWeGolf::ObdInit(OvmsCommand* cmd_xvg) {
 
 void OvmsVehicleVWeGolf::ObdConfigChanged() {
     m_obd_enabled = MyConfig.GetParamValueBool("xvg", "obd.enable", false);
+    m_obd_alarm_armed_ok = MyConfig.GetParamValueBool("xvg", "obd.enable.alarm_armed", true);
 }
 
 void OvmsVehicleVWeGolf::ObdShutdown() {
@@ -377,8 +383,8 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
         m_obd_mode_lost_ticks = 0;
     }
 
-    const bool want = m_obd_enabled && !m_obd_can1_busy && !m_obd_start_failed && m_obd_pause == OBD_PAUSE_NONE &&
-                      (m_car_state == VWEGOLF_CHARGING || ObdReadAllowsCan1());
+    const char* off = ObdOffReason();
+    const bool want = !off && !m_obd_can1_busy && !m_obd_start_failed;
 
     switch (m_obd_can1) {
         case OBD_CAN1_OFF:
@@ -387,8 +393,7 @@ void OvmsVehicleVWeGolf::ObdTicker1() {
         case OBD_CAN1_SETTLING:
         case OBD_CAN1_READY:
             if (!want) {
-                ObdBeginStop(!m_obd_enabled ? "disabled" : m_obd_pause == OBD_PAUSE_MANUAL ? "paused"
-                                                         : "car not charging");
+                ObdBeginStop(off ? off : "can1 not available");
                 break;
             }
             // can1 error-passive or bus-off, outside the start-up window: pause until the car was off.
@@ -507,11 +512,28 @@ void OvmsVehicleVWeGolf::IncomingFrameCan1(CAN_frame_t* p_frame) {
     }
 }
 
-const char* OvmsVehicleVWeGolf::ObdGateClosedReason(uint32_t now) const {
+// Armed always counts. Not known (no 0x583 since the module started, a new value, or locked from inside and KCAN
+// silent): only the ignition proves that the alarm is not armed. m_kl15_on is cleared when KCAN goes silent, so it
+// can't be left over from before a sleep.
+const char* OvmsVehicleVWeGolf::ObdAlarmReason() const {
+    if (m_obd_alarm_armed_ok) return nullptr;
+    const int8_t armed = m_alarm_armed;
+    if (armed > 0) return kAlarmArmed;
+    if (armed < 0 && !m_kl15_on) return kAlarmUnknown;
+    return nullptr;
+}
+
+const char* OvmsVehicleVWeGolf::ObdOffReason() const {
     if (!m_obd_enabled) return "disabled (config xvg obd.enable)";
+    if (const char* alarm = ObdAlarmReason()) return alarm;
     if (m_obd_pause == OBD_PAUSE_MANUAL) return kPausedManual;
     if (m_obd_pause == OBD_PAUSE_ERROR) return kPausedErrors;
     if (m_car_state != VWEGOLF_CHARGING && !ObdReadAllowsCan1()) return "car not charging";
+    return nullptr;
+}
+
+const char* OvmsVehicleVWeGolf::ObdGateClosedReason(uint32_t now) const {
+    if (const char* off = ObdOffReason()) return off;
     if (m_obd_can1 != OBD_CAN1_READY) return "can1 not ready";
     if (ObdForeignActive(now)) return kForeignTester;
     if (!ObdFresh(m_obd_kcan_ms, VWEGOLF_OBD_GATE_MS, now) && !ObdFresh(m_obd_fcan_ms, VWEGOLF_OBD_GATE_MS, now))
@@ -791,7 +813,7 @@ void OvmsVehicleVWeGolf::ChargeMainsReading(const VWeGolfChargerReading& r) {
         StdMetrics.ms_v_charge_efficiency->Clear();
     if (m_obd_enabled) {
         ChargeEnergyBegin();
-        m_charge_grid_known = true;
+        m_charge_grid_known = !m_charge_grid_partial;
     }
     ChargeEnergyAdd(m_charge_grid, r.power_kw, 0);
 
@@ -896,6 +918,7 @@ void OvmsVehicleVWeGolf::ChargeEnergyBegin() {
         m_charge_total_base = StdMetrics.ms_v_charge_kwh_grid_total->AsFloat();
         m_charge_grid.kwh = m_charge_batt.kwh = 0;
         m_charge_grid_known = false;
+        m_charge_grid_partial = false;
         StdMetrics.ms_v_charge_kwh_grid->Clear();
     } else if (!m_charge_energy_loaded) {
         m_charge_grid.kwh = StdMetrics.ms_v_charge_kwh_grid->AsFloat();
@@ -931,6 +954,13 @@ void OvmsVehicleVWeGolf::ChargeEnergyAdd(ChargeEnergy& sum, float kw, uint32_t m
 
 void OvmsVehicleVWeGolf::ChargeEnergyPublish() {
     StdMetrics.ms_v_charge_kwh->SetValue((float)m_charge_batt.kwh);
+    // With can1 off while the alarm is armed, the mains sum misses that time: not shown until the next charge, also if
+    // the setting changes meanwhile.
+    if (!m_obd_alarm_armed_ok) {
+        m_charge_grid_partial = true;
+        m_charge_grid_known = false;
+        if (StdMetrics.ms_v_charge_kwh_grid->IsDefined()) StdMetrics.ms_v_charge_kwh_grid->Clear();
+    }
     // Without a mains reading (DC charging, charger not read) the mains energy is not known: the charge
     // notifications would show a defined value, also 0.
     if (!m_charge_grid_known) return;
@@ -1871,6 +1901,10 @@ void OvmsVehicleVWeGolf::ObdReadTicker() {
         ObdReadEnd("OBD diagnostics disabled");
         return;
     }
+    if (const char* alarm = ObdAlarmReason()) {  // armed since the start
+        ObdReadEnd(alarm);
+        return;
+    }
 
     if (m_read_phase == READ_WAKING) {
         // As `wakeup`: woken once the battery-control unit is heard on KCAN.
@@ -2141,6 +2175,10 @@ void OvmsVehicleVWeGolf::ObdCommandRead(OvmsWriter* writer, bool wake, uint8_t k
     char buf[112];
     if (!m_obd_enabled) {
         refused = "OBD diagnostics are disabled (config set xvg obd.enable yes)";
+    } else if (const char* alarm = ObdAlarmReason()) {
+        // Also with `wake`: the car is not woken.
+        snprintf(buf, sizeof(buf), "%s, unlock the car first (config xvg obd.enable.alarm_armed)", alarm);
+        refused = buf;
     } else if (m_obd_pause == OBD_PAUSE_MANUAL) {
         refused = "paused (xvg obd resume)";
     } else if (m_obd_pause == OBD_PAUSE_ERROR) {
@@ -2214,6 +2252,11 @@ void OvmsVehicleVWeGolf::ObdCommandStatus(OvmsWriter* writer) {
     const uint32_t now = VWeGolfNowMs();
     writer->printf("OBD diagnostics: %s\n", m_obd_enabled ? "enabled" : "disabled (config set xvg obd.enable yes)");
     writer->printf("Car state:       %s\n", VWeGolfCarStateName(m_car_state));
+    if (!m_obd_alarm_armed_ok) {
+        const char* alarm = ObdAlarmReason();
+        writer->printf("Alarm:           %s (config xvg obd.enable.alarm_armed)\n",
+                       alarm ? alarm : "not armed, requests allowed");
+    }
 
     const char* can1;
     switch (m_obd_can1) {

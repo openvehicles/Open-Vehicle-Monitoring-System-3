@@ -31,6 +31,7 @@
 #ifndef __EVENT_H__
 #define __EVENT_H__
 
+#include <atomic>
 #include <string>
 #include <functional>
 #include <map>
@@ -60,6 +61,7 @@ class EventCallbackEntry
   public:
     std::string m_caller;
     EventCallback m_callback;
+    std::atomic<bool> m_deregistered;     // true = don't call anymore, about to be deleted
   };
 
 typedef std::list<EventCallbackEntry*> EventCallbackList;
@@ -161,8 +163,9 @@ class OvmsEvents
     static void SignalScheduledEvent(TimerHandle_t timer);
 
   protected:
-    EventMap m_map;
-    OvmsRecMutex m_map_mutex;
+    EventMap m_map;                       // Note: only modified by the EventTask
+    EventCallbackList m_pending;          // Handlers queued for being added to m_map
+    OvmsRecMutex m_map_mutex;             // Protects m_map & m_pending, never held while running callbacks
     TimerList m_timers;
     TimerStatusMap m_timer_active;
     OvmsMutex m_timers_mutex;

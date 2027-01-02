@@ -81,6 +81,20 @@ Open Vehicle Monitor System v3 - Change log
     alert is on by default ([vehicle] flatbed.alarmdistance, 500 m, 0 = off).
     v.p.gpslock now needs a real GPS fix, and without a fix the last position is kept.
     If the GPS of the modem is enabled, it is used while it has a fix, otherwise the car's (v.p.gpsmode "CAR").
+- VW e-Golf: alert when the anti-theft alarm goes off, and when it stops (v.e.alarm, events
+    vehicle.alarm.on / vehicle.alarm.off).
+- VW e-Golf: OBD diagnostics can stay off while the anti-theft alarm is armed. On cars with the
+    adaptation "OBD Alarm" active in control unit 09, OBD requests set off the alarm while the car is
+    locked. With the new setting at "no", can1 stays off while the alarm is armed, xvg obd read / ident
+    are refused, and v.c.kwh.grid is not counted. The default does not change anything. See the
+    warning in the e-Golf user guide before you enable the OBD diagnostics.
+  New config:
+    [xvg] obd.enable.alarm_armed     -- OBD diagnostics also while the alarm is armed (default: yes)
+- VW e-Golf: more standard metrics: range with a full battery (v.b.range.full), output of the DC-DC converter
+    (v.c.12v.voltage, v.c.12v.current, v.c.12v.power), power from the charging station (v.c.pilot), next inspection
+    (v.e.serv.range, v.e.serv.time), blower, air recirculation and air direction (v.e.cabinfan, v.e.cabinintake,
+    v.e.cabinvent) and low beam (v.e.headlights).
+    v.b.range.ideal now is the range for the current SOC. It was the range with a full battery before.
 - smart EQ: added ED4scan Data web UI page (`/xsq/ed4scan`, Vehicle → ED4scan Data) displaying
     live BMS, EVC and OBL diagnostic data analogous to `xsq ed4scan` (serial/ident numbers, SOH,
     HV contactor cycles, SOC kernel & recalibration, battery state, 12V DCDC, OBL charger/leakage,

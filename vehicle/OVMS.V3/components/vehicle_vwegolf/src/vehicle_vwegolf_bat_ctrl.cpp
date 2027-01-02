@@ -1254,6 +1254,9 @@ void VWeGolfBatteryControl::HandlePlugState(const uint8_t* body, uint16_t len, c
     m_ms_plug_supply->SetValue(supply);
     m_ms_plug_lock->SetValue(lock);
     m_ms_plug_lockerror->SetValue(lockerr);
+    // Only inactive and active were seen on the car. What the car means with "charging station connected" and "init" is
+    // not known, so they keep the last value: a change sends vehicle.charge.pilot.on / .off.
+    if (ps.supplyState <= 1) StandardMetrics.ms_v_charge_pilot->SetValue(ps.supplyState == 1);
 
     if (changed)
         ESP_LOGI(TAG, "PlugState 0x10 (%s): %s | plug: %s | supply: %s | lock: %s | lock error: %s",

@@ -63,9 +63,10 @@ Select the VW e-Golf vehicle module. OVMS shows data when the car is awake.
 To use the optional OBD diagnostics:
 
 1. Make sure that the OBD CAN is connected to can1 (see `Adapter`_).
-2. Enter ``config set xvg obd.enable yes``.
-3. Charge the car for a minimum of 10 minutes.
-4. Enter ``xvg obd status``. Make sure that "Battery health" shows a capacity in Ah.
+2. Read the warning about the anti-theft alarm in `OBD Diagnostics (optional)`_.
+3. Enter ``config set xvg obd.enable yes``.
+4. Charge the car for a minimum of 10 minutes.
+5. Enter ``xvg obd status``. Make sure that "Battery health" shows a capacity in Ah.
 
 If ``xvg.b.variant`` shows 0, set the battery variant (see `Battery Variant`_).
 
@@ -81,7 +82,7 @@ Vehicle Cable               Harness adapter for the J533 gateway module (see `Ad
 GSM Antenna                 1000500 Open Vehicles OVMS GSM Antenna (or compatible)
 GPS Antenna                 1020200 Universal GPS Antenna (or compatible)
 SOC Display                 Yes
-Range Display               Yes
+Range Display               Yes (see `Range`_)
 Cabin Pre-heat/cool Control Yes (see `Cabin Climate Control`_)
 GPS Location                Yes, from the car (see `GPS`_)
 Speed Display               Yes
@@ -96,7 +97,8 @@ Window Heating              Yes (see `Window Heating`_)
 Lock/Unlock Vehicle         No
 Valet Mode Control          No
 12V Charging Status         Yes (see `12V Charging Status`_)
-Doors, Windows, Lights      Doors, locks, window positions, bonnet, side lights (see `Doors, Windows and Lights`_)
+Doors, Windows, Lights      Doors, locks, window positions, bonnet, lights (see `Doors, Windows and Lights`_)
+Next Inspection             Distance and date (see `Next Inspection`_)
 Battery Health              Yes, with the OBD diagnostics (see `Battery Health`_)
 Web Pages                   Battery Monitor and e-Golf Dashboard (see `Web Pages`_)
 =========================== ==============
@@ -152,6 +154,24 @@ uses the first position with a good signal quality as the parking position.
   The car sends GPS data only while it is awake. While the car sleeps, the theft alert operates only with the modem
   GPS. To get the theft alert while the car sleeps, use the modem GPS.
 
+-----
+Range
+-----
+
+=========================== ==========================================================================
+Metric                      Meaning
+=========================== ==========================================================================
+``v.b.range.est``           Range that the instrument cluster shows
+``v.b.range.full``          Range with a full battery
+``v.b.range.ideal``         The part of ``v.b.range.full`` for the current SOC
+=========================== ==========================================================================
+
+* The car calculates ``v.b.range.full`` from the average consumption. Thus the value changes when the average
+  consumption changes.
+* The distance unit in the infotainment system (km or miles) has no effect on these metrics.
+* With the OBD diagnostics, OVMS also calculates ``v.b.range.speed``: the range that the battery gains or loses in
+  one hour.
+
 -------------------
 12V Charging Status
 -------------------
@@ -167,6 +187,19 @@ When KCAN has no traffic for 10 s, OVMS clears the HV system condition. During a
 metric thus stays set.
 
 OVMS Power Management (``power`` config) uses this metric to find if the 12V battery gets a charge.
+
+These metrics show the output of the DC-DC converter (KCAN frame 0x3B1):
+
+=========================== ==========================================================================
+Metric                      Meaning
+=========================== ==========================================================================
+``v.c.12v.voltage``         Output voltage
+``v.c.12v.current``         Output current, for the 12V battery and all 12V consumers of the car
+``v.c.12v.power``           Output power
+=========================== ==========================================================================
+
+OVMS updates these values only while KCAN is awake. While KCAN is asleep, OVMS keeps the last values. When the 12V
+battery does not get a charge (``v.e.charging12v`` = ``no``), OVMS sets the current and the power to 0.
 
 ---------
 Car State
@@ -196,9 +229,11 @@ Metric                           Meaning
 ================================ =========================================================================
 ``v.d.fl`` … ``v.d.rr``          Door open (standard metrics), ``v.d.trunk`` tailgate, ``v.d.hood`` bonnet
 ``v.e.locked``                   All doors locked (key fob, keyless entry or central-lock button)
+``v.e.alarm``                    Anti-theft alarm has gone off
 ``xvg.v.d.lock.fl`` … ``rr``     Door locked, per door
 ``xvg.v.d.window.fl`` … ``rr``   Window position in % open (0 = closed, 100 = fully open, -1 = not seen yet)
-``xvg.v.e.sidelights``           Light switch in the side-light position
+``v.e.headlights``               Low beam, also when the automatic headlights switch it on
+``xvg.v.e.sidelights``           Side lights, also on with the low beam
 ``xvg.v.rhd``                    Steering side reported by the car: ``yes`` = right-hand drive
 ================================ =========================================================================
 
@@ -211,9 +246,13 @@ Metric                           Meaning
   show them as left and right. This is tested on a left-hand-drive car and on a right-hand-drive car (UK). If a
   value shows on the wrong side, please report it in a
   `GitHub issue <https://github.com/openvehicles/Open-Vehicle-Monitoring-System-3/issues>`_.
-* After a module restart, the door metrics have no value until the car sends them. The per-door lock metrics and
-  ``xvg.v.e.sidelights`` show ``no`` until the car sends them, also if a door is locked. The window metrics show -1.
-  ``v.e.locked`` keeps its value over a restart.
+* After a module restart, the door metrics and ``v.e.headlights`` have no value until the car sends them. The
+  per-door lock metrics and ``xvg.v.e.sidelights`` show ``no`` until the car sends them, also if a door is locked.
+  The window metrics show -1. ``v.e.locked`` keeps its value over a restart.
+* When the anti-theft alarm goes off, OVMS sets ``v.e.alarm`` to ``yes`` and sends an alert. OVMS sends a second alert
+  when the alarm stops. The first alert comes 1 to 2 seconds after the car reports the alarm.
+* ``v.e.alarm`` does not show if the alarm is armed. The panic button of the key fob and the hazard lights do not
+  change it.
 
 -------
 Driving
@@ -227,6 +266,21 @@ Metric                      Meaning
 ``xvg.v.recup``             Recuperation level: 0 = D0 (no recuperation), 1–3 = D1–D3, 4 = B.
                             -1 = not in D or B, or the car is asleep
 =========================== ==========================================================================
+
+---------------
+Next Inspection
+---------------
+
+OVMS gets the data of the next inspection from the car while KCAN is awake.
+
+=========================== ==========================================================================
+Metric                      Meaning
+=========================== ==========================================================================
+``v.e.serv.range``          Distance to the next inspection
+``v.e.serv.time``           Date of the next inspection. The time of day is always 12:00.
+=========================== ==========================================================================
+
+If the inspection is overdue, the distance is negative and the date is in the past.
 
 ------------
 Temperatures
@@ -263,6 +317,17 @@ Cabin Climate Control
 * If the ignition is on when a scheduled climate start is due, OVMS tries again every 10 s while the schedule is
   active. When the car is ready to drive (READY), the schedule stops.
 * Climate control heats or cools the cabin only. For window heating, see `Window Heating`_.
+
+These metrics show the settings of the climate control unit while KCAN is awake:
+
+=========================== ==========================================================================
+Metric                      Meaning
+=========================== ==========================================================================
+``v.e.cabinfan``            Blower in %. The blower has 7 steps: 0 = off, step 1 = 14 %, step 7 = 100 %.
+``v.e.cabinintake``         ``recirc`` = air recirculation, ``fresh`` = outside air
+``v.e.cabinvent``           Air direction: ``screen``, ``face``, ``feet`` or a list, for example
+                            ``face,feet``. ``auto`` = the car controls the air direction.
+=========================== ==========================================================================
 
 --------------
 Window Heating
@@ -416,6 +481,7 @@ Metric                              Meaning
 ``xvg.v.c.bcu.raw``                 The car's charge status bytes, for diagnosis
 ``xvg.v.c.plug.state``              ``plugged`` / ``unplugged``
 ``xvg.v.c.plug.supply``             Power supply: ``inactive``, ``active``, ``charging station connected``
+``v.c.pilot``                       ``yes`` = the charging station supplies power, ``no`` = it does not
 ``xvg.v.c.plug.lock``               Charge port lock: ``locked`` / ``unlocked``
 ``xvg.v.c.plug.lockerror``          Charge port lock error: ``no error``, ``auto-lock error``, ``unlock error``
 =================================== =========================================================================
@@ -452,7 +518,8 @@ has no traffic for 10 s, OVMS takes these values from FCAN:
 
 Notes:
 
-* The range estimate is not in this list. It keeps its last value until KCAN wakes up.
+* ``v.b.range.est`` and ``v.b.range.full`` are not in this list. They keep their last values until KCAN wakes up.
+  ``v.b.range.ideal`` continues to follow the SOC.
 * FCAN sends approximately 900 frames per second. A hardware filter in the CAN controller lets only the frames above
   through (approximately 70 per second). Thus the CPU load stays low. OVMS sets the filter again each time ``can2``
   starts, for example after ``can can2 start``. For a capture without the filter, clear it with
@@ -521,6 +588,27 @@ OBD Diagnostics (optional)
 OVMS can read battery and charge data from the control units of the car through the OBD CAN. OVMS only reads
 data. It does not write data, change the coding or adaptations, or erase fault codes.
 
+.. warning::
+  On some cars, OBD requests cause an anti-theft alarm while the car is locked. This can occur if the adaptation
+  "OBD Alarm" in control unit 09 is active. Examine this adaptation with VCDS or OBDeleven before you set the
+  diagnostics to on. The setting is not the same on all cars. Some cars have the factory setting ``not_active``.
+
+  If the adaptation is active, you have three options:
+
+  * Keep the diagnostics off.
+  * Enter ``config set xvg obd.enable.alarm_armed no``. OVMS then sends no OBD requests while the alarm is armed
+    (see `Anti-Theft Alarm`_).
+  * Set the adaptation ``IDE04928-ENG142249-Anti-theft protection-OBD Alarm`` to ``not_active``. The car then does
+    not give an alarm if a person uses the OBD port while the car is locked. The other alarm functions do not
+    change.
+
+  To do a test after you set the diagnostics to on:
+
+  1. Start a charge without a departure timer.
+  2. Lock the car.
+  3. Stay near the car for 2 minutes.
+  4. If the alarm starts, unlock the car. Then enter ``config set xvg obd.enable no``.
+
 * The diagnostics are off by default. To set them to on, enter ``config set xvg obd.enable yes``. The read
   commands also need this setting.
 * OVMS reads automatically only while the car charges. It does not read automatically while you drive, and it
@@ -541,6 +629,35 @@ To send your own diagnostic requests on can1:
 5. Send your requests, for example with ``obdii can1 request``.
 6. Enter ``can can1 stop``.
 7. Enter ``xvg obd resume``.
+
+Anti-Theft Alarm
+^^^^^^^^^^^^^^^^
+
+The setting ``xvg obd.enable.alarm_armed`` applies only if the diagnostics are on:
+
+* ``yes`` (default): OVMS also reads while the alarm is armed.
+* ``no``: OVMS keeps can1 off while the alarm is armed. The alarm is armed when you lock the car with the key fob
+  or at the door handle.
+
+If you set it to ``no``:
+
+* OVMS reads no OBD data while the car charges with the alarm armed.
+* The automatic battery health read starts after 5 minutes of the charge. If the alarm is armed at that time, OVMS
+  reads the data when you unlock the car, if the car still charges.
+* OVMS does not count the energy from the mains (``v.c.kwh.grid``).
+* You can use ``xvg obd read`` when the car is unlocked or switched on. This command reads the battery data, but not
+  the mains values of an AC charge.
+* OVMS refuses ``xvg obd read`` and ``xvg obd ident`` while the alarm is armed. It does not wake the car.
+* After a restart of the OVMS module, OVMS does not know the alarm state. It reads no data until the car sends the
+  alarm state or until you switch on the ignition.
+* If you lock the car from inside, OVMS stops the OBD requests when the car's CAN bus goes to sleep.
+* If you lock the car during a read, OVMS stops the read. OVMS cannot cancel a request that it sent before you
+  locked the car.
+
+``xvg obd status`` shows the alarm state if the setting is ``no``.
+
+Automatic Reads
+^^^^^^^^^^^^^^^
 
 While the car charges, OVMS reads this data:
 
