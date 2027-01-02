@@ -32,11 +32,13 @@
 static const char *TAG = "cellular";
 
 #include <string.h>
+#include <cctype>
 #include <algorithm>
 #include <functional>
 #include <codecvt>
 #include <locale>
 #include "ovms_cellular.h"
+#include "ovms_sms.h"
 #include "ovms_peripherals.h"
 #include "ovms_netmanager.h"
 #include "metrics_standard.h"
@@ -44,7 +46,7 @@ static const char *TAG = "cellular";
 #include "ovms_events.h"
 #include "ovms_notify.h"
 #include "ovms_boot.h"
-#include "ovms_config.h"
+#include "ovms_module.h"
 #include "ovms_time.h"
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -344,7 +346,13 @@ modem::modem(const char* name, uart_port_t uartnum, int baud, int rxpin, int txp
   m_state1_userdata = 0;
   m_netmode_ppp_wait = 0;
   m_line_unfinished = -1;
+  m_line_unfinished_ticks = 0;
   m_line_buffer.clear();
+  m_sms_poll_pending = false;
+  m_sms_polled_reg = false;
+  m_sms_poll_retry_ticks = 0;
+  m_sms_poll_retries = 0;
+  m_sms_poll_task_running = false;
   m_netreg = Unknown;
   for (size_t k=0; k<CELLULAR_NETREG_COUNT; k++) { m_netreg_d[k] = Unknown; }
   m_netreg_retry_ticks = 0;
@@ -688,6 +696,24 @@ void modem::State1Enter(modem_state1_t newstate)
 
   ESP_LOGI(TAG, "State: Enter %s state",ModemState1Name(newstate));
 
+  if (newstate == PoweringOn || newstate == PoweringOff || newstate == PoweredOff || newstate == PowerOffOn)
+    {
+    m_line_unfinished = -1;
+    m_line_unfinished_ticks = 0;
+    m_line_buffer.clear();
+    m_sms_poll_pending = false;
+    m_sms_polled_reg = false;
+    m_sms_poll_retry_ticks = 0;
+    m_sms_poll_retries = 0;
+    }
+  else if (newstate == PoweredOn)
+    {
+    m_sms_poll_pending = true;
+    m_sms_polled_reg = false;
+    m_sms_poll_retry_ticks = 0;
+    m_sms_poll_retries = 0;
+    }
+
   // See if the driver want's to override our default behaviour
   if (m_driver->State1Enter(newstate)) {
     m_powermode = newstate == PoweredOn ? On : Off;
@@ -953,6 +979,28 @@ modem::modem_state1_t modem::State1Activity()
 
 modem::modem_state1_t modem::State1Ticker1()
   {
+  if (m_line_unfinished >= 0 && ++m_line_unfinished_ticks >= 2)
+    {
+    FlushUnfinishedSms();
+    }
+
+  if (m_sms_poll_retry_ticks > 0)
+    {
+    if (--m_sms_poll_retry_ticks == 0)
+      m_sms_poll_pending = true;
+    }
+
+  if (m_sms_poll_pending &&
+      m_mux != NULL && m_mux->IsMuxUp() && m_mux->IsChannelOpen(m_mux_channel_CMD) &&
+      !m_pincode_required &&
+      (m_state1 == NetWait || m_state1 == NetStart || m_state1 == NetHold || m_state1 == NetMode) &&
+      (m_netreg >= Registered || m_state1_ticker >= 3))
+    {
+    m_sms_poll_pending = false;
+    if (MyConfig.GetParamValueBool("modem", "enable.sms"))
+      RequestPollStoredSms();
+    }
+
   if ((m_mux != NULL)&&(m_mux->GoodFrameAge() > 180)&&(m_state1 != Development))
     {
     // Mux is up, but we haven't had a good MUX frame in 3 minutes.
@@ -1030,7 +1078,13 @@ modem::modem_state1_t modem::State1Ticker1()
           UpdateNetworkType();
           break;
         case 10:
-          tx("AT+CPIN?;+CREG=1;+CTZU=1;+CTZR=1;+CLIP=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;+AUTOCSQ=1,1;E0;S0=0\r\n");
+          tx("ATE0;S0=0;+CMEE=2;+CPIN?;+CREG=1;+CSQ\r\n");
+          tx("AT+CTZU=1;+CTZR=1\r\n");
+          tx("AT+CLIP=1\r\n");
+          tx("AT+AUTOCSQ=1,1\r\n");
+          break;
+        case 11:
+          tx("AT+CMGF=1;+CSDH=1;+CNMI=1,2,0,0,0\r\n");
           break;
         case 12:
           tx("AT+CGMR;+CICCID\r\n");
@@ -1181,6 +1235,384 @@ bool modem::StandardIncomingHandler(int channel, OvmsBuffer* buf)
   return result;
   }
 
+static bool IsAtResponseOrUrc(const std::string& s)
+  {
+  if (s == "OK" || s == "ERROR" || s == "RING" || s == "NO CARRIER" ||
+      s == "BUSY" || s == "NO DIALTONE" || s == "NO ANSWER" ||
+      s == "RDY" || s == "Call Ready" || s == "SMS Ready" || s == "PB DONE" ||
+      s == "AT" || startsWith(s, "AT+") || startsWith(s, "ATE") ||
+      startsWith(s, "ATD") || startsWith(s, "CONNECT") || startsWith(s, "$G"))
+    {
+    return true;
+    }
+  if (s.size() >= 4 && s[0] == '+')
+    {
+    size_t i = 1;
+    while (i < s.size() && std::isupper((unsigned char)s[i]))
+      ++i;
+    if (i >= 3 && i < s.size() && (s[i] == ':' || s[i] == ' '))
+      return true;
+    }
+  return false;
+  }
+
+bool modem::IsDuplicateSms(const std::string& sender, const std::string& timestamp, const std::string& text)
+  {
+  std::string norm_text = text;
+  while (!norm_text.empty() && (norm_text.back() == '\n' || norm_text.back() == '\r'))
+    norm_text.pop_back();
+
+  uint32_t now = monotonictime;
+  OvmsMutexLock lock(&m_sms_dedup_mutex);
+
+  while (!m_recent_sms.empty() && (now - m_recent_sms.front().seen_at) > 120)
+    m_recent_sms.pop_front();
+
+  for (size_t i = 0; i < m_recent_sms.size(); ++i)
+    {
+    if (m_recent_sms[i].sender == sender &&
+        m_recent_sms[i].timestamp == timestamp &&
+        m_recent_sms[i].text == norm_text)
+      {
+      return true;
+      }
+    }
+
+  if (m_recent_sms.size() >= 16)
+    m_recent_sms.pop_front();
+  SmsDedupEntry entry;
+  entry.sender = sender;
+  entry.timestamp = timestamp;
+  entry.text = norm_text;
+  entry.seen_at = now;
+  m_recent_sms.push_back(entry);
+  return false;
+  }
+
+static std::string FormatSmsTimestamp(const std::string& scts)
+  {
+  int yy = 0, MM = 0, dd = 0, hh = 0, mm = 0, ss = 0;
+  if (sscanf(scts.c_str(), "%2d/%2d/%2d,%2d:%2d:%2d", &yy, &MM, &dd, &hh, &mm, &ss) != 6)
+    return scts;
+  if (yy < 0 || yy > 99 || MM < 1 || MM > 12 || dd < 1 || dd > 31 ||
+      hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59)
+    return scts;
+
+  size_t comma = scts.find(',');
+  if (comma == std::string::npos)
+    return scts;
+  size_t tz_pos = scts.find_first_of("+-", comma);
+  if (tz_pos == std::string::npos || tz_pos + 2 >= scts.length())
+    return scts;
+
+  int quarters = atoi(scts.substr(tz_pos + 1, 2).c_str());
+  if (scts[tz_pos] == '-')
+    quarters = -quarters;
+  if (quarters < -48 || quarters > 56)
+    return scts;
+
+  int year = (yy >= 70) ? (1900 + yy) : (2000 + yy);
+  unsigned long jd = dd - 32075 + 1461L * (year + 4800 + (MM - 14) / 12) / 4
+                     + 367 * (MM - 2 - (MM - 14) / 12 * 12) / 12
+                     - 3 * ((year + 4900 + (MM - 14) / 12) / 100) / 4;
+  int64_t scts_sec = (int64_t)(jd - 2440588L) * 86400L + (hh * 3600) + (mm * 60) + ss;
+  int64_t utc_sec = scts_sec - (quarters * 15 * 60);
+
+  time_t rawtime = (time_t)utc_sec;
+  struct tm timeinfo;
+  struct tm* tmu = localtime_r(&rawtime, &timeinfo);
+  if (!tmu)
+    return scts;
+
+  char tb[32];
+  if (strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%S", tmu) == 0)
+    return scts;
+
+  char zbuf[16];
+  char out[64];
+  if (strftime(zbuf, sizeof(zbuf), "%Z", tmu) > 0 && strcmp(zbuf, "UTC") != 0 && zbuf[0] != '\0')
+    snprintf(out, sizeof(out), "%s %s", tb, zbuf);
+  else if (strftime(zbuf, sizeof(zbuf), "%z", tmu) > 0 && strcmp(zbuf, "+0000") != 0)
+    {
+    if (strlen(zbuf) == 5 && strcmp(zbuf + 3, "00") == 0)
+      snprintf(out, sizeof(out), "%s (UTC%.3s)", tb, zbuf);
+    else if (strlen(zbuf) == 5)
+      snprintf(out, sizeof(out), "%s (UTC%.3s:%s)", tb, zbuf, zbuf + 3);
+    else
+      snprintf(out, sizeof(out), "%s (UTC%s)", tb, zbuf);
+    }
+  else
+    snprintf(out, sizeof(out), "%s UTC", tb);
+
+  return std::string(out);
+  }
+
+void modem::ProcessReceivedSms(const std::string& sender, const std::string& timestamp, int coding, std::string data, const std::string& raw_sms)
+  {
+  std::string local_ts = FormatSmsTimestamp(timestamp);
+  ESP_LOGI(TAG, "SMS received from %s (%s) (%d bytes)", sender.c_str(), local_ts.c_str(), (int)data.size());
+  if (!MyConfig.GetParamValueBool("modem", "enable.sms"))
+    {
+    ESP_LOGI(TAG, "SMS processing disabled by user");
+    return;
+    }
+
+  // Check data coding scheme:
+  if ((coding & 15) >= 8 && (coding & 15) <= 11)
+    {
+    // data is hex encoded UCS-2 (UTF-16 subset), decode & convert to UTF-8:
+    size_t hexend = data.find_first_not_of("0123456789ABCDEFabcdef", 0);
+    std::u16string u16 = hexdecode_u16(data.substr(0, hexend));
+    data = std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t>{}.to_bytes(u16);
+    }
+
+  if (IsDuplicateSms(sender, timestamp, data))
+    {
+    ESP_LOGI(TAG, "Duplicate SMS from %s (%s) ignored", sender.c_str(), local_ts.c_str());
+    return;
+    }
+
+  if (!MySms.HandleIncomingSms(sender, local_ts, data))
+    {
+    // Forward non-command SMS to system & user:
+    ESP_LOGI(TAG, "SMS from %s (%s): %s", sender.c_str(), local_ts.c_str(), data.c_str());
+    MyEvents.SignalEvent("system.modem.received.sms", (void*)raw_sms.c_str(), raw_sms.size() + 1);
+    MyNotify.NotifyStringf("info", "modem.received.sms", "SMS From: %s\nDate: %s\n\n%s",
+      sender.c_str(), local_ts.c_str(), data.c_str());
+    }
+  }
+
+void modem::FlushUnfinishedSms()
+  {
+  if (m_line_unfinished < 0 || m_line_buffer.compare(0, 6, "+CMT: ") != 0)
+    return;
+
+  size_t eoh = m_line_buffer.find('\n');
+  if (eoh == string::npos)
+    {
+    m_line_unfinished = -1;
+    m_line_unfinished_ticks = 0;
+    m_line_buffer.clear();
+    return;
+    }
+
+  std::string header = m_line_buffer.substr(6, eoh - 6);
+  std::vector<std::string> smsinfo = readCSVRow(header);
+  if (smsinfo.size() >= 3 && smsinfo.size() < 10)
+    {
+    std::string data = m_line_buffer.substr(eoh + 1);
+    while (!data.empty() && (data.back() == '\n' || data.back() == '\r'))
+      data.pop_back();
+    ProcessReceivedSms(smsinfo[0], smsinfo[2], 0, data, m_line_buffer);
+    }
+  else
+    {
+    ESP_LOGW(TAG, "Incomplete +CMT SMS timed out, discarding");
+    }
+
+  m_line_unfinished = -1;
+  m_line_unfinished_ticks = 0;
+  m_line_buffer.clear();
+  }
+
+void modem::ScheduleSmsPollRetry()
+  {
+  if (m_sms_poll_retries < 3)
+    {
+    m_sms_poll_retries++;
+    m_sms_poll_retry_ticks = 5;
+    }
+  }
+
+bool modem::SendSmsAtCommand(const std::string& at_cmd, std::string& output, int timeout_ms)
+  {
+  if (m_powermode != On && m_powermode != Devel)
+    return false;
+
+  OvmsMutexLock lock(&m_cmd_mutex, 3000);
+  if (!lock.IsLocked())
+    return false;
+
+  m_cmd_output.clear();
+  m_cmd_running = true;
+
+  if (!txcmd(at_cmd.c_str(), at_cmd.length()))
+    {
+    m_cmd_running = false;
+    m_cmd_output.clear();
+    return false;
+    }
+
+  bool done = m_cmd_done.Take(pdMS_TO_TICKS(timeout_ms));
+  m_cmd_running = false;
+  output = m_cmd_output;
+  m_cmd_output.clear();
+  return done;
+  }
+
+void modem::SmsPollTaskEntry(void* pvParameters)
+  {
+  modem* me = (modem*)pvParameters;
+  me->PollStoredSmsTask();
+  me->m_sms_poll_task_running = false;
+  vTaskDelete(NULL);
+  }
+
+void modem::RequestPollStoredSms()
+  {
+  if (m_sms_poll_task_running)
+    return;
+  m_sms_poll_task_running = true;
+  TaskHandle_t task = NULL;
+  if (xTaskCreatePinnedToCore(SmsPollTaskEntry, "OVMS SMS Poll", 4096, this,
+      CONFIG_OVMS_SYS_COMMAND_PRIORITY, &task, CORE(1)) != pdPASS)
+    {
+    m_sms_poll_task_running = false;
+    ESP_LOGE(TAG, "Failed to create SMS poll task");
+    return;
+    }
+  AddTaskToMap(task);
+  }
+
+void modem::PollStoredSmsTask()
+  {
+  if (!MyConfig.GetParamValueBool("modem", "enable.sms"))
+    return;
+  if (m_mux == NULL || !m_mux->IsMuxUp() || !m_mux->IsChannelOpen(m_mux_channel_CMD))
+    return;
+
+  std::string out;
+  if (!SendSmsAtCommand("AT+CMGF=1;+CSDH=1\r\n", out, 5000) ||
+      out.find("ERROR") != std::string::npos)
+    {
+    ESP_LOGW(TAG, "Failed to prepare stored SMS read (CMGF/CSDH): %s", out.c_str());
+    ScheduleSmsPollRetry();
+    return;
+    }
+
+  std::string cnmi_out;
+  if (!SendSmsAtCommand("AT+CNMI=1,2,0,0,0\r\n", cnmi_out, 5000) ||
+      cnmi_out.find("ERROR") != std::string::npos)
+    {
+    ESP_LOGD(TAG, "CNMI setup returned: %s", cnmi_out.c_str());
+    }
+
+  out.clear();
+  if (!SendSmsAtCommand("AT+CMGL=\"ALL\"\r\n", out, 7000) ||
+      out.find("+CMS ERROR") != std::string::npos ||
+      out.find("+CME ERROR") != std::string::npos)
+    {
+    ESP_LOGW(TAG, "Failed to read stored SMS (AT+CMGL): %s", out.c_str());
+    ScheduleSmsPollRetry();
+    return;
+    }
+
+  std::vector<std::string> lines;
+  size_t pos = 0;
+  while (pos < out.size())
+    {
+    size_t nl = out.find('\n', pos);
+    std::string l = (nl == std::string::npos) ? out.substr(pos) : out.substr(pos, nl - pos);
+    if (!l.empty() && l.back() == '\r')
+      l.pop_back();
+    lines.push_back(l);
+    if (nl == std::string::npos)
+      break;
+    pos = nl + 1;
+    }
+
+  struct StoredSmsItem
+    {
+    int index;
+    int coding;
+    std::string sender;
+    std::string timestamp;
+    std::string text;
+    };
+  std::vector<StoredSmsItem> items;
+
+  for (size_t i = 0; i < lines.size(); ++i)
+    {
+    if (lines[i].compare(0, 7, "+CMGL: ") != 0)
+      continue;
+    std::vector<std::string> fields = readCSVRow(lines[i].substr(7));
+    if (fields.size() < 5)
+      continue;
+
+    int index = atoi(fields[0].c_str());
+    const std::string& stat = fields[1];
+    bool is_received = (stat.compare(0, 3, "REC") == 0 || stat == "0" || stat == "1");
+    int coding = 0;
+    bool has_length = false;
+    int length = -1;
+    if (fields.size() >= 12)
+      {
+      // With AT+CSDH=1 (3GPP TS 27.005):
+      // +CMGL: <index>,<stat>,<oa/da>,<alpha>,<scts>,<tooa/toda>,<fo>,<pid>,<dcs>,<sca>,<tosca>,<length>
+      coding = atoi(fields[8].c_str());
+      if (!fields[11].empty())
+        {
+        has_length = true;
+        length = atoi(fields[11].c_str());
+        }
+      }
+    else if (fields.size() == 7 && !fields[6].empty())
+      {
+      has_length = true;
+      length = atoi(fields[6].c_str());
+      }
+    bool is_ucs2 = ((coding & 15) >= 8 && (coding & 15) <= 11);
+
+    std::string body;
+    size_t j = i + 1;
+    while (j < lines.size())
+      {
+      if (!is_ucs2 && has_length && length >= 0 && (int)body.size() >= length)
+        break;
+      if (lines[j].compare(0, 7, "+CMGL: ") == 0)
+        break;
+      if ((lines[j] == "OK" || lines[j] == "ERROR" ||
+           startsWith(lines[j], "+CMS ERROR") || startsWith(lines[j], "+CME ERROR")) &&
+          j + 1 == lines.size())
+        break;
+      if (!body.empty())
+        body.push_back('\n');
+      body.append(lines[j]);
+      ++j;
+      }
+    i = j - 1;
+
+    if (!is_received || index < 0)
+      continue;
+    if (!is_ucs2 && has_length && length >= 0 && (int)body.size() > length)
+      body.resize((size_t)length);
+
+    StoredSmsItem item;
+    item.index = index;
+    item.coding = coding;
+    item.sender = fields[2];
+    item.timestamp = fields[4];
+    item.text = body;
+    items.push_back(item);
+    }
+
+  if (items.empty())
+    return;
+
+  ESP_LOGI(TAG, "Found %u stored SMS in modem/SIM", (unsigned)items.size());
+  for (size_t i = 0; i < items.size(); ++i)
+    {
+    char delcmd[32];
+    snprintf(delcmd, sizeof(delcmd), "AT+CMGD=%d\r\n", items[i].index);
+    std::string delout;
+    if (!SendSmsAtCommand(delcmd, delout, 5000) || delout.find("ERROR") != std::string::npos)
+      ESP_LOGW(TAG, "Failed to delete stored SMS #%d: %s", items[i].index, delout.c_str());
+
+    std::string raw_sms = "+CMT: \"" + items[i].sender + "\",\"\",\"" + items[i].timestamp + "\"\n" + items[i].text;
+    ProcessReceivedSms(items[i].sender, items[i].timestamp, items[i].coding, items[i].text, raw_sms);
+    }
+  }
+
 void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
   {
   if (line.length() == 0)
@@ -1197,16 +1629,33 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
       }
     }
 
+  // If accumulating a 3-field pre-CSDH=1 +CMT: SMS (no length) and a new AT response/URC arrives,
+  // flush the accumulated SMS first so the URC/response is processed independently:
+  if (m_line_unfinished == channel && m_line_buffer.compare(0, 6, "+CMT: ") == 0)
+    {
+    size_t eoh = m_line_buffer.find('\n');
+    if (eoh != string::npos && eoh + 1 < m_line_buffer.size() && IsAtResponseOrUrc(line))
+      {
+      std::vector<std::string> hdr = readCSVRow(m_line_buffer.substr(6, eoh - 6));
+      if (hdr.size() >= 3 && hdr.size() < 10)
+        {
+        FlushUnfinishedSms();
+        }
+      }
+    }
+
   // expecting continuation of previous line?
   if (m_line_unfinished == channel)
     {
     m_line_buffer += line;
     m_line_buffer += "\n";
+    m_line_unfinished_ticks = 0;
     if (m_line_buffer.length() > 1000)
       {
       ESP_LOGE(TAG, "rx line buffer grown too long, discarding");
       m_line_buffer.clear();
       m_line_unfinished = -1;
+      m_line_unfinished_ticks = 0;
       return;
       }
     line = m_line_buffer;
@@ -1401,11 +1850,8 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
     //  Before modem init (+CSDH=1):
     //    +CMT: <oa>,[<alpha>],<scts>   !! no length !!
     //    <CR><LF><data>
-    //    This URC mode applies to SMS received while the modem was powered off,
-    //    as these are forwarded to the module as soon as the modem powers on,
-    //    i.e. even before the config init has been sent. As we don't get a length
-    //    and cannot identify the end, we skip these -- possibly solvable by reading
-    //    the SMS explicitly via AT+CMGL="ALL" after MUX init?
+    //    Flushed on next AT response/URC or after a 1-2s idle timeout;
+    //    stored SMS are also read via AT+CMGL="ALL" after MUX init.
     //  After modem init:
     //    +CMT: <oa>,[<alpha>],<scts>[,<tooa>,<fo>,<pid>,<dcs>,<sca>,<tosca>,<length>]
     //    <CR><LF><data>
@@ -1428,11 +1874,7 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
       }
 
     std::vector<std::string> smsinfo = readCSVRow(header);
-    if (smsinfo.size() != 10)
-      {
-      ESP_LOGW(TAG, "SMS received: malformed/unsupported header: %s", line.c_str());
-      }
-    else
+    if (smsinfo.size() == 10)
       {
       std::string sender = smsinfo[0];
       std::string timestamp = smsinfo[2];
@@ -1445,6 +1887,7 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
         if (m_line_unfinished < 0)
           {
           m_line_unfinished = channel;
+          m_line_unfinished_ticks = 0;
           m_line_buffer = line;
           m_line_buffer += "\n";
           }
@@ -1452,31 +1895,47 @@ void modem::StandardLineHandler(int channel, OvmsBuffer* buf, std::string line)
       else
         {
         // SMS text complete, process:
-        ESP_LOGI(TAG, "SMS received from %s (%s): %s", sender.c_str(), timestamp.c_str(), data.c_str());
-        if (!MyConfig.GetParamValueBool("modem", "enable.sms"))
-          {
-          ESP_LOGI(TAG, "SMS processing disabled by user");
-          }
-        else
-          {
-          // Check data coding scheme:
-          if ((coding & 15) >= 8 && (coding & 15) <= 11)
-            {
-            // data is hex encoded UCS-2 (UTF-16 subset), decode & convert to UTF-8:
-            size_t hexend = data.find_first_not_of("0123456789ABCDEFabcdef", 0);
-            std::u16string u16 = hexdecode_u16(data.substr(0, hexend));
-            data = std::wstring_convert<std::codecvt_utf8_utf16<char16_t>, char16_t>{}.to_bytes(u16);
-            }
-          
-          // Forward to system & user:
-          MyEvents.SignalEvent("system.modem.received.sms", (void*)m_line_buffer.c_str(),m_line_buffer.size()+1);
-          MyNotify.NotifyStringf("info", "modem.received.sms", "SMS From: %s\nDate: %s\n\n%s",
-            sender.c_str(), timestamp.c_str(), data.c_str());
-          }
+        std::string raw_sms = m_line_buffer.empty() ? line : m_line_buffer;
+        ProcessReceivedSms(sender, timestamp, coding, data, raw_sms);
         m_line_unfinished = -1;
+        m_line_unfinished_ticks = 0;
         m_line_buffer.clear();
         }
       }
+    else if (smsinfo.size() >= 3 && smsinfo.size() < 10)
+      {
+      // Pre-CSDH=1 format: +CMT: <oa>,[<alpha>],<scts> (no length)
+      // Buffer header + body line(s); flushed on next AT response/URC or 1-2s timeout.
+      if (m_line_unfinished < 0)
+        {
+        m_line_unfinished = channel;
+        m_line_unfinished_ticks = 0;
+        m_line_buffer = line;
+        m_line_buffer += "\n";
+        }
+      }
+    else
+      {
+      ESP_LOGW(TAG, "SMS received: malformed/unsupported header: %s", line.c_str());
+      m_line_unfinished = -1;
+      m_line_unfinished_ticks = 0;
+      m_line_buffer.clear();
+      }
+    }
+
+  // SMS stored in SIM/modem memory notification (URC):
+  else if (line.compare(0, 7, "+CMTI: ") == 0)
+    {
+    ESP_LOGI(TAG, "SMS stored notification received: %s", line.c_str());
+    m_sms_poll_pending = true;
+    m_sms_poll_retries = 0;
+    }
+
+  // SIM card PIN ready:
+  else if (line.compare(0, 12, "+CPIN: READY") == 0)
+    {
+    m_pincode_required = false;
+    m_sms_poll_pending = true;
     }
 
   // SIM card PIN code required:
@@ -2158,6 +2617,13 @@ void modem::SetNetworkRegistration(network_regtype_t regtype, network_registrati
       StdMetrics.ms_m_net_mdm_netreg->SetValue(v);
       UpdateNetworkType();
 
+      if (m_netreg >= Registered && !m_sms_polled_reg)
+        {
+        m_sms_polled_reg = true;
+        m_sms_poll_pending = true;
+        m_sms_poll_retries = 0;
+        }
+
       if (m_netreg == DeniedRegistration || m_netreg == NotRegistered)
         {
         m_netreg_retry_ticks = 10; // first retry after a short delay
@@ -2344,67 +2810,21 @@ void cellular_cmd(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc,
 
 void cellular_sendsms(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
   {
-  if (!MyConfig.GetParamValueBool("modem", "enable.sms"))
+  std::string text;
+  for (int k = 1; k < argc; k++)
     {
-    writer->puts("ERROR: SMS feature disabled!");
-    return;
+    if (k > 1)
+      text.push_back('\n');
+    text.append(argv[k]);
     }
-  
-  PowerMode pm = MyModem ? MyModem->GetPowerMode() : Off;
-  if (pm != On && pm != Devel)
-    {
-    writer->puts("ERROR: MODEM not powered on!");
-    return;
-    }
-  else
-    {
-    OvmsMutexLock lock(&MyModem->m_cmd_mutex, 3000);
-    if (!lock.IsLocked())
-      {
-      writer->puts("ERROR: MODEM command channel in use, please retry");
-      return;
-      }
 
-    MyModem->m_cmd_output.clear();
-    MyModem->m_cmd_running = true;
-
-    // Request SMS transmission:
-    std::string msg = "AT+CMGS=\"";
-    msg.append(argv[0]);
-    msg.append("\"\r");
-
-    if (!MyModem->txcmd(msg.c_str(), msg.length()))
-      {
-      writer->puts("ERROR: MODEM command channel not available!");
-      MyModem->m_cmd_running = false;
-      MyModem->m_cmd_output.clear();
-      return;
-      }
-
-    for (int k=1; k<argc; k++)
-      {
-      vTaskDelay(pdMS_TO_TICKS(20));
-      msg = argv[k];
-      msg.append(k == (argc-1) ? "\032" : "\n");
-      MyModem->txcmd(msg.c_str(), msg.length());
-      }
-
-    // Wait for command to finish:
-    bool done = MyModem->m_cmd_done.Take(pdMS_TO_TICKS(7000));
-
-    MyModem->m_cmd_running = false;
-
-    size_t outpos = MyModem->m_cmd_output.find_first_not_of("> \r\n");
-    if (outpos != std::string::npos)
-      msg = MyModem->m_cmd_output.substr(outpos);
-    else
-      msg = MyModem->m_cmd_output;
-    writer->write(msg.c_str(), msg.size());
-
-    if (!done) writer->puts("[TIMEOUT]");
-
-    MyModem->m_cmd_output.clear();
-    }
+  std::string resp;
+  bool done = MySms.SendSms(argv[0], text, &resp);
+  writer->write(resp.c_str(), resp.size());
+  if (!done && resp.compare(0, 6, "ERROR:") != 0)
+    writer->puts("[TIMEOUT]");
+  else if (done && !resp.empty() && resp.back() != '\n')
+    writer->puts("");
   }
 
 void cellular_sendussd(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int argc, const char* const* argv)
@@ -2637,6 +3057,8 @@ CellularModemInit::CellularModemInit()
   cmd_gps->RegisterCommand("start", "Start GPS/GNSS", modem_gps_start);
   cmd_gps->RegisterCommand("stop", "Stop GPS/GNSS", modem_gps_stop);
 
+  MySms.Init(cmd_cellular);
+
   MyConfig.RegisterParam("modem", "Modem Configuration", true, true);
   // Our instances:
   //   'driver': Driver to use (default: auto)
@@ -2645,6 +3067,9 @@ CellularModemInit::CellularModemInit()
   //   'apn.user': GSM username
   //   'apn.password': GMS password
   //   'enable.sms': Is SMS enabled? yes/no (default: yes)
+  //   'enable.sms.cmd': Allow shell commands via SMS? yes/no (default: no)
+  //   'sms.cmd.reply': Send SMS reply with command output? yes/no (default: yes)
+  //   'sms.whitelist': Comma-separated list of authorized sender phone numbers
   //   'enable.net': Is NET enabled? yes/no (default: yes)
   //   'enable.gps': Is GPS enabled? yes/no (default: no)
   //   'enable.gpstime': use GPS time as system time? yes/no (default: no)

@@ -202,10 +202,14 @@ modem::modem_state1_t simcom7670::State1Ticker1(modem::modem_state1_t state)
     switch (m_modem->m_state1_ticker)
       {
       case 10:
-        m_modem->tx("AT+CPIN?;+CREG=1;+CTZU=1;+CTZR=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;E0;S0=0\r\n");
+        m_modem->tx("ATE0;S0=0;+CMEE=2;+CPIN?;+CREG=1;+CSQ\r\n");
+        m_modem->tx("AT+CTZU=1;+CTZR=1\r\n");
         // PS/EPS registration URCs in a separate chain, so a potential
         // failure there cannot abort the core init above:
         m_modem->tx("AT+CGREG=1;+CEREG=1\r\n");
+        break;
+      case 11:
+        m_modem->tx("AT+CMGF=1;+CSDH=1;+CNMI=1,2,0,0,0\r\n");
         break;
       case 12:
         m_modem->tx("AT+CGMR;+CICCID\r\n");

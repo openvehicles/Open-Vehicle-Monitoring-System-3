@@ -138,7 +138,13 @@ modem::modem_state1_t simcom5360::State1Ticker1(modem::modem_state1_t curstate)
     switch (m_modem->m_state1_ticker)
       {
       case 10:
-        m_modem->tx("AT+CPIN?;+CREG=1;+CTZU=1;+CTZR=1;+CLIP=1;+CMGF=1;+CNMI=1,2,0,0,0;+CSDH=1;+CMEE=2;+CSQ;+AUTOCSQ=1,1;E0;S0=0\r\n");
+        m_modem->tx("ATE0;S0=0;+CMEE=2;+CPIN?;+CREG=1;+CSQ\r\n");
+        m_modem->tx("AT+CTZU=1;+CTZR=1\r\n");
+        m_modem->tx("AT+CLIP=1\r\n");
+        m_modem->tx("AT+AUTOCSQ=1,1\r\n");
+        break;
+      case 11:
+        m_modem->tx("AT+CMGF=1;+CSDH=1;+CNMI=1,2,0,0,0\r\n");
         break;
       case 12:
         m_modem->tx("AT+CGMR;+CICCID\r\n");
