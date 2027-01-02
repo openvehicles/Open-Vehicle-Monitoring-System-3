@@ -119,6 +119,7 @@ class esp32can : public canbus
   public:
     void SetPowerMode(PowerMode powermode);
     bool GetErrorFlagsDesc(std::string &buffer, uint32_t error_flags) override;
+    bool GetAcceptanceFilterDesc(std::string &buffer) override;
     void SetTransceiverMode(CAN_mode_t mode);
  
   public:

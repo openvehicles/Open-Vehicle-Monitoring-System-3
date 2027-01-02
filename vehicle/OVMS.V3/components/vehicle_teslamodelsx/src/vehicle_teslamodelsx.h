@@ -37,6 +37,7 @@
 using namespace std;
 
 #define TS_CANDATA_TIMEOUT 10
+#define TS_CHARGE_STOP_DELAY 5    // Seconds without charging before we report a stop
 #define TS_BMS_SETTLE_CYCLES 5    // BMS cycles to observe before sizing the pack
 
 class OvmsVehicleTeslaModelSX: public OvmsVehicle
@@ -56,8 +57,12 @@ class OvmsVehicleTeslaModelSX: public OvmsVehicle
     void Notify12vRecovered() override;
     void NotifyBmsAlerts() override;
 
+  public:
+    vehicle_command_t CommandWakeup() override;
+
   protected:
     void CanActivity();
+    void UpdateCharging();
     void UpdateType();
     void IncomingEnergy(const uint8_t* d);
     void IncomingBms(const uint8_t* d);
@@ -91,6 +96,15 @@ class OvmsVehicleTeslaModelSX: public OvmsVehicle
     char m_type[5];
     char m_country[2];
     uint16_t m_charge_w;
+    bool m_charger_seen;          // True if the car sends the charger messages
+    float m_ac_voltage[3];        // Per charger [V]
+    float m_ac_current[3];        // Per charger [A]
+    float m_ac_limit;             // Current limit per phase [A]
+    int m_charge_minutes;         // Time remaining, -1 if no cable is connected
+    float m_charge_limit;         // Charge limit [%], including the energy buffer
+    float m_buffer;               // Energy buffer [%]
+    int m_charge_stopping;
+    float m_charge_startkwh;
     bool m_soc_from_energy;       // True if SOC is derived from message 0x382
     float m_soc_bms;              // SOC [%] from message 0x302
     int m_bms_lastmux;

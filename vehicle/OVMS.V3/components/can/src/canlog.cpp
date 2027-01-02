@@ -94,6 +94,7 @@ void can_log_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int arg
       #ifdef CONFIG_OVMS_SC_GPL_MONGOOSE
       if (cl->m_connmap.size() > 0)
         {
+        auto mglock = cl->MongooseLock(); // before m_cmmutex, see canlog::OutputMsg()
         OvmsRecMutexLock lock(&cl->m_cmmutex);
         for (canlog::conn_map_t::iterator it=cl->m_connmap.begin(); it!=cl->m_connmap.end(); ++it)
           {
@@ -128,6 +129,7 @@ void can_log_status(int verbosity, OvmsWriter* writer, OvmsCommand* cmd, int arg
       #ifdef CONFIG_OVMS_SC_GPL_MONGOOSE
       if (cl->m_connmap.size() > 0)
         {
+        auto mglock = cl->MongooseLock(); // before m_cmmutex, see canlog::OutputMsg()
         OvmsRecMutexLock lock(&cl->m_cmmutex);
         for (canlog::conn_map_t::iterator it=cl->m_connmap.begin(); it!=cl->m_connmap.end(); ++it)
           {
@@ -522,6 +524,11 @@ void canlog::OutputMsg(CAN_log_message_t& msg)
   std::string result = m_formatter->get(&msg);
   if (result.length()>0)
     {
+#ifdef CONFIG_OVMS_SC_GPL_MONGOOSE
+    // The Mongoose task calls our handlers with its lock held, and those take m_cmmutex.
+    // So always lock in that order, to avoid a deadlock.
+    auto mglock = MongooseLock();
+#endif // CONFIG_OVMS_SC_GPL_MONGOOSE
     OvmsRecMutexLock lock(&m_cmmutex);
     for (conn_map_t::iterator it=m_connmap.begin(); it!=m_connmap.end(); ++it)
       {
