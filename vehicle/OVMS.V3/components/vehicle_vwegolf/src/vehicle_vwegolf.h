@@ -331,6 +331,9 @@ class OvmsVehicleVWeGolf : public OvmsVehicle {
     uint16_t m_range_full_raw = 0;  // 0 = not received yet
     bool m_range_miles = false;
 
+    // Next inspection, from the service interval display (BAP device 0x12)
+    void IncomingServiceStatus(const CAN_frame_t* p_frame);
+
     // Body signals (comfort bus): window positions, per-door locks, side lights.
     // The door / window frames are driver / passenger based; m_rhd (from 0x32A) maps them to left /
     // right, as the OEM OCU does. Array index: 0 fl, 1 fr, 2 rl, 3 rr.

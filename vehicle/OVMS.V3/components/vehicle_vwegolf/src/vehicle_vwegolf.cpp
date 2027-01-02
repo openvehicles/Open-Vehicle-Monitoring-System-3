@@ -30,6 +30,7 @@
 #include <cstdlib>  // atoi — parse timer slot / profile args
 #include <cstring>  // strchr / strlen — tokenize the weekday list
 #include "vehicle_vwegolf.h"
+#include "bap/bap.h"
 #ifndef VWEGOLF_NATIVE_TEST
 #include "mcp2515.h"  // FCAN (can2) hardware acceptance filter
 #endif
@@ -1039,6 +1040,9 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             m_batctrl.IncomingBapStatus(p_frame);
             break;
         }
+        case 0x17331210:  // service interval display (BAP)
+            IncomingServiceStatus(p_frame);
+            break;
         default: {
             // only for debug log ALL Incoming frames As i didn't know what frames are coming in
             // after wakeup had to log all only all unknown ESP_LOGI(TAG, "T26: timestamp: %.24i
@@ -1064,6 +1068,44 @@ void OvmsVehicleVWeGolf::UpdateRangeIdeal() {
     if (!StdMetrics.ms_v_bat_range_full->IsDefined() || !StdMetrics.ms_v_bat_soc->IsDefined()) return;
     StdMetrics.ms_v_bat_range_ideal->SetValue(StdMetrics.ms_v_bat_range_full->AsFloat() *
                                               StdMetrics.ms_v_bat_soc->AsFloat() / 100);
+}
+
+// Status or heartbeat of a BAP function of device lsg that fits in one frame. Longer messages are not handled.
+static bool BapShortStatus(const CAN_frame_t* p_frame, uint8_t lsg, bap::Element& el) {
+    const uint8_t len = p_frame->FIR.B.DLC;
+    return len <= 8 && bap::isShortFrame(p_frame->data.u8[0]) && bap::decodeElement(p_frame->data.u8, len, el) &&
+           el.lsg == lsg && (el.opcode == bap::OP_STATUS || el.opcode == bap::OP_HEARTBEAT);
+}
+
+// v.e.serv.range / v.e.serv.time: the next inspection, as on the service screen of the car (every 11 s).
+void OvmsVehicleVWeGolf::IncomingServiceStatus(const CAN_frame_t* p_frame) {
+    enum : uint8_t { LSG = 0x12, FUNC_DISTANCE = 0x12, FUNC_TIME = 0x13 };
+    bap::Element el;
+    if (!BapShortStatus(p_frame, LSG, el) || el.bodyLen < 3) return;
+    if (el.func != FUNC_DISTANCE && el.func != FUNC_TIME) return;
+    const bool distance = el.func == FUNC_DISTANCE;
+
+    // Status 2 = due in, 3 = overdue by. Undefined (0) and not calculated yet (1) keep the last value.
+    const uint8_t status = distance ? el.body[0] >> 4 : el.body[0];
+    int value = bap::getLe16(el.body + 1);
+    if ((status != 2 && status != 3) || value > 0x7FF) return;
+    if (status == 3) value = -value;
+
+    if (distance) {
+        // 100 km or 100 miles, as set for the display
+        StdMetrics.ms_v_env_service_range->SetValue(value * 100, (el.body[0] & 0x01) ? Miles : Kilometers);
+        return;
+    }
+    // Days. The metric is a point in time: noon of that day, so it stays the same until the car counts down.
+    const time_t now = VWeGolfWallTime();
+    if (now < VWEGOLF_CLOCK_VALID_EPOCH) return;
+    struct tm tm;
+    localtime_r(&now, &tm);
+    tm.tm_mday += value;
+    tm.tm_hour = 12;
+    tm.tm_min = tm.tm_sec = 0;
+    tm.tm_isdst = -1;
+    StdMetrics.ms_v_env_service_time->SetValue(mktime(&tm));
 }
 
 // v.e.locked: the locking mode (0x583 d[7]) is locked and every door reports itself locked. On a car

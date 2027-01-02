@@ -954,6 +954,59 @@ void test_dcdc_0x3B1() {
     delete v;
 }
 
+// Next inspection, BAP device 0x12 on 0x17331210. Recorded frames, except the overdue and the "no data" ones.
+void test_service_bap() {
+    printf("\ntest_service_bap\n");
+    auto* v = make_vehicle();
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x17331210, bytes); };
+    auto km = [] { return StandardMetrics.ms_v_env_service_range->AsInt(); };
+    auto due = [](const char* date) {
+        const time_t t = (time_t)StandardMetrics.ms_v_env_service_time->AsValue();
+        struct tm tm;
+        localtime_r(&t, &tm);
+        char buf[20];
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tm);
+        return std::string(buf) == std::string(date) + " 12:00";
+    };
+    auto new_year = [](int hour) {  // 2027-01-01, local time
+        struct tm tm = {};
+        tm.tm_year = 2027 - 1900; tm.tm_mday = 1; tm.tm_hour = hour; tm.tm_isdst = -1;
+        return mktime(&tm);
+    };
+
+    feed({0x34, 0x92, 0x00, 0xbd, 0x00});
+    feed({0x34, 0x92, 0x10, 0xbd, 0x00});
+    feed({0x34, 0x92, 0x20, 0xff, 0xff});
+    feed({0x34, 0x92, 0x20});
+    feed({0x14, 0x92, 0x20, 0xbd, 0x00});
+    CHECK(!StandardMetrics.ms_v_env_service_range->IsDefined(),
+          "distance undefined / not calculated / out of range / too short / not a status -> no value");
+    feed({0x34, 0x92, 0x20, 0xbd, 0x00});
+    CHECK(km() == 18900, "inspection in 18900 km");
+    feed({0x44, 0x92, 0x21, 0x75, 0x00});
+    CHECK(km() >= 18828 && km() <= 18830, "display in miles: 11700 mi = 18829 km");
+    feed({0x34, 0x92, 0x30, 0x0c, 0x00});
+    CHECK(km() == -1200, "overdue by 1200 km -> negative");
+
+    const time_t before = vwegolf_test_wall_time;
+    vwegolf_test_wall_time = 1000;
+    feed({0x34, 0x93, 0x02, 0xad, 0x02});
+    CHECK(!StandardMetrics.ms_v_env_service_time->IsDefined(), "clock not set -> no date");
+    vwegolf_test_wall_time = new_year(0);
+    feed({0x34, 0x93, 0x02, 0xad, 0x02});
+    CHECK(due("2028-11-16"), "685 days from 2027-01-01 -> 2028-11-16 12:00");
+    vwegolf_test_wall_time = new_year(23);
+    feed({0x34, 0x93, 0x02, 0xad, 0x02});
+    CHECK(due("2028-11-16"), "same date at the end of the day");
+    feed({0x34, 0x93, 0x01, 0x00, 0x00});
+    CHECK(due("2028-11-16"), "not calculated -> date kept");
+    feed({0x34, 0x93, 0x03, 0x05, 0x00});
+    CHECK(due("2026-12-27"), "overdue by 5 days -> date in the past");
+    vwegolf_test_wall_time = before;
+
+    delete v;
+}
+
 // ---------------------------------------------------------------------------
 // Charge current / power mirroring (0x191 from FCAN while charging, gated by 0x594)
 // ---------------------------------------------------------------------------
@@ -1491,6 +1544,7 @@ int main() {
     test_sentinel_filters();
     test_range();
     test_dcdc_0x3B1();
+    test_service_bap();
     test_charge_current_0x191();
     test_fcan_191_kcan_awake();
     test_charge_state_no_spurious_stop();
