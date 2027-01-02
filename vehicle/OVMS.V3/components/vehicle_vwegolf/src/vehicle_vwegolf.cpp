@@ -808,11 +808,14 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
         case 0x5F5:  // Range estimates from the instrument cluster.
         {
             // Estimated range (matches instrument cluster display): 11-bit, factor 1 km.
+            // 0x7FD-0x7FF are placeholders, sent in both ranges in the first frame after a wake (2046 km).
             tmp_u16 = ((uint16_t)(d[3] & 0xe0) >> 5) | ((uint16_t)(d[4]) << 3);
+            if (tmp_u16 >= 0x7FD) break;
             StandardMetrics.ms_v_bat_range_est->SetValue((float)tmp_u16);
 
             // Ideal range (BMS model, typically lower than estimated): 11-bit, factor 1 km.
             tmp_u16 = ((uint16_t)(d[0])) | ((uint16_t)(d[1] & 0x7) << 8);
+            if (tmp_u16 >= 0x7FD) break;
             StdMetrics.ms_v_bat_range_ideal->SetValue((float)tmp_u16);
             // ESP_LOGV(TAG, "0x05F5 range_est=%u range_ideal=%u km",
                      // StandardMetrics.ms_v_bat_range_est->AsInt(),

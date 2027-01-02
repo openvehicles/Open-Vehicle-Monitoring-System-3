@@ -857,6 +857,20 @@ void test_sentinel_filters() {
               "0x5EA cabin_temp not overwritten by 0x3FF sentinel");
         delete v;
     }
+
+    // 0x5F5 ranges — first frame after a wake (recorded): 0x7FE in both ranges (decodes to 2046 km)
+    {
+        auto* v = make_vehicle();
+        StandardMetrics.ms_v_bat_range_est->SetValue(134.0f);
+        StandardMetrics.ms_v_bat_range_ideal->SetValue(188.0f);
+        auto f = make_frame(0x5F5, {0xFE, 0x07, 0xF8, 0xDF, 0xFF, 0xFF, 0xC7, 0xFF});
+        v->IncomingFrameCan3(&f);
+        CHECK(near(StandardMetrics.ms_v_bat_range_est->AsFloat(), 134.0f),
+              "0x5F5 range_est not overwritten by 0x7FE placeholder");
+        CHECK(near(StandardMetrics.ms_v_bat_range_ideal->AsFloat(), 188.0f),
+              "0x5F5 range_ideal not overwritten by 0x7FE placeholder");
+        delete v;
+    }
 }
 
 // ---------------------------------------------------------------------------
