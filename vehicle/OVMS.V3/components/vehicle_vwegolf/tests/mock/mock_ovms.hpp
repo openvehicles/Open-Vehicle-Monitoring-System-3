@@ -186,7 +186,9 @@ struct OvmsEvents {
 };
 extern OvmsEvents MyEvents;
 
-// Unit tags used in some metric SetValue calls (real code passes metric_unit_t; ignored here)
+// Unit tags used in some metric SetValue calls (real code passes metric_unit_t; ignored here, except Miles)
+static constexpr int Kilometers = 0;
+static constexpr int Miles      = 1;  // converted to km
 static constexpr int Minutes = 0;
 static constexpr int Amps    = 0;
 static constexpr int Celcius = 0;  // OVMS spells it 'Celcius'
@@ -261,7 +263,7 @@ struct OvmsMetric {
         g_metrics.wrote(name);
         if (auto hook = g_metric_hook) hook(name);
     }
-    void SetValue(T v, int /*unit*/) { SetValue(v); }  // unit arg used by real metrics, ignored here
+    void SetValue(T v, int unit)    { SetValue(unit == Miles ? static_cast<T>(v * 1.609347) : v); }
     void Clear()                    { g_metrics.numbers.erase(name); }
     double Number() const {  // 0 while undefined; reading doesn't define it
         auto it = g_metrics.numbers.find(name);
@@ -345,6 +347,7 @@ struct StandardMetricsType {
     OvmsMetricFloat*  ms_v_bat_cac              = new OvmsMetricFloat("ms_v_bat_cac");
     OvmsMetricBool*   ms_v_bat_12v_voltage_alert = new OvmsMetricBool("ms_v_bat_12v_voltage_alert");
     OvmsMetricFloat*  ms_v_bat_range_est        = new OvmsMetricFloat("ms_v_bat_range_est");
+    OvmsMetricFloat*  ms_v_bat_range_full       = new OvmsMetricFloat("ms_v_bat_range_full");
     OvmsMetricFloat*  ms_v_bat_range_ideal      = new OvmsMetricFloat("ms_v_bat_range_ideal");
     OvmsMetricFloat*  ms_v_bat_pack_vmin          = new OvmsMetricFloat("ms_v_bat_pack_vmin");
     OvmsMetricFloat*  ms_v_bat_pack_vmax          = new OvmsMetricFloat("ms_v_bat_pack_vmax");

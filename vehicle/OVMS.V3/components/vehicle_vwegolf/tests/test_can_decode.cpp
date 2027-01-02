@@ -31,6 +31,11 @@ static CAN_frame_t make_frame(uint32_t id, std::initializer_list<uint8_t> bytes)
     return f;
 }
 
+static void feed_kcan(OvmsVehicleVWeGolf* v, uint32_t id, std::initializer_list<uint8_t> bytes) {
+    auto f = make_frame(id, bytes);
+    v->IncomingFrameCan3(&f);
+}
+
 static bool near(float a, float b, float tol = 0.01f) {
     return std::fabs(a - b) < tol;
 }
@@ -862,15 +867,51 @@ void test_sentinel_filters() {
     {
         auto* v = make_vehicle();
         StandardMetrics.ms_v_bat_range_est->SetValue(134.0f);
-        StandardMetrics.ms_v_bat_range_ideal->SetValue(188.0f);
+        StandardMetrics.ms_v_bat_range_full->SetValue(188.0f);
         auto f = make_frame(0x5F5, {0xFE, 0x07, 0xF8, 0xDF, 0xFF, 0xFF, 0xC7, 0xFF});
         v->IncomingFrameCan3(&f);
         CHECK(near(StandardMetrics.ms_v_bat_range_est->AsFloat(), 134.0f),
               "0x5F5 range_est not overwritten by 0x7FE placeholder");
-        CHECK(near(StandardMetrics.ms_v_bat_range_ideal->AsFloat(), 188.0f),
-              "0x5F5 range_ideal not overwritten by 0x7FE placeholder");
+        CHECK(near(StandardMetrics.ms_v_bat_range_full->AsFloat(), 188.0f),
+              "0x5F5 range_full not overwritten by 0x7FE placeholder");
         delete v;
     }
+}
+
+// Ranges: 0x5F5 (range now, range with a full battery), 0x5F7 (display unit) and the SOC. Recorded frames.
+void test_range() {
+    printf("\ntest_range\n");
+    auto* v = make_vehicle();
+    auto feed = [v](uint32_t id, std::initializer_list<uint8_t> bytes) { feed_kcan(v, id, bytes); };
+    auto est   = [] { return StandardMetrics.ms_v_bat_range_est->AsFloat(); };
+    auto full  = [] { return StandardMetrics.ms_v_bat_range_full->AsFloat(); };
+    auto ideal = [] { return StandardMetrics.ms_v_bat_range_ideal->AsFloat(); };
+
+    feed(0x5F7, {0x80, 0x42, 0x14, 0xa2, 0xff, 0xfd, 0xe7, 0xff});
+    CHECK(!StandardMetrics.ms_v_bat_range_full->IsDefined(), "0x5F7 before the first 0x5F5 -> no full range");
+    feed(0x5F5, {0xbc, 0x00, 0x90, 0xc0, 0x10, 0x97, 0xc8, 0x10});
+    CHECK(near(est(), 134) && near(full(), 188), "0x5F5 -> 134 km now, 188 km with a full battery");
+    CHECK(!StandardMetrics.ms_v_bat_range_ideal->IsDefined(), "SOC not known yet -> no ideal range");
+    feed(0x131, {0x00, 0x00, 0x00, 0x8f, 0x00, 0x00, 0xd0, 0xff});
+    CHECK(near(ideal(), 134.42f), "SOC 71.5 % -> ideal range 134.4 km");
+
+    // Display changed to miles: only the full range changes the unit, 0x5F7 follows 0.1 s after 0x5F5.
+    feed(0x5F5, {0xbe, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    CHECK(near(est(), 139) && near(full(), 190), "0x5F5 in km -> 139 km now, 190 km full");
+    feed(0x5F5, {0x76, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    feed(0x5F7, {0x40, 0x2b, 0x58, 0xa1, 0xff, 0xfd, 0xe7, 0xff});
+    CHECK(near(est(), 139) && near(full(), 189.9f, 0.1f), "display in miles -> still 139 km now, 118 mi = 189.9 km full");
+    CHECK(near(ideal(), 135.78f, 0.1f), "display in miles -> ideal range from the converted value");
+
+    // First frame after a wake: placeholder, its unit bit (0) says nothing.
+    feed(0x5F7, {0x00, 0xff, 0xfb, 0xdf, 0xff, 0xfe, 0xe7, 0xff});
+    feed(0x5F5, {0x76, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    CHECK(near(full(), 189.9f, 0.1f), "0x5F7 placeholder -> unit kept");
+    feed(0x5F5, {0xbe, 0x00, 0x90, 0x60, 0x11, 0x96, 0x68, 0x11});
+    feed(0x5F7, {0x80, 0x45, 0x2c, 0xa2, 0xff, 0xfd, 0xe7, 0xff});
+    CHECK(near(full(), 190), "display back to km -> 190 km");
+
+    delete v;
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,6 +1449,7 @@ int main() {
     test_gps_frames_stop();
     test_gps_modem();
     test_sentinel_filters();
+    test_range();
     test_charge_current_0x191();
     test_fcan_191_kcan_awake();
     test_charge_state_no_spurious_stop();

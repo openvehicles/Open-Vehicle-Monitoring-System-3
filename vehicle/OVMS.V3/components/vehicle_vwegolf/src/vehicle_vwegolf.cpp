@@ -37,6 +37,9 @@
 #undef TAG
 #define TAG "v-vwegolf"
 
+// 11-bit ranges (0x5F5, 0x5F7): 0x7FD-0x7FF are placeholders, sent in the first frame after a wake (2046 km).
+static constexpr uint16_t RANGE_PLACEHOLDER = 0x7FD;
+
 OvmsVehicleVWeGolf::OvmsVehicleVWeGolf() {
     ESP_LOGI(TAG, "Start vehicle module: VW e-Golf");
 
@@ -285,6 +288,7 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             if (d[3] == 0xFE) break;
             tmp_f32 = ((float)d[3]) * 0.5F;
             StandardMetrics.ms_v_bat_soc->SetValue(tmp_f32);
+            UpdateRangeIdeal();
             // ESP_LOGV(TAG, "0x0131 soc=%.1f%%", tmp_f32);
             break;
         }
@@ -805,21 +809,28 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // ESP_LOGV(TAG, "0x05EA clima_cabin=%.1f°C d3=%02x", tmp_f32, d[3]);
             break;
         }
-        case 0x5F5:  // Range estimates from the instrument cluster.
+        case 0x5F5:  // Reichweite_01: range at the current average consumption
         {
-            // Estimated range (matches instrument cluster display): 11-bit, factor 1 km.
-            // 0x7FD-0x7FF are placeholders, sent in both ranges in the first frame after a wake (2046 km).
+            // Estimated range (matches instrument cluster display): 11-bit, always in km.
             tmp_u16 = ((uint16_t)(d[3] & 0xe0) >> 5) | ((uint16_t)(d[4]) << 3);
-            if (tmp_u16 >= 0x7FD) break;
+            if (tmp_u16 >= RANGE_PLACEHOLDER) break;
             StandardMetrics.ms_v_bat_range_est->SetValue((float)tmp_u16);
 
-            // Ideal range (BMS model, typically lower than estimated): 11-bit, factor 1 km.
+            // Range with a full battery: 11-bit, in the distance unit of the display (0x5F7).
             tmp_u16 = ((uint16_t)(d[0])) | ((uint16_t)(d[1] & 0x7) << 8);
-            if (tmp_u16 >= 0x7FD) break;
-            StdMetrics.ms_v_bat_range_ideal->SetValue((float)tmp_u16);
-            // ESP_LOGV(TAG, "0x05F5 range_est=%u range_ideal=%u km",
-                     // StandardMetrics.ms_v_bat_range_est->AsInt(),
-                     // StdMetrics.ms_v_bat_range_ideal->AsInt());
+            if (tmp_u16 >= RANGE_PLACEHOLDER) break;
+            m_range_full_raw = tmp_u16;
+            UpdateRangeFull();
+            break;
+        }
+        case 0x5F7:  // Reichweite_02: range as displayed
+        {
+            // d[0] bit 6: distance unit of the display, 1 = miles. Not valid while the displayed range (bits 7-17) is a
+            // placeholder.
+            tmp_u16 = (d[0] >> 7) | ((uint16_t)(d[1]) << 1) | ((uint16_t)(d[2] & 0x3) << 9);
+            if (tmp_u16 >= RANGE_PLACEHOLDER) break;
+            m_range_miles = (d[0] & 0x40) != 0;
+            UpdateRangeFull();
             break;
         }
         case 0x65A:  // BCM_01: bonnet/hood open.
@@ -1023,6 +1034,22 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             break;
         }
     }
+}
+
+// v.b.range.full. Called for 0x5F5 and for 0x5F7, which follows it 0.1 s later: after a change of the display unit
+// the value is right again with that frame.
+void OvmsVehicleVWeGolf::UpdateRangeFull() {
+    if (m_range_full_raw == 0) return;
+    StdMetrics.ms_v_bat_range_full->SetValue((float)m_range_full_raw, m_range_miles ? Miles : Kilometers);
+    UpdateRangeIdeal();
+}
+
+// v.b.range.ideal: the part of the full range for the current SOC. Also follows the SOC while the car charges with
+// KCAN asleep (0x131 then comes from FCAN, the range frames don't).
+void OvmsVehicleVWeGolf::UpdateRangeIdeal() {
+    if (!StdMetrics.ms_v_bat_range_full->IsDefined() || !StdMetrics.ms_v_bat_soc->IsDefined()) return;
+    StdMetrics.ms_v_bat_range_ideal->SetValue(StdMetrics.ms_v_bat_range_full->AsFloat() *
+                                              StdMetrics.ms_v_bat_soc->AsFloat() / 100);
 }
 
 // v.e.locked: the locking mode (0x583 d[7]) is locked and every door reports itself locked. On a car
