@@ -914,6 +914,46 @@ void test_range() {
     delete v;
 }
 
+// DC-DC converter, 0x3B1. Recorded frames.
+void test_dcdc_0x3B1() {
+    printf("\ntest_dcdc_0x3B1\n");
+    auto* v = make_vehicle();
+    auto feed = [v](std::initializer_list<uint8_t> bytes) { feed_kcan(v, 0x3B1, bytes); };
+    auto tick = [v]() { static_cast<OvmsVehicle*>(v)->Ticker1(1); };
+    auto volts = [] { return StandardMetrics.ms_v_charge_12v_voltage->AsFloat(); };
+    auto amps  = [] { return StandardMetrics.ms_v_charge_12v_current->AsFloat(); };
+    auto watts = [] { return StandardMetrics.ms_v_charge_12v_power->AsFloat(); };
+
+    // After a wake: placeholder voltage in three frames, placeholder current only in the first.
+    feed({0x00, 0xe0, 0xbf, 0xff, 0xfe, 0x84, 0xff, 0xfe});
+    feed({0x00, 0xf0, 0xdf, 0x7f, 0xfe, 0x84, 0xff, 0x00});
+    feed({0x00, 0xf0, 0xdf, 0x7f, 0xfe, 0x84, 0x7f, 0x00});
+    CHECK(!StandardMetrics.ms_v_charge_12v_voltage->IsDefined() &&
+          !StandardMetrics.ms_v_charge_12v_current->IsDefined(), "placeholders after a wake -> no values");
+    feed({0x00, 0xf0, 0xdf, 0x7f, 0x7b, 0x84, 0x7f, 0x00});
+    CHECK(near(volts(), 12.3f) && near(amps(), 0) && near(watts(), 0), "converter off -> 12.3 V, 0 A");
+    feed({0x41, 0xf5, 0xa0, 0xb6, 0x84, 0x20, 0x80, 0x10});
+    CHECK(near(volts(), 13.2f) && near(amps(), 16) && near(watts(), 211.2f, 0.1f), "ignition on -> 13.2 V, 16 A, 211 W");
+
+    // KCAN goes to sleep during a charge: last values kept. Charge over, KCAN still asleep: no current.
+    StandardMetrics.ms_v_charge_inprogress->SetValue(true);
+    for (int i = 0; i < 30; i++) tick();
+    CHECK(near(amps(), 16) && near(watts(), 211.2f, 0.1f), "KCAN asleep during a charge -> last values kept");
+    StandardMetrics.ms_v_charge_inprogress->SetValue(false);
+    tick();
+    CHECK(near(amps(), 0) && near(watts(), 0) && near(volts(), 13.2f), "charge over, KCAN asleep -> 0 A, 0 W");
+    const int writes = g_metrics.write_count("ms_v_charge_12v_current");
+    tick();
+    CHECK(g_metrics.write_count("ms_v_charge_12v_current") == writes, "KCAN asleep, already 0 A -> not set again");
+
+    // KCAN awake without a charge: the value of the car counts.
+    feed({0x41, 0xf5, 0xa0, 0xb6, 0x84, 0x20, 0x80, 0x10});
+    tick();
+    CHECK(near(amps(), 16), "KCAN awake -> value of the car kept");
+
+    delete v;
+}
+
 // ---------------------------------------------------------------------------
 // Charge current / power mirroring (0x191 from FCAN while charging, gated by 0x594)
 // ---------------------------------------------------------------------------
@@ -1450,6 +1490,7 @@ int main() {
     test_gps_modem();
     test_sentinel_filters();
     test_range();
+    test_dcdc_0x3B1();
     test_charge_current_0x191();
     test_fcan_191_kcan_awake();
     test_charge_state_no_spurious_stop();

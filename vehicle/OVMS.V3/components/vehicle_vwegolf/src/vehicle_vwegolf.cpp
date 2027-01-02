@@ -956,6 +956,20 @@ void OvmsVehicleVWeGolf::DecodeFrame(CAN_frame_t* p_frame) {
             // ESP_LOGV(TAG, "0x391 READY=%u", m_drivetrain_ready);
             break;
         }
+        case 0x3B1:  // DC_Hybrid_01: DC-DC converter (charges the 12V battery and supplies the 12V consumers)
+        {
+            // Output current: bits 12-21, factor 1 A, offset -511 A. Output voltage: d[4], factor 0.1 V.
+            // The first three frames after a wake carry a placeholder voltage (0xFE). The current has one (1022) only in
+            // the first of them and then reads 0 A, so the frame counts only if both are real.
+            tmp_u16 = (d[1] >> 4) | ((uint16_t)(d[2] & 0x3f) << 4);
+            if (d[4] >= 0xFD || tmp_u16 >= 0x3FD) break;
+            const float volts = d[4] * 0.1F;
+            const float amps = (float)tmp_u16 - 511;
+            StdMetrics.ms_v_charge_12v_voltage->SetValue(volts);
+            StdMetrics.ms_v_charge_12v_current->SetValue(amps);
+            StdMetrics.ms_v_charge_12v_power->SetValue(volts * amps);
+            break;
+        }
         case 0x3D0:  // TSG_FT_01: driver's door
         case 0x3D1:  // TSG_BT_01: passenger's door
         case 0x3CE:  // TSG_HFS_01: rear door, driver side
@@ -1294,6 +1308,14 @@ void OvmsVehicleVWeGolf::Ticker1(uint32_t ticker) {
     StandardMetrics.ms_v_env_charging12v->SetValue(
         m_hv_active || StandardMetrics.ms_v_charge_inprogress->AsBool() ||
         StandardMetrics.ms_v_env_hvac->AsBool());
+
+    // DC-DC converter output (0x3B1, KCAN only): the last values stay while KCAN sleeps during a charge, because the
+    // converter keeps running. Without a charge it is off, so the last current must not stay.
+    if (!bus_alive && !StandardMetrics.ms_v_env_charging12v->AsBool() &&
+        StandardMetrics.ms_v_charge_12v_current->AsFloat() != 0) {
+        StandardMetrics.ms_v_charge_12v_current->SetValue(0);
+        StandardMetrics.ms_v_charge_12v_power->SetValue(0);
+    }
 
     GpsTicker();
     UpdateCarState();
